@@ -75,30 +75,28 @@ Avoid legacy methods and hallucinations. Here is the exact public API contract o
 | **`BeginScope(pattern)`** | Declares a nesting bracket/structure entrance (registers matching scopes for folds/brace highlighting). | `.BeginScope(Token("{"))` |
 | **`EndScope(pattern)`** | Declares a nesting bracket/structure exit. | `.EndScope(Token("}"))` |
 | **`WithError(errorMessage)`** | Attaches a custom, user-defined manual error message to the last defined rule on the element. | `.Expects(CurlyOpen).WithError("Missing opening curly brace '{'")` |
-| **`RecoverWith(...anchors)`** | Establishes synchronization anchors to hop to when parsing failures occur. | `.RecoverWith(";")` |
-| **`SelfHeals(...bounds)`** | Standard structural boundary healer. Skips inner errors to recover at the boundary. | `.SelfHeals("}")` |
-| **`AsNode(nodeName)`** | Wraps the element into a concrete nodeset of the CST output under `nodeName`. | `new SyntaxElement("block").AsNode("BlockNode")` |
+| **`AsNode(nodeName)`** | Wraps the element into a concrete nodeset of the CST output under `nodeName`. | `Element("Block").AsNode("BlockNode")` |
 | **`As(fieldName)`** | Maps the matched child node's result under a key name in the parent node's properties. | `.Expects(id).As("identifier")` |
-| **`AsToken(tokenName)`** | Labels the matched sequence with a token type identifier without injecting spacer trivias. | `.Expects(/[0-9]+/).AsToken("Integer")` |
-| **`Ignore()`** | Hides the preceding rule's visual tree output while keeping its semantic match verification. | `.Token(";").Ignore()` |
-| **`Inline()`** | Flattens matched elements directly under the container parent. | `.Expects(mods).Inline()` |
 
+<!--
+ | **`Inline()`** | Flattens matched elements directly under the container parent. | `.Expects(mods).Inline()` |
+<-->
 ---
 
 ## 💎 Authoring Idioms & Best Practices
 
 ### 1. Token Wrapper vs. Pure RegEx
-* Use **`Token(pattern, tokenName?)`** (or `.Token(...)`) for structural terminals, operators, keywords, and identifiers that are expected to have surrounding layout whitespace.
-* Use **`Pure RegExp`** or `.AsToken()` when parsing compound structures (like string inner data, numeric formats) where whitespaces inside are highly regulated or banned.
+* Use **`Token(pattern)`** for structural terminals, operators, keywords, and identifiers that are expected to have surrounding layout whitespace.
 
 ### 2. Highly Resilient Structural Scopes (`BeginScope` & `EndScope`)
 Unlocking perfect bracket matching, collapsible code folds, and **automatic cursor error-recovery** requires wrapping scope boundary characters properly.
 Always use `.BeginScope(...)` and `.EndScope(...)` with a Token wrapper instead of generic `.Token(...)` when matching groupings.
+(Not compulsory at the moment, but recommended)
 
 #### Crucial Example:
 ```typescript
-// ❌ INCORRECT (Uses basic Token constraints, lacks structural scope bounds, lacks recovery contexts)
-const vectorLiteral = new SyntaxElement("vector_literal")
+// ❌ INCORRECT (Uses basic Token constraints, lacks structural scope bounds)
+const vectorLiteral = Element("VectorLiteral")
   .AsNode("VectorLiteral")
   .Token("(")
   .Expects(number).As("x")
@@ -106,8 +104,8 @@ const vectorLiteral = new SyntaxElement("vector_literal")
   .Expects(number).As("y")
   .Token(")");
 
-//  CORRECT (Uses scope declarations and enables automatic bracket matching, code folding, and automated list recovery)
-const vectorLiteral = new SyntaxElement("vector_literal")
+//  CORRECT (Uses scope declarations)
+const vectorLiteral = Element("VectorLiteral")
   .AsNode("VectorLiteral")
   .BeginScope(Token("("))
   .Expects(number).As("x")
@@ -120,7 +118,7 @@ const vectorLiteral = new SyntaxElement("vector_literal")
 Because `.OneOff(...)` and `.OneOffToken(...)` choices resolve on the *first matching branch*, always place specific prefixes and longer matching literals *before* general, shorter ones. Failing to do this can result in premature matches (e.g. matching `<` instead of `<=`):
 ```typescript
 // Correct Order: Longer matching tokens first!
-const op = new SyntaxElement("op")
+const op = Element("op")
   .OneOffToken(
     /<=/,
     />=/,
@@ -129,26 +127,6 @@ const op = new SyntaxElement("op")
   );
 ```
 Having many nested alternatives can slow down parsing. Consider ordering them by probability of occurrence (most common first) to speed up matching, or grouping them with common prefixes.
-
-### 4. Code Resilience Injection
-Always append `.RecoverWith(...)` to statements inside lists (like member lines, function declarations) and `.SelfHeals(...)` to block structures (such as structs or classes):
-```typescript
-const declaration = new SyntaxElement("decl")
-  .AsNode("Decl")
-  .Expects(id).As("name")
-  .Token(";")
-  .RecoverWith(";"); // Continues with next line upon error
-
-const classBlock = new SyntaxElement("class")
-  .AsNode("ClassDeclaration")
-  .Token("class")
-  .Expects(id).As("className")
-  .BeginScope(Token("{"))
-  .ZeroOrMore(declaration).As("members")
-  .EndScope(Token("}"))
-  .SelfHeals("}"); // Recovers cleanly if members contain syntax errors
-```
-
 ---
 
 ## ⚡ Real-Time Parsing Optimizations
@@ -158,12 +136,12 @@ Avoid wrapping repeated options in supplementary nested structures or using sepa
 
 ```typescript
 // ❌ INCORRECT / INEFFICIENT (Dutifully wraps rules in secondary SyntaxElements)
-const trailingTrivia = new SyntaxElement('trailing_trivia')
-  .ZeroOrMore(new SyntaxElement('t_elem').OneOff(lineWs, comment))
+const trailingTrivia = Element('TrailingTriva')
+  .ZeroOrMore(Element('t_elem').OneOff(lineWs, comment))
   .Optional(/\r?\n/);
 
 //  CORRECT / HIGHLY OPTIMIZED (Greedy-loops the items directly as an inline choice)
-const trailingTrivia = new SyntaxElement('trailing_trivia')
+const trailingTrivia = Element('TrailingTriva')
   .ZeroOrMore(lineWs, comment)
   .Optional(/\r?\n/);
 ```
@@ -190,7 +168,7 @@ When `.Unordered()` (or `.Optional()`) is invoked with multiple arguments, it is
 #### 1. Basic Unordered List (Fully Optional)
 ```typescript
 // Compiles to match "public static readonly", "static public", or just "readonly", etc. (in any order, at most once)
-const memberModifiers = new SyntaxElement("modifiers")
+const memberModifiers = Element("Modifiers")
   .Unordered(
     Token("public"),
     Token("static"),
@@ -205,7 +183,7 @@ You can mark specific rules in the unordered list as required using the `Require
 import { Required } from "./syntax-element";
 
 // Match a list of modifiers in any order, where "readonly" must be present
-const requiredSet = new SyntaxElement("modifiers")
+const requiredSet = Element("Modifiers")
   .Unordered(
     Token("public"),
     Token("static"),
@@ -213,8 +191,8 @@ const requiredSet = new SyntaxElement("modifiers")
   );
 
 // Or using helper suffix:
-const staticElement = new SyntaxElement("staticKeyword").Expects("static");
-const requiredSetWithSuffix = new SyntaxElement("modifiers")
+const staticElement = Element("StaticKeyword").Expects("static");
+const requiredSetWithSuffix = Element("Modifiers")
   .Unordered(
     Token("public"),
     staticElement.Required()
@@ -234,11 +212,11 @@ You can now specify whether a separator can optionally appear before the first i
 
 ```typescript
 // Match comma-separated arguments, allowing a trailing comma (e.g., "[1, 2, 3,]")
-const listWithTrailing = new SyntaxElement("list")
+const listWithTrailing = Element("List")
   .SeparatedBy(item, Token(","), { allowTrailing: true });
 
 // Match slash-separated options, allowing both a leading slash and trailing slash (e.g., "/a/b/c/")
-const listLeadingAndTrailing = new SyntaxElement("paths")
+const listLeadingAndTrailing = Element("Paths")
   .SeparatedByToken(segment, "/", { allowLeading: true, allowTrailing: true });
 ```
 
@@ -247,7 +225,7 @@ Just like `ZeroOrMore` and `OneOrMore`, the `item` parameter can be an **Array o
 
 ```typescript
 // Correct and highly optimized: matches a list separated by commas, where each element can be a string, number, or identifier
-const listWithChoices = new SyntaxElement("config")
+const listWithChoices = Element("Config")
   .SeparatedByToken([stringLiteral, numericLiteral, identifier], ",");
 ```
 
