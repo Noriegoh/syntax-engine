@@ -240,9 +240,8 @@ If a syntax error occurs on the very first token/rule of the root (top-level) el
 
 ### 2. Prioritized Terminal & Future Target-Ordered Scanning
 When a rule fails inside an element, the recovery engine automatically performs forward-scanning analysis:
-* It reads ahead to collect succeeding **expected/required terminal patterns** of the current element.
-* It merges these expected future terminals with generic boundary anchors (e.g. `;`, `}`, `\n` or explicit `.RecoverWith()` anchors), keeping the strict future-required patterns **first**.
-* This prioritizes synchronization on precise matching tokens (such as a string quote `"` or opening curly brace `{`) instead of blindly hopping over code structures to distant line endings or whitespaces.
+* It collects succeeding **expected patterns** at the current offset.
+* It attempts to parse all these recovery patterns at that offset, if it fails, it increments the offset and tries again, otherwise, it resumes parsing from the recovered position.
 
 ### 3. ParseError Representation and Squiggly Ranges
 All soft recovered syntax errors are pushed into `ctx.recoveredErrors` as a `ParseError` object conforming to the following structure:
@@ -254,7 +253,3 @@ export interface ParseError {
 }
 ```
 This enables the UI and IDE tools to highlight/squiggle the exact unparsed range from `offset` directly to `recoveredOffset`, instead of falling back to single word bounds.
-
-### 4. High-Tension (Consecutive Recovery Protection)
-To prevent infinite recovery loops or cascading recovery cascades, the parser enters a "high-tension" state (`highTension = true`) if a recovery occurs before any structural rules have been successfully matched (committed). Once `highTension` is active inside an element's evaluation, subsequent recoveries within that same element are disabled (`shouldRecover = false`). This allows the parser to try recovering from a typo on the very first rule of an element (such as `Properdties` or `SubbShader`), but if any subsequent errors are encountered inside that block, it immediately fails and exits the rule (instead of blindly skipping structures, which could consume independent succeeding blocks).
-
