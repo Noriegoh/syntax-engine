@@ -1,0 +1,521 @@
+/* 
+Unity ShaderLab Shader Parser Grammar
+💡 GREEDY CHOICE: OneOff picks the first match. 
+💡 AUTOMATED RECOVERY: The parser automatically derives recovery boundaries from ending literals 
+   and dynamically heals malformed blocks using active EndScope boundaries!
+*/
+
+const ws = /\s+/;
+const comment = /\/\/.*|\/\*[\s\S]*?\*\//;
+const lineWs = /[ \t]+/;
+
+const leadingTrivia = Element('LeadingTriva')
+  .ZeroOrMore(ws, comment);
+const trailingTrivia = Element('TrailingTriva')
+  .ZeroOrMore(lineWs, comment)
+  .Optional(/\r?\n/);
+
+DefaultLeadingTrivia(leadingTrivia);
+DefaultTrailingTrivia(trailingTrivia);
+
+// --- Section 10: Primitives ---
+const id_exp = /[a-zA-Z_][a-zA-Z0-9_]*/;
+const id = Token(id_exp);
+const number = Token(/-?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)/);
+const integerLiteral = Token(/-?[0-9]+/);
+
+const string = Element("string")
+  .BeginScope('"')
+  .Expects(/([^"\\]|\\.)*/)
+  .EndScope('"');
+
+const vectorLiteral = Element("VectorLiteral")  
+  .BeginScope(Token("("))
+  .Expects(number).As("x")
+  .Token(",")
+  .Expects(number).As("y")
+  .Token(",")
+  .Expects(number).As("z")
+  .Token(",")
+  .Expects(number).As("w")
+  .EndScope(Token(")"));
+
+// --- Property Reference ---
+const propRef = Element("PropertyReference")  
+  .BeginScope(Token("["))
+  .Expects(id).As("name")
+  .EndScope(Token("]"));
+
+// --- Section 6: Render State Commands ---
+
+// 6.1 Blend
+const blendFactor = Element("BlendFactor")  
+  .OneOffToken(
+    propRef,
+    LiteralMatch(/OneMinusSrcColor/i, id_exp),
+    LiteralMatch(/OneMinusSrcAlpha/i, id_exp),
+    LiteralMatch(/OneMinusDstColor/i, id_exp),
+    LiteralMatch(/OneMinusDstAlpha/i, id_exp),
+    LiteralMatch(/SrcAlphaSaturate/i, id_exp),
+    LiteralMatch(/SrcColor/i, id_exp),
+    LiteralMatch(/SrcAlpha/i, id_exp),
+    LiteralMatch(/DstColor/i, id_exp),
+    LiteralMatch(/DstAlpha/i, id_exp),
+    LiteralMatch(/One/i, id_exp),
+    LiteralMatch(/Zero/i, id_exp)
+  ).MapToEnum();
+
+const renderTargetIndex = integerLiteral;
+
+const blendCommand = Element("BlendCommand")  
+  .Token(LiteralMatch(/Blend/i, id_exp))
+  .OneOffToken(
+    LiteralMatch(/Off/i, id_exp),
+    Element("BlendArgs")
+      .Optional(renderTargetIndex).As("rtIndex")
+      .Expects(blendFactor).As("src")
+      .Expects(blendFactor).As("dst")
+      .Optional(
+        new SyntaxElement("BlendAlpha")
+          .Token(",")
+          .Expects(blendFactor).As("srcAlpha")
+          .Expects(blendFactor).As("dstAlpha")
+      )
+  );
+
+// --- 6.2 BlendOp
+const blendOperation = Element("BlendOperation")  
+  .OneOffToken(
+    LiteralMatch(/LogicalAndReverse/i, id_exp),
+    LiteralMatch(/LogicalAndInverted/i, id_exp),
+    LiteralMatch(/LogicalOrReverse/i, id_exp),
+    LiteralMatch(/LogicalOrInverted/i, id_exp),
+    LiteralMatch(/LogicalCopyInverted/i, id_exp),
+    LiteralMatch(/LogicalClear/i, id_exp),
+    LiteralMatch(/LogicalSet/i, id_exp),
+    LiteralMatch(/LogicalCopy/i, id_exp),
+    LiteralMatch(/LogicalNoop/i, id_exp),
+    LiteralMatch(/LogicalInvert/i, id_exp),
+    LiteralMatch(/LogicalAnd/i, id_exp),
+    LiteralMatch(/LogicalNand/i, id_exp),
+    LiteralMatch(/LogicalOr/i, id_exp),
+    LiteralMatch(/LogicalNor/i, id_exp),
+    LiteralMatch(/LogicalXor/i, id_exp),
+    LiteralMatch(/LogicalEquiv/i, id_exp),
+    LiteralMatch(/Multiply/i, id_exp),
+    LiteralMatch(/Screen/i, id_exp),
+    LiteralMatch(/Overlay/i, id_exp),
+    LiteralMatch(/Darken/i, id_exp),
+    LiteralMatch(/Lighten/i, id_exp),
+    LiteralMatch(/ColorDodge/i, id_exp),
+    LiteralMatch(/ColorBurn/i, id_exp),
+    LiteralMatch(/HardLight/i, id_exp),
+    LiteralMatch(/SoftLight/i, id_exp),
+    LiteralMatch(/Difference/i, id_exp),
+    LiteralMatch(/Exclusion/i, id_exp),
+    LiteralMatch(/HSLHue/i, id_exp),
+    LiteralMatch(/HSLSaturation/i, id_exp),
+    LiteralMatch(/HSLColor/i, id_exp),
+    LiteralMatch(/HSLLuminosity/i, id_exp),
+    LiteralMatch(/RevSub/i, id_exp),
+    LiteralMatch(/Add/i, id_exp),
+    LiteralMatch(/Sub/i, id_exp),
+    LiteralMatch(/Min/i, id_exp),
+    LiteralMatch(/Max/i, id_exp)
+  ).MapToEnum();
+
+const blendOpCommand = Element("BlendOpCommand")  
+  .Token(LiteralMatch(/BlendOp/i, id_exp))
+  .Optional(renderTargetIndex).As("rtIndex")
+  .Expects(blendOperation).As("op")
+  .Optional(
+    new SyntaxElement("BlendOpAlpha")
+      .Token(",")
+      .Expects(blendOperation).As("opAlpha")
+  );
+
+// 6.3 ZWrite
+const onOffValue = Element("OneOffValue")  
+  .OneOffToken(
+    propRef,
+    LiteralMatch(/On/i, id_exp),
+    LiteralMatch(/Off/i, id_exp)
+  );
+
+const zWriteCommand = Element("ZWriteCommand")  
+  .Token(LiteralMatch(/ZWrite/i, id_exp))
+  .Expects(onOffValue).As("value");
+
+// 6.4 ZTest
+const compareFunction = Element("CompareFunction")  
+  .OneOffToken(
+    propRef,
+    LiteralMatch(/LEqual/i, id_exp),
+    LiteralMatch(/GEqual/i, id_exp),
+    LiteralMatch(/Less/i, id_exp),
+    LiteralMatch(/Greater/i, id_exp),
+    LiteralMatch(/Equal/i, id_exp),
+    LiteralMatch(/NotEqual/i, id_exp),
+    LiteralMatch(/Always/i, id_exp),
+    LiteralMatch(/Never/i, id_exp),
+    LiteralMatch(/Off/i, id_exp)
+  ).MapToEnum();
+
+const zTestCommand = Element("ZTestCommand")  
+  .Token(LiteralMatch(/ZTest/i, id_exp))
+  .Expects(compareFunction).As("func");
+
+// 6.5 ZClip
+const zClipCommand = Element("ZClipCommand")  
+  .Token(LiteralMatch(/ZClip/i, id_exp))
+  .Expects(onOffValue).As("value");
+
+// 6.6 Cull
+
+const cullCommand = Element("CullCommand")  
+  .Token(LiteralMatch(/Cull/i, id_exp))
+  .OneOffToken(
+    propRef,
+    LiteralMatch(/Back/i, id_exp),
+    LiteralMatch(/Front/i, id_exp),
+    LiteralMatch(/Off/i, id_exp)
+  ).As("mode").MapToEnum();
+
+// 6.7 Offset
+
+const offsetCommand = Element("OffsetCommand")
+  .Token(LiteralMatch(/Offset/i, id_exp))
+  .OneOff(propRef, number).As("factor")
+  .Token(",")
+  .OneOff(propRef, number).As("units");
+
+// 6.8 ColorMask
+const colorMaskChannels = Token(/[RGBA]+/i);
+
+const colorMaskCommand = Element("ColorMaskCommand")
+  .Token(LiteralMatch(/ColorMask/i, id_exp))
+  .OneOff(propRef, integerLiteral, colorMaskChannels).As("mask")
+  .Optional(renderTargetIndex).As("rtIndex");
+
+// 6.9 AlphaToMask
+const alphaToMaskCommand = Element("AlphaToMaskCommand")
+  .Token(LiteralMatch(/AlphaToMask/i, id_exp))
+  .Expects(onOffValue).As("value");
+
+// 6.10 Stencil Block
+const stencilValue = Element("StencilValue")  
+  .OneOff(
+    propRef,
+    integerLiteral
+  );
+
+const stencilOpValue = Element("StencilOpValue")  
+  .OneOffToken(
+    propRef,
+    LiteralMatch(/Keep/i, id_exp),
+    LiteralMatch(/Zero/i, id_exp),
+    LiteralMatch(/Replace/i, id_exp),
+    LiteralMatch(/IncrSat/i, id_exp),
+    LiteralMatch(/DecrSat/i, id_exp),
+    LiteralMatch(/Invert/i, id_exp),
+    LiteralMatch(/IncrWrap/i, id_exp),
+    LiteralMatch(/DecrWrap/i, id_exp)
+  ).MapToEnum();
+
+const stencilRef = Element("StencilRef").Token(LiteralMatch(/Ref/i, id_exp)).Expects(stencilValue).As("val");
+const stencilReadMask = Element("StencilReadMask").Token(LiteralMatch(/ReadMask/i, id_exp)).Expects(stencilValue).As("val");
+const stencilWriteMask = Element("StencilWriteMask").Token(LiteralMatch(/WriteMask/i, id_exp)).Expects(stencilValue).As("val");
+
+const stencilComp = Element("StencilComp").Token(LiteralMatch(/Comp/i, id_exp)).Expects(compareFunction).As("func");
+const stencilPass = Element("StencilPass").Token(LiteralMatch(/Pass/i, id_exp)).Expects(stencilOpValue).As("op");
+const stencilFail = Element("StencilFail").Token(LiteralMatch(/Fail/i, id_exp)).Expects(stencilOpValue).As("op");
+const stencilZFail = Element("StencilZFail").Token(LiteralMatch(/ZFail/i, id_exp)).Expects(stencilOpValue).As("op");
+
+const stencilCompBack = Element("StencilCompBack").Token(LiteralMatch(/CompBack/i, id_exp)).Expects(compareFunction).As("func");
+const stencilPassBack = Element("StencilPassBack").Token(LiteralMatch(/PassBack/i, id_exp)).Expects(stencilOpValue).As("op");
+const stencilFailBack = Element("StencilFailBack").Token(LiteralMatch(/FailBack/i, id_exp)).Expects(stencilOpValue).As("op");
+const stencilZFailBack = Element("StencilZFailBack").Token(LiteralMatch(/ZFailBack/i, id_exp)).Expects(stencilOpValue).As("op");
+
+const stencilCompFront = Element("StencilCompFront").Token(LiteralMatch(/CompFront/i, id_exp)).Expects(compareFunction).As("func");
+const stencilPassFront = Element("StencilPassFront").Token(LiteralMatch(/PassFront/i, id_exp)).Expects(stencilOpValue).As("op");
+const stencilFailFront = Element("StencilFailFront").Token(LiteralMatch(/FailFront/i, id_exp)).Expects(stencilOpValue).As("op");
+const stencilZFailFront = Element("StencilZFailFront").Token(LiteralMatch(/ZFailFront/i, id_exp)).Expects(stencilOpValue).As("op");
+
+const stencilBlock = Element("StencilBlock")  
+  .Token(/Stencil/i)
+  .BeginScope(Token("{"))
+  .ZeroOrMore(stencilCompBack, stencilPassBack, stencilFailBack, stencilZFailBack,
+    stencilCompFront, stencilPassFront, stencilFailFront, stencilZFailFront,
+    stencilRef, stencilReadMask, stencilWriteMask,
+    stencilComp, stencilPass, stencilFail, stencilZFail).As("states")
+  .EndScope(Token("}"));
+
+// 6.11 ColorMaterial (legacy)
+const colorMaterialCommand = Element("ColorMaterialCommand")  
+  .Token(LiteralMatch(/ColorMaterial/i, id_exp))
+  .OneOffToken(
+    LiteralMatch(/AmbientAndDiffuse/i, id_exp),
+    LiteralMatch(/Emission/i, id_exp)
+  ).As("value");
+
+// 6.12 Lighting (legacy)
+const lightingCommand = Element("LightingCommand")  
+  .Token(LiteralMatch(/Lighting/i, id_exp))
+  .Expects(onOffValue).As("value");
+
+// 6.13 Conservative Rasterization
+const conservativeCommand = Element("ConservativeCommand")  
+  .Token(LiteralMatch(/Conservative/i, id_exp))
+  .Expects(onOffValue).As("value");
+
+// 6.14 AlphaTest (legacy)
+
+const alphaTestMode = Element("AlphaTestMode")  
+  .Expects(compareFunction).As("func")
+  .OneOff(
+    propRef,
+    number
+  ).As("val");
+
+const alphaTestCommand = Element("AlphaTestCommand")  
+  .Token(LiteralMatch(/AlphaTest/i, id_exp))
+  .OneOffToken(
+    LiteralMatch(/Off/i, id_exp),
+    alphaTestMode
+  ).As("mode");
+
+// 6.15 Fog Block (legacy)
+const fogMode = Element("FogMode")
+  .OneOffToken(
+    LiteralMatch(/Off/i, id_exp),
+    LiteralMatch(/Global/i, id_exp),
+    LiteralMatch(/Linear/i, id_exp),
+    LiteralMatch(/Exp2/i, id_exp),
+    LiteralMatch(/Exp/i, id_exp)
+  );
+
+const fogStateRange = Element("FogStateRange")
+  .Token(LiteralMatch(/Range/i, id_exp))
+  .Expects(number).As("min")
+  .Token(",")
+  .Expects(number).As("max");
+
+const fogStateMode = Element("FogStateMode").Token(LiteralMatch(/Mode/i, id_exp)).Expects(fogMode).As("mode");
+const fogStateColor = Element("FogStateColor").Token(/Color/i).Expects(vectorLiteral).As("color");
+const fogStateDensity = Element("FogStateDensity").Token(LiteralMatch(/Density/i, id_exp)).Expects(number).As("density");
+
+const fogBlock = Element("FogBlock")  
+  .Token(/Fog/i)
+  .BeginScope(Token("{"))
+  .Optional(fogStateMode, fogStateColor, fogStateDensity, fogStateRange).As("states")
+  .EndScope(Token("}"));
+
+// 6.16 SeparateSpecular (legacy)
+const separateSpecularCommand = Element("SeparateSpecularCommand")  
+  .Token(LiteralMatch(/SeparateSpecular/i, id_exp))
+  .Expects(onOffValue).As("value");
+
+// Render State Groupings
+const renderState = Element("RenderState")
+  .ZeroOrMore(
+    blendCommand,
+    blendOpCommand,
+    zWriteCommand,
+    zTestCommand,
+    zClipCommand,
+    cullCommand,
+    offsetCommand,
+    colorMaskCommand,
+    alphaToMaskCommand,
+    stencilBlock,
+    colorMaterialCommand,
+    lightingCommand,
+    conservativeCommand,
+    alphaTestCommand,
+    fogBlock,
+    separateSpecularCommand
+  );
+
+// --- Section 4: LOD ---
+const lodDecl = Element("LODDecl")  
+  .Token(LiteralMatch(/LOD/i, id_exp))
+  .Expects(integerLiteral).As("value");
+
+// --- Section 3: Tags Block ---
+const tagEntry = Element("TagEntry")  
+  .Expects(string).As("key")
+  .Token("=")
+  .Expects(string).As("value");
+
+const tagsBlock = Element("TagsBlock")  
+  .Token(/Tags/i)
+  .BeginScope(Token("{"))
+  .ZeroOrMoreToken(tagEntry).As("entries")
+  .EndScope(Token("}"));
+
+// --- Section 7: Shader Program Blocks (Opaque) ---
+const cgProgram = Token(/CGPROGRAM[\s\S]*?ENDCG/, "programBlock");
+const hlslProgram = Token(/HLSLPROGRAM[\s\S]*?ENDHLSL/, "programBlock");
+const glslProgram = Token(/GLSLPROGRAM[\s\S]*?ENDGLSL/, "programBlock");
+
+const cgInclude = Token(/CGINCLUDE[\s\S]*?ENDCG/, "programBlock");
+const hlslInclude = Token(/HLSLINCLUDE[\s\S]*?ENDHLSL/, "programBlock");
+const glslInclude = Token(/GLSLINCLUDE[\s\S]*?ENDGLSL/, "programBlock");
+
+const programBlock = Element("program_block")  
+  .OneOff(
+    cgProgram,
+    hlslProgram,
+    glslProgram,
+    cgInclude,
+    hlslInclude,
+    glslInclude
+  );
+
+const includeBlock = Element("include_block")  
+  .OneOff(
+    cgInclude,
+    hlslInclude,
+    glslInclude
+  );
+
+// --- Section 5: Pass Types ---
+const nameDecl = Element("NameDecl")  
+  .Token(/Name/i)
+  .Expects(string).As("value");
+
+const passBlock = Element("PassBlock")  
+  .Token(/Pass/i)
+  .BeginScope(Token("{"))
+  .ZeroOrMore(
+    tagsBlock,
+    nameDecl,
+    lodDecl,
+    renderState,
+    includeBlock,
+    programBlock).As("contents")
+  .EndScope(Token("}"));
+
+const grabPass = Element("GrabPass")
+  .Token(/GrabPass/i)
+  .BeginScope(Token("{"))
+  .Optional(string).As("textureName")
+  .EndScope(Token("}"));
+
+const usePass = Element("UsePass") 
+  .Token(/UsePass/i)
+  .Expects(string).As("passName");
+
+// --- Section 2: SubShader ---
+
+const subShader = Element("SubShaderBlock")  
+  .Token(/SubShader/i)
+  .BeginScope(Token("{"))
+  .ZeroOrMore(passBlock,
+    grabPass,
+    usePass,
+    tagsBlock,
+    lodDecl,
+    renderState,
+    includeBlock,
+    programBlock).As("contents")
+  .EndScope(Token("}"));
+
+// --- Section 1: Properties Block ---
+const propertyName = id;
+
+const attribute = Element("Attribute")  
+  .BeginScope(Token("["))
+  .Expects(id).As("name")
+  .Optional(
+    new SyntaxElement("AttributeArgs")
+      .BeginScope(Token("("))
+      .SeparatedByToken(string, number, id, ",").As("args")
+      .EndScope(Token(")"))
+  )
+  .EndScope(Token("]"));
+
+const rangeType = Element("RangeType")  
+  .Token(/Range/i)
+  .BeginScope(Token("("))
+  .Expects(number).As("min")
+  .Token(",")
+  .Expects(number).As("max")
+  .EndScope(Token(")"));
+
+const textureDefault = Element("TextureDefault")  
+  .Expects(string).As("texName")
+  .BeginScope(Token("{"))
+  .ZeroOrMore(id).As("options")
+  .EndScope(Token("}"));
+
+const property = Element("Property")  
+  .ZeroOrMore(attribute).As("attributes")
+  .Expects(propertyName).As("name")
+  .BeginScope(Token("("))
+  .Expects(string).As("displayName")
+  .Token(",")
+  .OneOffToken(
+    rangeType,
+    Regex(/CubeArray/i),
+    Regex(/2DArray/i),
+    Regex(/Color/i),
+    Regex(/3D/i),
+    Regex(/2D/i),
+    Regex(/Cube/i),
+    Regex(/Integer/i),
+    Regex(/Int/i),
+    Regex(/Float/i),
+    Regex(/Vector/i),
+    Regex(/Any/i)
+  ).As("type")
+  .EndScope(Token(")"))
+  .Token("=")
+  .OneOff(
+    vectorLiteral,
+    textureDefault,
+    number
+  ).As("defaultValue");
+
+const propertiesBlock = Element("PropertiesBlock")  
+  .Token(/Properties/i)
+  .BeginScope(Token("{"))
+  .ZeroOrMore(property).As("properties")
+  .EndScope(Token("}"));
+
+// --- Section 9: Category Block (legacy) ---
+
+const categoryBlock = Element("CategoryBlock")  
+  .Token(/Category/i)
+  .BeginScope(Token("{"))
+  .Optional(tagsBlock)
+  .Optional(lodDecl)
+  .OneOrMore(renderState)
+  .OneOrMore
+    (
+      subShader,
+      tagsBlock,
+      lodDecl,
+      renderState,
+      includeBlock,
+      programBlock
+    ).As("contents")
+  .EndScope(Token("}"));
+
+// --- Top-Level Structure ---
+const fallbackDecl = Element("FallbackDecl")  
+  .Token(LiteralMatch(/Fallback/i, id_exp))
+  .OneOffToken(string, LiteralMatch(/Off/i, id_exp)).As("value");
+
+const customEditorDecl = Element("CustomEditorDecl")  
+  .Token(/CustomEditor/i)
+  .Token(string).As("value");
+
+const root = Element("ShaderBody")
+  .Token(/Shader/i)
+  .Token(string).As("shaderName")
+  .BeginScope(Token("{"))
+  .Optional(propertiesBlock)
+  .OneOrMoreToken(subShader, categoryBlock)
+  .Optional(fallbackDecl, customEditorDecl)
+  .EndScope(Token("}"));

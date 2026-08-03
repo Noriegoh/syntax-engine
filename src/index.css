@@ -1,0 +1,458 @@
+@import "tailwindcss";
+
+/* Custom Scrollbars */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.2);
+  border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.45);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+/* Firefox scrollbars */
+.custom-scrollbar {
+  scrollbar-width: auto;
+  scrollbar-color: rgba(255, 255, 255, 0.25) rgba(0, 0, 0, 0.1);
+}
+
+/* Custom Overrides for CodeMirror Autocomplete Tooltips */
+.cm-tooltip.cm-tooltip-autocomplete {
+  background-color: #0d0f12 !important; /* deep rich dark background matching the theme */
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  border-radius: 0.5rem !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.5) !important;
+  font-family: 'Fira Code', 'JetBrains Mono', monospace !important;
+  font-size: 11px !important;
+}
+
+.cm-tooltip-autocomplete > ul {
+  max-height: 250px !important;
+  padding: 4px 0 !important;
+  border-radius: 0.5rem !important;
+  overflow: hidden !important;
+}
+
+/* Custom Overrides for CodeMirror Autocomplete Info panel */
+.cm-tooltip.cm-completionInfo {
+  background-color: #111318 !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  border-radius: 0.5rem !important;
+  color: #e2e8f0 !important;
+  padding: 10px 14px !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+  font-size: 11.5px !important;
+  line-height: 1.5 !important;
+  max-width: 340px !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6), 0 8px 10px -6px rgba(0, 0, 0, 0.6) !important;
+  z-index: 200 !important;
+}
+
+.cm-completionInfo.cm-completionInfo-right {
+  margin-left: 8px !important;
+}
+
+.cm-completionInfo.cm-completionInfo-left {
+  margin-right: 8px !important;
+}
+
+.cm-tooltip-autocomplete > ul > li {
+  padding: 6px 12px !important;
+  color: #94a3b8 !important; /* slate-400 */
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background-color: rgba(99, 102, 241, 0.2) !important; /* indigo-500 @ 20% */
+  color: #f1f5f9 !important; /* slate-100 */
+}
+
+/* Highlight matching letters */
+.cm-completionMatchedText {
+  color: #6366f1 !important; /* indigo-500 */
+  text-decoration: none !important;
+  font-weight: 600 !important;
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionMatchedText {
+  color: #818cf8 !important; /* indigo-400 */
+}
+
+.cm-completionDetail {
+  font-style: normal !important;
+  color: #64748b !important; /* slate-500 */
+  margin-left: 8px !important;
+  font-size: 10px !important;
+}
+
+.cm-completionIcon {
+  display: inline-block !important;
+  width: 1.25rem !important;
+  text-align: center !important;
+  margin-right: 6px !important;
+  opacity: 0.6 !important;
+}
+
+/* Custom Overrides for CodeMirror Search/Find-and-Replace Panels */
+.cm-panel, 
+.cm-panels, 
+.cm-search,
+.cm-search-panel {
+  background-color: #0d0f12 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.1) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1) !important;
+  color: #cbd5e1 !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+  font-size: 11.5px !important;
+  padding: 12px 16px !important;
+  display: flex !important;
+  flex-flow: row wrap !important;
+  align-items: center !important;
+  gap: 12px !important;
+}
+
+/* Style all panels wrapper just in case */
+.cm-panels-bottom, .cm-panels-top {
+  background-color: #0d0f12 !important;
+  border: none !important;
+}
+
+/* Style inputs inside the search panel */
+.cm-panel input[type="text"],
+.cm-panel input:not([type="checkbox"]),
+.cm-search input,
+.cm-search-panel input {
+  background-color: rgba(15, 23, 42, 0.6) !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  border-radius: 0.375rem !important;
+  color: #f1f5f9 !important;
+  padding: 5px 10px !important;
+  font-family: 'Fira Code', 'JetBrains Mono', monospace !important;
+  font-size: 11px !important;
+  outline: none !important;
+  width: 180px !important;
+  margin: 0 !important;
+}
+
+.cm-panel input:focus,
+.cm-search input:focus,
+.cm-search-panel input:focus {
+  border-color: rgba(99, 102, 241, 0.6) !important;
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.3) !important;
+}
+
+/* Style all buttons inside the panel with high specificity to override defaults */
+.cm-editor button,
+.cm-editor .cm-button,
+.cm-panel button,
+.cm-panels button,
+.cm-search button,
+.cm-search-panel button,
+[class*="cm-"] button,
+button.cm-button,
+.cm-panel .cm-button,
+.cm-search .cm-button,
+.cm-search-panel .cm-button,
+.cm-panels .cm-button {
+  background: rgba(255, 255, 255, 0.08) !important;
+  background-image: none !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  border-radius: 0.375rem !important;
+  color: #e2e8f0 !important;
+  cursor: pointer !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  padding: 5px 12px !important;
+  text-transform: capitalize !important;
+  transition: all 0.15s ease !important;
+  margin: 0 !important;
+}
+
+.cm-editor button:hover,
+.cm-editor .cm-button:hover,
+.cm-panel button:hover,
+.cm-panels button:hover,
+.cm-search button:hover,
+.cm-search-panel button:hover,
+[class*="cm-"] button:hover,
+button.cm-button:hover,
+.cm-panel .cm-button:hover,
+.cm-search .cm-button:hover,
+.cm-search-panel .cm-button:hover,
+.cm-panels .cm-button:hover {
+  background: rgba(255, 255, 255, 0.16) !important;
+  background-image: none !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.3) !important;
+}
+
+/* Clean up of close button alignment and design */
+.cm-panel button[name=close],
+.cm-search button[name=close],
+.cm-panel .cm-button-close,
+.cm-panel button[title*="close"],
+.cm-panel button[aria-label*="close"] {
+  background: none !important;
+  border: none !important;
+  font-size: 16px !important;
+  font-weight: 300 !important;
+  color: #64748b !important;
+  padding: 0 6px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  margin-left: auto !important;
+  cursor: pointer !important;
+}
+
+.cm-panel button[name=close]:hover,
+.cm-panel .cm-button-close:hover {
+  color: #f87171 !important;
+}
+
+/* Style label/options elements (e.g., match case, regexp) */
+.cm-panel label,
+.cm-search label,
+.cm-search-panel label {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  color: #94a3b8 !important;
+  font-size: 11px !important;
+  cursor: pointer !important;
+  user-select: none !important;
+}
+
+/* Custom Checkboxed style */
+.cm-panel label input[type=checkbox],
+.cm-search label input[type=checkbox],
+.cm-search-panel label input[type=checkbox] {
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  width: 13px !important;
+  height: 13px !important;
+  border: 1px solid rgba(255, 255, 255, 0.2) !important;
+  border-radius: 3px !important;
+  background-color: rgba(15, 23, 42, 0.4) !important;
+  display: inline-grid !important;
+  place-content: center !important;
+  outline: none !important;
+  cursor: pointer !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.cm-panel label input[type=checkbox]::before,
+.cm-search label input[type=checkbox]::before {
+  content: "" !important;
+  width: 7px !important;
+  height: 7px !important;
+  transform: scale(0) !important;
+  transition: 120ms transform ease-in-out !important;
+  box-shadow: inset 1em 1em #6366f1 !important;
+  border-radius: 1px !important;
+}
+
+.cm-panel label input[type=checkbox]:checked::before,
+.cm-search label input[type=checkbox]:checked::before {
+  transform: scale(1) !important;
+}
+
+.cm-panel label input[type=checkbox]:checked,
+.cm-search label input[type=checkbox]:checked {
+  border-color: #6366f1 !important;
+}
+
+/* Custom Overrides for general selection in CodeMirror to prevent bright blocks */
+.cm-editor .cm-selectionBackground,
+.cm-editor.cm-focused .cm-selectionBackground,
+.cm-selectionBackground,
+.cm-panels .cm-selectionBackground,
+.cm-content::selection,
+.cm-content *::selection,
+::selection {
+  background-color: rgba(99, 102, 241, 0.3) !important;
+}
+
+::-moz-selection {
+  background-color: rgba(99, 102, 241, 0.3) !important;
+}
+
+/* Custom highly visible diagnostic squiggles for CodeMirror 6 */
+.cm-lintRange {
+  background-position: bottom left !important;
+  background-repeat: repeat-x !important;
+}
+
+.cm-lintRange-error {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3'%3E%3Cpath d='M0 2.5 L3 0 L6 2.5 L6 3 L3 0.5 L0 3 Z' fill='%23ef4444'/%3E%3C/svg%3E") !important;
+  background-color: rgba(239, 68, 68, 0.18) !important;
+  background-position: bottom left !important;
+  background-repeat: repeat-x !important;
+  background-size: 6px 3px !important;
+  padding-bottom: 1px !important;
+  border-bottom: none !important;
+}
+
+.cm-lintRange-warning {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3'%3E%3Cpath d='M0 2.5 L3 0 L6 2.5 L6 3 L3 0.5 L0 3 Z' fill='%23f59e0b'/%3E%3C/svg%3E") !important;
+  background-color: rgba(245, 158, 11, 0.12) !important;
+  background-position: bottom left !important;
+  background-repeat: repeat-x !important;
+  background-size: 6px 3px !important;
+  padding-bottom: 1px !important;
+  border-bottom: none !important;
+}
+
+/* Custom Lint Gutter Marker customization */
+.cm-gutterElement:has(.cm-lint-marker) {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 0 !important;
+}
+
+.cm-lint-marker {
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 50% !important;
+  display: inline-block !important;
+  content: "" !important;
+  margin: 0 auto !important;
+}
+
+.cm-lint-marker-error {
+  background-color: #ef4444 !important;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.8) !important;
+}
+
+.cm-lint-marker-warning {
+  background-color: #f59e0b !important;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.8) !important;
+}
+
+/* Custom Tooltip Container for Lint Diagnostics */
+.cm-tooltip.cm-tooltip-lint {
+  background-color: #0f172a !important; /* deep rich blue slate matching editor theme */
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  border-radius: 0.5rem !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6), 0 8px 10px -6px rgba(0, 0, 0, 0.6) !important;
+  color: #e2e8f0 !important;
+  max-width: 360px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  z-index: 300 !important;
+}
+
+.cm-tooltip-lint .cm-diagnostics,
+.cm-tooltip-lint .cm-diagnostic {
+  background-color: #0f172a !important; /* prevent default white background from leaking */
+  color: #cbd5e1 !important;
+}
+
+.cm-tooltip-lint .cm-diagnostic {
+  padding: 10px 14px !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+  font-size: 11.5px !important;
+  line-height: 1.5 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  color: #cbd5e1 !important;
+}
+
+.cm-tooltip-lint .cm-diagnostic:last-child {
+  border-bottom: none !important;
+}
+
+.cm-tooltip-lint .cm-diagnostic-error {
+  border-left: 3px solid #ef4444 !important;
+}
+
+.cm-tooltip-lint .cm-diagnostic-warning {
+  border-left: 3px solid #f59e0b !important;
+}
+
+.cm-tooltip-lint .cm-diagnosticText {
+  white-space: pre-wrap !important;
+}
+
+.cm-tooltip-lint .cm-diagnosticSource {
+  font-size: 10px !important;
+  text-transform: uppercase !important;
+  font-weight: 600 !important;
+  opacity: 0.6 !important;
+  margin-right: 6px !important;
+}
+
+/* Custom Hover Tooltip styling (overriding CodeMirror default hover tooltips) */
+.cm-tooltip:not(.cm-tooltip-autocomplete):not(.cm-tooltip-lint) {
+  background-color: #0f172a !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  border-radius: 0.5rem !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6), 0 8px 10px -6px rgba(0, 0, 0, 0.6) !important;
+  color: #f1f5f9 !important;
+  padding: 10px 14px !important;
+  font-family: 'Inter', system-ui, sans-serif !important;
+  font-size: 12px !important;
+  line-height: 1.5 !important;
+  max-width: 320px !important;
+  z-index: 400 !important;
+}
+
+.cm-hover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.cm-hover-type {
+  font-size: 10px;
+  background-color: rgba(99, 102, 241, 0.2);
+  color: #a5b4fc;
+  padding: 1px 5px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  font-family: inherit;
+}
+
+.cm-hover-body {
+  color: #cbd5e1;
+  font-size: 11.5px;
+}
+
+.cm-hover-shortcut {
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: #38bdf8;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 5px;
+  font-style: italic;
+}
+
+/* IDE-style Cmd/Ctrl Goto Definition Interactive Links */
+.cm-goto-link {
+  text-decoration: underline !important;
+  text-underline-offset: 3px !important;
+  text-decoration-color: #38bdf8 !important;
+  text-decoration-thickness: 1.5px !important;
+  color: #38bdf8 !important;
+  cursor: pointer !important;
+}
+
+
+

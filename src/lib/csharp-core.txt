@@ -1,0 +1,2195 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
+namespace __NAMESPACE_NAME__
+{
+    public interface ITextDocument
+    {
+        int Length { get; }
+        ReadOnlyMemory<char> GetText(int start, int length);
+        char this[int index] { get; }
+        int GetLineEnd(int offset);
+        int GetLineEnding(int offset);
+    }
+
+    public static class ParserExtensions
+    {
+        public delegate GreenNode CreateTerminalFunc(NodeStructure structure, string value, int ruleId, int width);
+        public delegate bool DfaMatcher(ITextDocument text, int offset, out string matchValue);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool MatchLiteral(ITextDocument text, int offset, string literal, int literalLength, bool ignoreCase = false)
+        {
+            if (offset + literalLength > text.Length) return false;
+            return text.GetText(offset, literalLength).Span.Equals(
+                literal.AsSpan(),
+                ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool MatchCharacter(ITextDocument text, int offset, char literal, bool ignoreCase = false)
+        {
+            if (offset >= text.Length) return false;
+            ReadOnlyMemory<char> segment = text.GetText(offset, 1);
+            if (ignoreCase)
+            {
+                return char.ToLowerInvariant(segment.Span[0]) == char.ToLowerInvariant(literal);
+            }
+            return segment.Span[0] == literal;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool MatchRegex(ITextDocument text, int offset, System.Text.RegularExpressions.Regex regex, out string matchedValue)
+        {
+            matchedValue = string.Empty;
+            if (offset >= text.Length) return false;
+            int lineEndingLength = text.GetLineEnding(offset);
+            if (lineEndingLength <= 0) return false;
+            ReadOnlyMemory<char> lineText = text.GetText(offset, lineEndingLength);
+            if (lineText.Length <= 0) return false;
+            string slice = lineText.ToString();
+            var match = regex.Match(slice);
+            if (match.Success && match.Index == 0)
+            {
+                matchedValue = match.Value;
+                return true;
+            }
+            return false;
+        }
+
+
+
+
+        public static bool MatchAndAddCharacter(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            char lit,
+            string esc,
+            bool ignoreCase,
+            ref int currentOffset,
+            ref bool hasCommitted,
+            ref int localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            ref bool panicked,
+            bool isRoot,
+            ParserContext ctx,
+            string expectedMsg,
+            out ParseResult failRes)
+        {
+            failRes = null;
+            if (panicked) return true;
+
+            localMaxOffset = Math.Max(localMaxOffset, currentOffset + 1);
+            if (MatchCharacter(text, currentOffset, lit, ignoreCase))
+            {
+                string matchedText = ignoreCase ? text.GetText(currentOffset, 1).ToString() : esc;
+                results.Add(createTerminal(NodeStructure.Literal, matchedText, ruleId, 1));
+                currentOffset += 1;
+                hasCommitted = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out failRes);
+        }
+
+        public static bool MatchAndAddLiteral(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            string lit,
+            int litLen,
+            bool ignoreCase,
+            ref int currentOffset,
+            ref bool hasCommitted,
+            ref int localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            ref bool panicked,
+            bool isRoot,
+            ParserContext ctx,
+            string expectedMsg,
+            out ParseResult failRes)
+        {
+            failRes = null;
+            if (panicked) return true;
+
+            localMaxOffset = Math.Max(localMaxOffset, currentOffset + litLen);
+            if (MatchLiteral(text, currentOffset, lit, litLen, ignoreCase))
+            {
+                string matchedText = ignoreCase ? text.GetText(currentOffset, litLen).ToString() : lit;
+                results.Add(createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen));
+                currentOffset += litLen;
+                hasCommitted = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out failRes);
+        }
+
+        public static bool MatchAndAddDfa(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            int dfaId,
+            NodeStructure structure,
+            DfaMatcher matcher,
+            ref int currentOffset,
+            ref bool hasCommitted,
+            ref int localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            ref bool panicked,
+            bool isRoot,
+            ParserContext ctx,
+            string expectedMsg,
+            out ParseResult failRes)
+        {
+            failRes = null;
+            if (panicked) return true;
+
+            long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
+            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            {
+                if (matcher(text, currentOffset, out mval))
+                {
+                    ctx.DfaCache[cacheKey] = mval;
+                }
+                else
+                {
+                    mval = null;
+                    ctx.DfaCache[cacheKey] = null;
+                }
+            }
+
+            if (mval != null)
+            {
+                int len = mval.Length;
+                results.Add(createTerminal(structure, mval, ruleId, len));
+                currentOffset += len;
+                hasCommitted = true;
+                localMaxOffset = Math.Max(localMaxOffset, currentOffset);
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out failRes);
+        }
+
+        public static bool MatchAndAddDfaStrict(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            int dfaId,
+            DfaMatcher matcher,
+            string targetLiteral,
+            bool ignoreCase,
+            ref int currentOffset,
+            ref bool hasCommitted,
+            ref int localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            ref bool panicked,
+            bool isRoot,
+            ParserContext ctx,
+            string expectedMsg,
+            out ParseResult failRes)
+        {
+            failRes = null;
+            if (panicked) return true;
+
+            long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
+            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            {
+                if (matcher(text, currentOffset, out mval))
+                {
+                    ctx.DfaCache[cacheKey] = mval;
+                }
+                else
+                {
+                    mval = null;
+                    ctx.DfaCache[cacheKey] = null;
+                }
+            }
+
+            if (mval != null)
+            {
+                if (string.Equals(mval, targetLiteral, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                {
+                    int len = mval.Length;
+                    results.Add(createTerminal(NodeStructure.Literal, mval, ruleId, len));
+                    currentOffset += len;
+                    hasCommitted = true;
+                    localMaxOffset = Math.Max(localMaxOffset, currentOffset);
+                    return true;
+                }
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out failRes);
+        }
+
+        public static bool ParseAndAddElement(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            Func<ITextDocument, int, SpatialCSTIndex, ParserContext, ParseResult> parseFunc,
+            SpatialCSTIndex memo,
+            ref int currentOffset,
+            ref bool hasCommitted,
+            ref int localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            ref bool panicked,
+            bool isRoot,
+            ParserContext ctx,
+            string expectedMsg,
+            out ParseResult failRes)
+        {
+            failRes = null;
+            if (panicked) return true;
+
+            ParseResult res = parseFunc(text, currentOffset, memo, ctx);
+            localMaxOffset = Math.Max(localMaxOffset, res.DependencyLimit);
+            if (res.Success)
+            {
+                if (res.Node != null && (res.Node.Width > 0 || res.Node.Structure == NodeStructure.Eof))
+                {
+                    results.Add(res.Node);
+                }
+                currentOffset = res.NewOffset;
+                hasCommitted = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, res.Error ?? expectedMsg, ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out failRes);
+        }
+
+        public static bool SpeculativeMatchCharacter(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            char lit,
+            string esc,
+            bool ignoreCase,
+            int currentOffset,
+            ref int localMaxOffset,
+            ParserContext ctx,
+            out GreenNode parsedNode,
+            out int newOffset)
+        {
+            localMaxOffset = Math.Max(localMaxOffset, currentOffset + 1);
+            if (MatchCharacter(text, currentOffset, lit, ignoreCase))
+            {
+                string matchedText = ignoreCase ? text.GetText(currentOffset, 1).ToString() : esc;
+                parsedNode = createTerminal(NodeStructure.Literal, matchedText, ruleId, 1);
+                newOffset = currentOffset + 1;
+                return true;
+            }
+            parsedNode = null;
+            newOffset = currentOffset;
+            return false;
+        }
+
+        public static bool SpeculativeMatchLiteral(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            string lit,
+            int litLen,
+            bool ignoreCase,
+            int currentOffset,
+            ref int localMaxOffset,
+            ParserContext ctx,
+            out GreenNode parsedNode,
+            out int newOffset)
+        {
+            localMaxOffset = Math.Max(localMaxOffset, currentOffset + litLen);
+            if (MatchLiteral(text, currentOffset, lit, litLen, ignoreCase))
+            {
+                string matchedText = ignoreCase ? text.GetText(currentOffset, litLen).ToString() : lit;
+                parsedNode = createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen);
+                newOffset = currentOffset + litLen;
+                return true;
+            }
+            parsedNode = null;
+            newOffset = currentOffset;
+            return false;
+        }
+
+        public static bool SpeculativeMatchDfa(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int dfaId,
+            DfaMatcher matcher,
+            int currentOffset,
+            ref int localMaxOffset,
+            ParserContext ctx,
+            out GreenNode parsedNode,
+            out int newOffset)
+        {
+            long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
+            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            {
+                if (matcher(text, currentOffset, out mval))
+                {
+                    ctx.DfaCache[cacheKey] = mval;
+                }
+                else
+                {
+                    mval = null;
+                    ctx.DfaCache[cacheKey] = null;
+                }
+            }
+
+            if (mval != null)
+            {
+                int len = mval.Length;
+                parsedNode = createTerminal(NodeStructure.Token, mval, ruleId, len);
+                newOffset = currentOffset + len;
+                localMaxOffset = Math.Max(localMaxOffset, newOffset);
+                return true;
+            }
+            parsedNode = null;
+            newOffset = currentOffset;
+            localMaxOffset = Math.Max(localMaxOffset, currentOffset + 1);
+            return false;
+        }
+
+        public static bool SpeculativeMatchDfaStrict(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int dfaId,
+            DfaMatcher matcher,
+            string targetLiteral,
+            bool ignoreCase,
+            int currentOffset,
+            ref int localMaxOffset,
+            ParserContext ctx,
+            out GreenNode parsedNode,
+            out int newOffset)
+        {
+            long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
+            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            {
+                if (matcher(text, currentOffset, out mval))
+                {
+                    ctx.DfaCache[cacheKey] = mval;
+                }
+                else
+                {
+                    mval = null;
+                    ctx.DfaCache[cacheKey] = null;
+                }
+            }
+
+            if (mval != null)
+            {
+                if (string.Equals(mval, targetLiteral, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                {
+                    int len = mval.Length;
+                    parsedNode = createTerminal(NodeStructure.Literal, mval, ruleId, len);
+                    newOffset = currentOffset + len;
+                    localMaxOffset = Math.Max(localMaxOffset, newOffset);
+                    return true;
+                }
+            }
+            parsedNode = null;
+            newOffset = currentOffset;
+            localMaxOffset = Math.Max(localMaxOffset, currentOffset + 1);
+            return false;
+        }
+
+        public static bool SpeculativeParseElement(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            Func<ITextDocument, int, SpatialCSTIndex, ParserContext, ParseResult> parseFunc,
+            SpatialCSTIndex memo,
+            int currentOffset,
+            ref int localMaxOffset,
+            ParserContext ctx,
+            out GreenNode parsedNode,
+            out int newOffset)
+        {
+            ParseResult res = parseFunc(text, currentOffset, memo, ctx);
+            localMaxOffset = Math.Max(localMaxOffset, res.DependencyLimit);
+            if (res.Success)
+            {
+                parsedNode = res.Node;
+                newOffset = res.NewOffset;
+                return true;
+            }
+            parsedNode = null;
+            newOffset = currentOffset;
+            return false;
+        }
+
+        public static bool TryRecover(
+            ITextDocument text, 
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int failStartOffset, 
+            int ruleId, 
+            int uniqueId,
+            string errorMsg, 
+            ref int localMaxOffset, 
+            List<GreenNode> results,
+            int truncateResultsCount, 
+            ref int currentOffsetRef, 
+            ref bool panicked, 
+            bool hasCommitted,
+            ParserContext ctx,
+            out ParseResult failResult
+        )
+        {
+            failResult = null;
+            if (ctx != null && ctx.IsRecoveringSkip)
+            {
+                failResult = new ParseResult
+                {
+                    Success = false,
+                    Error = errorMsg,
+                    NewOffset = failStartOffset,
+                    DependencyLimit = localMaxOffset,
+                    RuleId = ruleId
+                };
+                return false;
+            }
+
+            bool shouldRecover = hasCommitted;
+
+            int recoveredOffset = -1;
+            int recoveredRuleId = -1;
+            List<int> candidateUniqueIds = new List<int> { uniqueId };
+            if (parser.RuleNextSiblings.TryGetValue(uniqueId, out var sibs) && sibs != null)
+            {
+                foreach (int sibId in sibs)
+                {
+                    if (!candidateUniqueIds.Contains(sibId)) candidateUniqueIds.Add(sibId);
+                }
+            }
+            if (shouldRecover && ctx != null && ctx.ActiveRuleStack != null)
+            {
+                for (int sIdx = ctx.ActiveRuleStack.Count - 1; sIdx >= 0; sIdx--)
+                {
+                    int parentId = ctx.ActiveRuleStack[sIdx];
+                    if (parser.RuleIsLoop.Contains(parentId) && !candidateUniqueIds.Contains(parentId))
+                    {
+                        candidateUniqueIds.Add(parentId);
+                    }
+                    if (parser.RuleNextSiblings.TryGetValue(parentId, out var parentSibs) && parentSibs != null)
+                    {
+                        foreach (int sibId in parentSibs)
+                        {
+                            if (!candidateUniqueIds.Contains(sibId)) candidateUniqueIds.Add(sibId);
+                        }
+                    }
+                }
+            }
+
+            List<int> candidateRuleIds = new List<int>();
+            foreach (int uid in candidateUniqueIds)
+            {
+                int rid = parser.RuleIdMapping.TryGetValue(uid, out var mappedId) ? mappedId : uid;
+                if (!candidateRuleIds.Contains(rid))
+                {
+                    candidateRuleIds.Add(rid);
+                }
+            }
+
+            List<ExpectedRule> expectedRules = new List<ExpectedRule>();
+            foreach (int candId in candidateRuleIds)
+            {
+                expectedRules.Add(new ExpectedRule { RuleId = candId, Description = "Rule " + candId });
+            }
+
+            if (shouldRecover && candidateRuleIds.Count > 0)
+            {
+                var recoveryMemo = new SpatialCSTIndex();
+                var candidateCtx = new ParserContext();
+                if (ctx != null && ctx.ActiveRuleStack != null)
+                {
+                    candidateCtx.ActiveRuleStack = new List<int>(ctx.ActiveRuleStack);
+                }
+                candidateCtx.IsRecoveringSkip = true;
+
+                for (int i = failStartOffset; i <= text.Length; i++)
+                {
+                    foreach (int candId in candidateRuleIds)
+                    {
+                        var res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
+                        if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.Length))
+                        {
+                            recoveredOffset = i;
+                            recoveredRuleId = candId;
+                            break;
+                        }
+                    }
+                    if (recoveredOffset != -1) break;
+                }
+            }
+
+            if (recoveredOffset != -1)
+            {
+                int len = recoveredOffset - failStartOffset;
+                string skipped = text.GetText(failStartOffset, len).ToString();
+                string snippet = skipped.Length > 25 ? skipped.Substring(0, 22) + "..." : skipped;
+                string msg = $"Syntax Error in parser: {errorMsg} at offset {failStartOffset}. Skipped \\\"{snippet}\\\" to sync.";
+                if (ctx != null)
+                {
+                    ctx.RecoveredErrors.Add(new ParseError { Message = msg, Offset = failStartOffset, RecoveredOffset = recoveredOffset, ExpectedRules = expectedRules });
+                }
+                var errNode = createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset);
+                results.Add(errNode);
+                
+                if (recoveredRuleId == ruleId)
+                {
+                    var res = parser.ParseRule(ruleId, text, recoveredOffset, new SpatialCSTIndex(), ctx);
+                    if (res != null && res.Node != null)
+                    {
+                        results.Add(res.Node);
+                    }
+                    currentOffsetRef = res != null ? res.NewOffset : recoveredOffset;
+                    panicked = false;
+                    return true;
+                }
+                
+                currentOffsetRef = recoveredOffset;
+                panicked = true;
+                return true;
+            }
+
+            failResult = new ParseResult
+            {
+                Success = false,
+                Error = errorMsg,
+                NewOffset = failStartOffset,
+                DependencyLimit = localMaxOffset,
+                RuleId = ruleId
+            };
+            return false;
+        }
+    }
+    public class StringTextDocument : ITextDocument
+    {
+        private readonly string _text;
+        private readonly ReadOnlyMemory<char> _memory;
+        public int Length => _text.Length;
+
+        public StringTextDocument(string text)
+        {
+            _text = text ?? "";
+            _memory = _text.AsMemory();
+        }
+
+        public static (int editOffset, int removedLength, int insertedLength) FindDiff(ITextDocument oldText, ITextDocument newText)
+        {
+            return FindDiff(oldText is StringTextDocument oldStr ? oldStr._memory : oldText.GetText(0, oldText.Length),
+                            newText is StringTextDocument newStr ? newStr._memory : newText.GetText(0, newText.Length));
+        }
+
+        public static (int editOffset, int removedLength, int insertedLength) FindDiff(ReadOnlyMemory<char> oldStr, ReadOnlyMemory<char> newStr)
+        {
+            ReadOnlySpan<char> oldSpan = oldStr.Span;
+            ReadOnlySpan<char> newSpan = newStr.Span;
+            int prefix = 0;
+            while (prefix < oldSpan.Length && prefix < newSpan.Length && oldSpan[prefix] == newSpan[prefix])
+            {
+                prefix++;
+            }
+            int oldLen = oldSpan.Length - prefix;
+            int newLen = newSpan.Length - prefix;
+            int suffix = 0;
+            while (suffix < oldLen && suffix < newLen && oldSpan[oldSpan.Length - 1 - suffix] == newSpan[newSpan.Length - 1 - suffix])
+            {
+                suffix++;
+            }
+            int removedLength = oldLen - suffix;
+            int insertedLength = newLen - suffix;
+            return (prefix, removedLength, insertedLength);
+        }
+        public ReadOnlyMemory<char> GetText(int start, int length)
+        {
+            return _memory.Slice(start, length);
+        }
+        public char this[int index] => _text[index];
+        public int GetLineEnd(int offset)
+        {
+            if (offset < 0) return 0;
+            if (offset >= _text.Length) return _text.Length;
+            for (int i = offset; i < _text.Length; i++)
+            {
+                char c = _text[i];
+                if (c == '\r' || c == '\n') return i;
+            }
+            return _text.Length;
+        }
+        public int GetLineEnding(int offset)
+        {
+            if (offset < 0 || offset >= _text.Length) return 0;
+            int end = GetLineEnd(offset);
+            return end - offset;
+        }
+
+        public override string ToString() => _text;
+    }
+    public class ExpectedRule
+    {
+        public int RuleId { get; set; }
+        public string RuleType { get; set; }
+        public string Description { get; set; }
+        public string ElementName { get; set; }
+    }
+
+    public class ParseError
+    {
+        public string Message { get; set; }
+        public int Offset { get; set; }
+        public int? RecoveredOffset { get; set; }
+        public List<ExpectedRule> ExpectedRules { get; set; }
+    }
+    public class ParseResult
+    {
+        public bool Success { get; set; }
+        public GreenNode Node { get; set; }
+        public int NewOffset { get; set; }
+        public string Error { get; set; }
+        public int RuleId { get; set; }
+        public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
+        public int DependencyLimit { get; set; }
+        private RedNode _redNodeCache = null;
+        public RedNode Root
+        {
+            get
+            {
+                if (_redNodeCache != null) return _redNodeCache;
+                if (Node == null) return null;
+                _redNodeCache = RedNode.CreateRedNode(Node, null, 0);
+                return _redNodeCache;
+            }
+        }
+    }
+    public enum NodeStructure
+    {
+        Literal,
+        Token,
+        Eof,
+        ErrorNode,
+        ZeroOrMore,
+        OneOrMore,
+        Node
+    }
+
+    public abstract class GreenNode
+    {
+        public int Id { get; set; }
+        public NodeStructure Structure { get; }
+        public object Value { get; set; } // string or List<GreenNode>
+        public int RuleId { get; set; }
+        public int Width { get; set; }
+
+        public abstract object TypeObject { get; }
+
+        protected GreenNode(object value, int ruleId, int width, NodeStructure structure)
+        {
+            Id = System.Threading.Interlocked.Increment(ref _nextGreenNodeId);
+            Value = value;
+            RuleId = ruleId;
+            Width = width;
+            Structure = structure;
+        }
+
+        private static int _nextGreenNodeId = 0;
+
+        public abstract GreenNode CreateWith(NodeStructure structure, object value, int width);
+        public abstract RedNode CreateRedNode(RedNode parent, int offset);
+
+        public GreenNode ReplaceChild(GreenNode oldChild, GreenNode newChild)
+        {
+            if (Value is List<GreenNode> list)
+            {
+                var newList = new List<GreenNode>(list.Count);
+                int wDiff = 0;
+                bool found = false;
+                foreach (var child in list)
+                {
+                    if (!found && child == oldChild)
+                    {
+                        if (newChild != null) newList.Add(newChild);
+                        wDiff = (newChild?.Width ?? 0) - (oldChild?.Width ?? 0);
+                        found = true;
+                    }
+                    else
+                    {
+                        newList.Add(child);
+                    }
+                }
+                if (found)
+                {
+                    return CreateWith(Structure, newList, Width + wDiff);
+                }
+            }
+            return this;
+        }
+
+        public GreenNode ReplaceChildAt(int index, GreenNode newChild)
+        {
+            if (Value is List<GreenNode> list)
+            {
+                if (index < 0 || index >= list.Count) return this;
+                var newList = new List<GreenNode>(list);
+                var oldChild = newList[index];
+                newList[index] = newChild;
+                int wDiff = (newChild?.Width ?? 0) - (oldChild?.Width ?? 0);
+                return CreateWith(Structure, newList, Width + wDiff);
+            }
+            return this;
+        }
+
+        protected string EnsureTerminal()
+        {
+            if (Value is string str) return str;
+            throw new InvalidOperationException("This operation is only valid on a terminal token.");
+        }
+   
+        public string AsText() => EnsureTerminal();
+        public string AsLiteral() => EnsureTerminal();
+        public int AsInteger() => int.Parse(EnsureTerminal());
+        public float AsFloat() => float.Parse(EnsureTerminal(), System.Globalization.CultureInfo.InvariantCulture);
+        public byte AsByte() => byte.Parse(EnsureTerminal());
+        public sbyte AsSByte() => sbyte.Parse(EnsureTerminal());
+        public short AsInt16() => short.Parse(EnsureTerminal());
+        public ushort AsUInt16() => ushort.Parse(EnsureTerminal());
+        public int AsInt32() => int.Parse(EnsureTerminal());
+        public uint AsUInt32() => uint.Parse(EnsureTerminal());
+        public long AsInt64() => long.Parse(EnsureTerminal());
+        public ulong AsUInt64() => ulong.Parse(EnsureTerminal());
+        public float AsSingle() => float.Parse(EnsureTerminal(), System.Globalization.CultureInfo.InvariantCulture);
+        public double AsDouble() => double.Parse(EnsureTerminal(), System.Globalization.CultureInfo.InvariantCulture);
+        public bool AsBoolean() => bool.Parse(EnsureTerminal());
+    }
+
+    public abstract class GreenNode<TNodeType> : GreenNode where TNodeType : struct, System.Enum
+    {
+        public TNodeType Type { get; }
+        public override object TypeObject => Type;
+
+        protected GreenNode(object value, int ruleId, int width, TNodeType type, NodeStructure structure) 
+            : base(value, ruleId, width, structure)
+        {
+            Type = type;
+        }
+    }
+
+    public struct GreenNodeKey<TNodeType> : IEquatable<GreenNodeKey<TNodeType>>
+        where TNodeType : struct, System.Enum
+    {
+        public TNodeType Type { get; }
+        public NodeStructure Structure { get; }
+        public int Width { get; }
+        public object Value { get; }
+
+        public GreenNodeKey(TNodeType type, NodeStructure structure, int width, object value)
+        {
+            Type = type;
+            Structure = structure;
+            Width = width;
+            Value = value;
+        }
+
+        public bool Equals(GreenNodeKey<TNodeType> other)
+        {
+            if (!EqualityComparer<TNodeType>.Default.Equals(Type, other.Type) || Structure != other.Structure || Width != other.Width)
+            {
+                return false;
+            }
+            if (Value == null && other.Value == null) return true;
+            if (Value == null || other.Value == null) return false;
+            if (Value is string s1 && other.Value is string s2)
+            {
+                return s1 == s2;
+            }
+            if (Value is List<GreenNode> l1 && other.Value is List<GreenNode> l2)
+            {
+                if (l1.Count != l2.Count) return false;
+                for (int i = 0; i < l1.Count; i++)
+                {
+                    var e1 = l1[i];
+                    var e2 = l2[i];
+                    if (e1 == null && e2 == null) continue;
+                    if (e1 == null || e2 == null || e1.Id != e2.Id) return false;
+                }
+                return true;
+            }
+            return Value.Equals(other.Value);
+        }
+
+        public override bool Equals(object obj)
+        {
+            return obj is GreenNodeKey<TNodeType> other && Equals(other);
+        }
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int hash = 17;
+                hash = hash * 23 + Type.GetHashCode();
+                hash = hash * 23 + (int)Structure;
+                hash = hash * 23 + Width;
+                if (Value is string s)
+                {
+                    hash = hash * 23 + s.GetHashCode();
+                }
+                else if (Value is List<GreenNode> list)
+                {
+                    foreach (var child in list)
+                    {
+                        hash = hash * 23 + (child != null ? child.Id : 0);
+                    }
+                }
+                else if (Value != null)
+                {
+                    hash = hash * 23 + Value.GetHashCode();
+                }
+                return hash;
+            }
+        }
+    }
+    public class CSTNode
+    {
+        public int RuleId { get; set; }
+        public int Start { get; set; }
+        public int End { get; set; }
+        public int DependencyLimit { get; set; }
+        public ParseResult Result { get; set; }
+    }
+    public class SpatialCSTIndex
+    {
+        public Dictionary<int, Dictionary<int, CSTNode>> NodesByOffset { get; set; } = new Dictionary<int, Dictionary<int, CSTNode>>();
+        public int TotalNodes { get; set; } = 0;
+        public List<CSTNode> LastDiscardedNodes { get; set; } = new List<CSTNode>();
+        public bool Has(int ruleId, int offset)
+        {
+            if (NodesByOffset.TryGetValue(offset, out var ruleMap))
+            {
+                return ruleMap.ContainsKey(ruleId);
+            }
+            return false;
+        }
+        public ParseResult Get(int ruleId, int offset)
+        {
+            if (NodesByOffset.TryGetValue(offset, out var ruleMap))
+            {
+                if (ruleMap.TryGetValue(ruleId, out var node))
+                {
+                    return node.Result;
+                }
+            }
+            return null;
+        }
+        public bool TryGet(int ruleId, int offset, out ParseResult cached)
+        {
+            if(NodesByOffset.TryGetValue(offset, out var ruleMap))
+            {
+                if(ruleMap.TryGetValue(ruleId, out var node))
+                {
+                    cached = node.Result;
+                    return true;
+                }
+            }
+            cached = null;
+            return false;
+        }
+        public void Set(int ruleId, int offset, ParseResult result)
+        {
+            int dependencyLimit = result.DependencyLimit;
+            var node = new CSTNode
+            {
+                RuleId = ruleId,
+                Start = offset,
+                End = result.NewOffset,
+                DependencyLimit = dependencyLimit,
+                Result = result
+            };
+            if (!NodesByOffset.TryGetValue(offset, out var ruleMap))
+            {
+                ruleMap = new Dictionary<int, CSTNode>();
+                NodesByOffset[offset] = ruleMap;
+            }
+            if (!ruleMap.ContainsKey(ruleId))
+            {
+                TotalNodes++;
+            }
+            ruleMap[ruleId] = node;
+        }
+        public void Clear()
+        {
+            NodesByOffset.Clear();
+            TotalNodes = 0;
+            LastDiscardedNodes.Clear();
+        }
+        public void ApplyEdit(int editOffset, int removedLength, int delta)
+        {
+            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
+            int nextTotalNodes = 0;
+            var discarded = new List<CSTNode>();
+            foreach (var kvp in NodesByOffset)
+            {
+                int startOffset = kvp.Key;
+                foreach (var ruleKvp in kvp.Value)
+                {
+                    int ruleId = ruleKvp.Key;
+                    var node = ruleKvp.Value;
+                    int dependencyLimit = node.DependencyLimit;
+                    // Case 1: Parse started before the edit point
+                    if (node.Start < editOffset)
+                    {
+                        if (dependencyLimit >= editOffset)
+                        {
+                            discarded.Add(node);
+                            continue; // Overlaps with edit, discard
+                        }
+                        if (!nextNodesByOffset.TryGetValue(node.Start, out var rMap))
+                        {
+                            rMap = new Dictionary<int, CSTNode>();
+                            nextNodesByOffset[node.Start] = rMap;
+                        }
+                        rMap[ruleId] = node;
+                        nextTotalNodes++;
+                    }
+                    // Case 2: Parse started inside edited/deleted range
+                    else if (node.Start >= editOffset && node.Start < editOffset + removedLength)
+                    {
+                        discarded.Add(node);
+                        continue; // Discard completely
+                    }
+                    // Case 3: Parse started after the edited/deleted range
+                    else
+                    {
+                        int newStart = node.Start + delta;
+                        int newEnd = node.End + delta;
+                        int newDependencyLimit = node.DependencyLimit + delta;
+                        var shiftedResult = new ParseResult
+                        {
+                            Success = node.Result.Success,
+                            NewOffset = node.Result.NewOffset + delta,
+                            DependencyLimit = newDependencyLimit,
+                            Error = node.Result.Error,
+                            RuleId = node.Result.RuleId,
+                            Node = node.Result.Node, // Identity copy! O(1) shifting under Red-Green design!
+                            RecoveredErrors = node.Result.RecoveredErrors?.Select(err => new ParseError
+                            {
+                                Message = err.Message,
+                                Offset = err.Offset + delta
+                            }).ToList() ?? new List<ParseError>()
+                        };
+                        var shiftedNode = new CSTNode
+                        {
+                            RuleId = ruleId,
+                            Start = newStart,
+                            End = newEnd,
+                            DependencyLimit = newDependencyLimit,
+                            Result = shiftedResult
+                        };
+                        if (!nextNodesByOffset.TryGetValue(newStart, out var rMap))
+                        {
+                            rMap = new Dictionary<int, CSTNode>();
+                            nextNodesByOffset[newStart] = rMap;
+                        }
+                        rMap[ruleId] = shiftedNode;
+                        nextTotalNodes++;
+                    }
+                }
+            }
+            NodesByOffset = nextNodesByOffset;
+            TotalNodes = nextTotalNodes;
+            LastDiscardedNodes = discarded;
+        }
+    }
+    public class ParserContext
+    {
+        public List<int> ActiveRuleStack { get; set; } = new List<int>();
+        public int MaxOffset { get; set; } = -1;
+        public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
+        public bool IsRecoveringSkip { get; set; } = false;
+        public Dictionary<long, string> DfaCache { get; } = new Dictionary<long, string>();
+    }
+    public interface IParserRunner
+    {
+        Dictionary<int, int> RuleIdMapping { get; }
+        Dictionary<int, int[]> RuleNextSiblings { get; }
+        HashSet<int> RuleIsLoop { get; }
+        
+        ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+        ParseResult ParseRule(int ruleId, ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+    }
+
+    
+    public class IncrementalParser
+    {
+        private ITextDocument _lastText = null;
+        private SpatialCSTIndex _memo = new SpatialCSTIndex();
+        private ParseResult _lastResult = null;
+        public SpatialCSTIndex Memo => _memo;
+        public ITextDocument LastText => _lastText;
+        public void Clear()
+        {
+            _lastText = null;
+            _memo.Clear();
+            _lastResult = null;
+        }
+        public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
+        {
+            int delta = insertedLength - removedLength;
+            if (removedLength > 0 || insertedLength > 0)
+            {
+                _memo.ApplyEdit(editOffset, removedLength, delta);
+            }
+            _lastText = newText;
+        }
+        public ParseResult Parse(IParserRunner parser, string newText)
+        {
+            var newTextStr = new StringTextDocument(newText);
+            var diff = StringTextDocument.FindDiff(_lastText, newTextStr);
+            return Parse(parser, newTextStr, diff.editOffset, diff.removedLength, diff.insertedLength);
+        }
+
+        public ParseResult Parse(IParserRunner parser, ITextDocument newText, int editOffset, int removedLength, int insertedLength)
+        {
+            if (_lastText == null)
+            {
+                var context = new ParserContext();
+                var res = parser.Parse(newText, 0, _memo, context);
+                _lastText = newText;
+                _lastResult = res;
+                return _lastResult;
+            }
+            
+            ApplyEdit(editOffset, removedLength, insertedLength, newText);
+            int delta = insertedLength - removedLength;
+
+            // --- CONVERGENCE CHECK START ---
+            if (_lastResult != null && _lastResult.Node != null)
+            {
+                var candidates = new List<CSTNode>();
+                foreach (var node in _memo.LastDiscardedNodes)
+                {
+                    if (node.Start <= editOffset && node.DependencyLimit >= editOffset)
+                    {
+                        candidates.Add(node);
+                    }
+                }
+
+                if (candidates.Count > 0)
+                {
+                    candidates.Sort((a, b) => (a.End - a.Start).CompareTo(b.End - b.Start));
+
+                    foreach (var candidateNode in candidates)
+                    {
+                        var candidateCtx = new ParserContext();
+                        var result = parser.ParseRule(candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
+                        if (result != null && result.Success && result.Error == null)
+                        {
+                            if (result.NewOffset == candidateNode.End + delta)
+                            {
+                                var oldRoot = _lastResult.Node;
+                                var replacedRoot = ReplaceInGreenTree(
+                                    oldRoot,
+                                    0,
+                                    candidateNode.Start,
+                                    candidateNode.RuleId,
+                                    candidateNode.End - candidateNode.Start,
+                                    result.Node,
+                                    out bool matched,
+                                    out int widthDelta
+                                );
+
+                                if (matched && replacedRoot != null)
+                                {
+                                    var finalResult = new ParseResult
+                                    {
+                                        Success = _lastResult.Success,
+                                        NewOffset = _lastResult.NewOffset + delta,
+                                        DependencyLimit = _lastResult.DependencyLimit + delta,
+                                        Error = _lastResult.Error,
+                                        RuleId = _lastResult.RuleId,
+                                        Node = replacedRoot,
+                                        RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
+                                        {
+                                            Message = err.Message,
+                                            Offset = err.Offset + delta
+                                        }).ToList() ?? new List<ParseError>()
+                                    };
+
+                                    _lastText = newText;
+                                    _lastResult = finalResult;
+                                    return finalResult;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // --- CONVERGENCE CHECK END ---
+            
+            // Run regular incremental parsing, the nodes didn't converge.
+            var ctx = new ParserContext();
+            var nextRes = parser.Parse(newText, 0, _memo, ctx);
+            _lastText = newText;
+            _lastResult = nextRes;
+            return _lastResult;
+        }
+        public ParseResult Parse(IParserRunner parser)
+        {
+            if (_lastText == null)
+            {
+                throw new InvalidOperationException("No document has been parsed yet. Call Parse(parser, document) first.");
+            }
+            var ctx = new ParserContext();
+            var nextRes = parser.Parse(_lastText, 0, _memo, ctx);
+            _lastResult = nextRes;
+            return _lastResult;
+        }
+        private static GreenNode ReplaceInGreenTree(
+            GreenNode node,
+            int currentOffset,
+            int targetStart,
+            int targetRuleId,
+            int targetWidth,
+            GreenNode replacement,
+            out bool matched,
+            out int widthDelta
+        )
+        {
+            if (node == null)
+            {
+                matched = false;
+                widthDelta = 0;
+                return null;
+            }
+            bool isMatch = currentOffset == targetStart &&
+                           node.Width == targetWidth &&
+                           node.RuleId == targetRuleId;
+
+            if (isMatch)
+            {
+                matched = true;
+                int replacementWidth = replacement != null ? replacement.Width : 0;
+                widthDelta = replacementWidth - node.Width;
+                return replacement;
+            }
+
+            if (targetStart >= currentOffset + node.Width || targetStart < currentOffset)
+            {
+                matched = false;
+                widthDelta = 0;
+                return node;
+            }
+
+            object value = node.Value;
+            if (value is List<GreenNode> list)
+            {
+                int childOffset = currentOffset;
+                var newChildren = new List<GreenNode>();
+                bool matchedAny = false;
+                int accumulatedDelta = 0;
+
+                foreach (var childNode in list)
+                {
+                    if (childNode != null)
+                    {
+                        var resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetRuleId, targetWidth, replacement, out bool m, out int d);
+                        if (resNode != null)
+                        {
+                            newChildren.Add(resNode);
+                        }
+                        if (m)
+                        {
+                            matchedAny = true;
+                            accumulatedDelta += d;
+                        }
+                        childOffset += childNode.Width;
+                    }
+                    else
+                    {
+                        newChildren.Add(null);
+                    }
+                }
+
+                if (matchedAny)
+                {
+                    matched = true;
+                    widthDelta = accumulatedDelta;
+                    return node.CreateWith(node.Structure, newChildren, node.Width + accumulatedDelta);
+                }
+            }
+            else if (value is GreenNode childNode)
+            {
+                var resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetRuleId, targetWidth, replacement, out bool m, out int d);
+                if (m)
+                {
+                    matched = true;
+                    widthDelta = d;
+                    return resNode != null ? node.CreateWith(node.Structure, resNode, node.Width + d) : null;
+                }
+            }
+
+            matched = false;
+            widthDelta = 0;
+            return node;
+        }
+    }
+
+    public class QueryCapture
+    {
+        public string Name { get; set; }
+        public RedNode Node { get; set; }
+    }
+    public class QueryMatch
+    {
+        public int PatternIndex { get; set; }
+        public List<QueryCapture> Captures { get; set; } = new List<QueryCapture>();
+        public RedNode Node { get; set; }
+    }
+    public class QueryPattern
+    {
+        public string Type { get; set; } // "node", "literal", "wildcard", "alternation"
+        public string NodeType { get; set; }
+        public string LiteralValue { get; set; }
+        public List<QueryPattern> Children { get; set; } = new List<QueryPattern>();
+        public List<QueryPattern> Alternatives { get; set; } = new List<QueryPattern>();
+        public string Capture { get; set; }
+        public string Field { get; set; }
+        public char? Quantifier { get; set; } // '*', '+', '?'
+        public bool IsDescendant { get; set; }
+        public List<QueryPredicate> Predicates { get; set; } = new List<QueryPredicate>();
+    }
+    public class QueryPredicate
+    {
+        public string Operator { get; set; } // "#eq?", "#not-eq?", "#match?"
+        public string Capture { get; set; }
+        public string Value { get; set; }
+    }
+    public class RelativeQueryCapture
+    {
+        public string Name { get; set; }
+        public List<int> NodePath { get; set; }
+    }
+    public class RelativeQueryMatch
+    {
+        public int PatternIndex { get; set; }
+        public List<int> NodePath { get; set; }
+        public List<RelativeQueryCapture> Captures { get; set; }
+    }
+    public class CSTQuery
+    {
+        public Dictionary<int, string> RuleTokenNames { get; set; }
+        private static readonly ConditionalWeakTable<GreenNode, Dictionary<CSTQuery, List<RelativeQueryMatch>>> _greenQueryCache =
+            new ConditionalWeakTable<GreenNode, Dictionary<CSTQuery, List<RelativeQueryMatch>>>();
+        public List<QueryPattern> Patterns { get; set; }
+        public CSTQuery(string queryStr, Dictionary<int, string> ruleTokenNames = null)
+        {
+            Patterns = ParseQuery(queryStr);
+            RuleTokenNames = ruleTokenNames ?? new Dictionary<int, string>();
+        }
+        private enum TokenType
+        {
+            LPAREN, RPAREN, LBRACKET, RBRACKET, STRING, IDENTIFIER, CAPTURE, FIELD, QUANTIFIER, WILDCARD, PREDICATE
+        }
+        private class QueryToken
+        {
+            public TokenType Type { get; set; }
+            public string Value { get; set; }
+        }
+        private static List<QueryToken> TokenizeQuery(string queryStr)
+        {
+            var tokens = new List<QueryToken>();
+            int i = 0;
+            while (i < queryStr.Length)
+            {
+                if (char.IsWhiteSpace(queryStr[i]))
+                {
+                    i++;
+                    continue;
+                }
+                if (queryStr[i] == '(') { tokens.Add(new QueryToken { Type = TokenType.LPAREN, Value = "(" }); i++; continue; }
+                if (queryStr[i] == ')') { tokens.Add(new QueryToken { Type = TokenType.RPAREN, Value = ")" }); i++; continue; }
+                if (queryStr[i] == '[') { tokens.Add(new QueryToken { Type = TokenType.LBRACKET, Value = "[" }); i++; continue; }
+                if (queryStr[i] == ']') { tokens.Add(new QueryToken { Type = TokenType.RBRACKET, Value = "]" }); i++; continue; }
+                if (i + 1 < queryStr.Length && queryStr.Substring(i, 2) == "..")
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.IDENTIFIER, Value = ".." });
+                    i += 2;
+                    continue;
+                }
+                if (queryStr[i] == '+' || queryStr[i] == '?')
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.QUANTIFIER, Value = queryStr[i].ToString() });
+                    i++;
+                    continue;
+                }
+                if (queryStr[i] == '*')
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.WILDCARD, Value = "*" });
+                    i++;
+                    continue;
+                }
+                if (queryStr[i] == '"' || queryStr[i] == '\'')
+                {
+                    char quote = queryStr[i];
+                    i++;
+                    var val = "";
+                    while (i < queryStr.Length && queryStr[i] != quote)
+                    {
+                        if (queryStr[i] == '\\' && i + 1 < queryStr.Length)
+                        {
+                            val += queryStr[i + 1];
+                            i += 2;
+                        }
+                        else
+                        {
+                            val += queryStr[i];
+                            i++;
+                        }
+                    }
+                    if (i < queryStr.Length) i++;
+                    tokens.Add(new QueryToken { Type = TokenType.STRING, Value = val });
+                    continue;
+                }
+                if (queryStr[i] == '@')
+                {
+                    i++;
+                    var val = "";
+                    while (i < queryStr.Length && (char.IsLetterOrDigit(queryStr[i]) || queryStr[i] == '_' || queryStr[i] == '-'))
+                    {
+                        val += queryStr[i];
+                        i++;
+                    }
+                    tokens.Add(new QueryToken { Type = TokenType.CAPTURE, Value = val });
+                    continue;
+                }
+                if (queryStr[i] == ';')
+                {
+                    while (i < queryStr.Length && queryStr[i] != '\n') i++;
+                    continue;
+                }
+                int start = i;
+                while (i < queryStr.Length && (char.IsLetterOrDigit(queryStr[i]) || queryStr[i] == '_' || queryStr[i] == '-' || queryStr[i] == '.' || queryStr[i] == '#'))
+                {
+                    i++;
+                }
+                if (i < queryStr.Length && queryStr[i] == '?')
+                {
+                    i++;
+                }
+                if (i < queryStr.Length && queryStr[i] == ':')
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.FIELD, Value = queryStr.Substring(start, i - start) });
+                    i++;
+                    continue;
+                }
+                string chunk = queryStr.Substring(start, i - start);
+                if (string.IsNullOrEmpty(chunk))
+                {
+                    i++;
+                    continue;
+                }
+                if (chunk == "_")
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.WILDCARD, Value = "_" });
+                }
+                else if (chunk.StartsWith("#"))
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.PREDICATE, Value = chunk });
+                }
+                else
+                {
+                    tokens.Add(new QueryToken { Type = TokenType.IDENTIFIER, Value = chunk });
+                }
+            }
+            return tokens;
+        }
+        private static QueryPattern ParsePattern(List<QueryToken> tokens, ref int index)
+        {
+            if (index >= tokens.Count) return null;
+            QueryPattern pattern = null;
+            string field = null;
+            if (tokens[index].Type == TokenType.FIELD)
+            {
+                field = tokens[index].Value;
+                index++;
+            }
+            if (index >= tokens.Count) return null;
+            var token = tokens[index];
+            if (token.Type == TokenType.WILDCARD)
+            {
+                pattern = new QueryPattern { Type = "wildcard" };
+                index++;
+            }
+            else if (token.Type == TokenType.STRING)
+            {
+                pattern = new QueryPattern { Type = "literal", LiteralValue = token.Value };
+                index++;
+            }
+            else if (token.Type == TokenType.IDENTIFIER)
+            {
+                pattern = new QueryPattern { Type = "node", NodeType = token.Value };
+                index++;
+            }
+            else if (token.Type == TokenType.LBRACKET)
+            {
+                index++;
+                var alts = new List<QueryPattern>();
+                while (index < tokens.Count && tokens[index].Type != TokenType.RBRACKET)
+                {
+                    var alt = ParsePattern(tokens, ref index);
+                    if (alt != null) alts.Add(alt);
+                    else index++;
+                }
+                if (index < tokens.Count) index++;
+                pattern = new QueryPattern { Type = "alternation", Alternatives = alts };
+            }
+            else if (token.Type == TokenType.LPAREN)
+            {
+                index++;
+                if (index >= tokens.Count) return null;
+                var nextToken = tokens[index];
+                if (nextToken.Type == TokenType.IDENTIFIER || nextToken.Type == TokenType.WILDCARD)
+                {
+                    string nodeType = (nextToken.Value == "_" || nextToken.Value == "*") ? null : nextToken.Value;
+                    string type = (nextToken.Value == "_" || nextToken.Value == "*") ? "wildcard" : "node";
+                    index++;
+                    var children = new List<QueryPattern>();
+                    var predicates = new List<QueryPredicate>();
+                    string innerCapture = null;
+                    bool nextIsDescendant = false;
+                    while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
+                    {
+                        if (tokens[index].Type == TokenType.LPAREN && index + 1 < tokens.Count && tokens[index + 1].Type == TokenType.PREDICATE)
+                        {
+                            index += 2;
+                            string op = tokens[index - 1].Value;
+                            string cap = "";
+                            string val = "";
+                            while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
+                            {
+                                if (tokens[index].Type == TokenType.CAPTURE)
+                                {
+                                    cap = tokens[index].Value;
+                                    index++;
+                                }
+                                else if (tokens[index].Type == TokenType.STRING)
+                                {
+                                    val = tokens[index].Value;
+                                    index++;
+                                }
+                                else
+                                {
+                                    index++;
+                                }
+                            }
+                            if (index < tokens.Count) index++;
+                            predicates.Add(new QueryPredicate { Operator = op, Capture = cap, Value = val });
+                        }
+                        else if (tokens[index].Type == TokenType.CAPTURE)
+                        {
+                            innerCapture = tokens[index].Value;
+                            index++;
+                        }
+                        else if (tokens[index].Type == TokenType.IDENTIFIER && tokens[index].Value == "..")
+                        {
+                            nextIsDescendant = true;
+                            index++;
+                        }
+                        else
+                        {
+                            var child = ParsePattern(tokens, ref index);
+                            if (child != null)
+                            {
+                                if (nextIsDescendant)
+                                {
+                                    child.IsDescendant = true;
+                                    nextIsDescendant = false;
+                                }
+                                children.Add(child);
+                            }
+                            else
+                            {
+                                index++;
+                            }
+                        }
+                    }
+                    if (index < tokens.Count) index++;
+                    pattern = new QueryPattern { Type = type, NodeType = nodeType, Children = children, Predicates = predicates };
+                    if (!string.IsNullOrEmpty(innerCapture)) pattern.Capture = innerCapture;
+                }
+                else
+                {
+                    pattern = ParsePattern(tokens, ref index);
+                    if (pattern != null)
+                    {
+                        while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
+                        {
+                            if (tokens[index].Type == TokenType.LPAREN && index + 1 < tokens.Count && tokens[index + 1].Type == TokenType.PREDICATE)
+                            {
+                                index += 2;
+                                string op = tokens[index - 1].Value;
+                                string cap = "";
+                                string val = "";
+                                while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
+                                {
+                                    if (tokens[index].Type == TokenType.CAPTURE)
+                                    {
+                                        cap = tokens[index].Value;
+                                        index++;
+                                    }
+                                    else if (tokens[index].Type == TokenType.STRING)
+                                    {
+                                        val = tokens[index].Value;
+                                        index++;
+                                    }
+                                    else
+                                    {
+                                        index++;
+                                    }
+                                }
+                                if (index < tokens.Count) index++;
+                                if (pattern.Predicates == null) pattern.Predicates = new List<QueryPredicate>();
+                                pattern.Predicates.Add(new QueryPredicate { Operator = op, Capture = cap, Value = val });
+                            }
+                            else
+                            {
+                                index++;
+                            }
+                        }
+                        if (index < tokens.Count) index++;
+                    }
+                }
+            }
+            else
+            {
+                index++;
+            }
+            if (pattern == null) return null;
+            if (!string.IsNullOrEmpty(field)) pattern.Field = field;
+            while (index < tokens.Count)
+            {
+                var postToken = tokens[index];
+                if (postToken.Type == TokenType.QUANTIFIER || (postToken.Type == TokenType.WILDCARD && postToken.Value == "*"))
+                {
+                    pattern.Quantifier = postToken.Value[0];
+                    index++;
+                }
+                else if (postToken.Type == TokenType.CAPTURE)
+                {
+                    pattern.Capture = postToken.Value;
+                    index++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return pattern;
+        }
+        public static List<QueryPattern> ParseQuery(string queryStr)
+        {
+            var tokens = TokenizeQuery(queryStr);
+            var patterns = new List<QueryPattern>();
+            int index = 0;
+            while (index < tokens.Count)
+            {
+                var pat = ParsePattern(tokens, ref index);
+                if (pat != null) patterns.Add(pat);
+                else index++;
+            }
+            return patterns;
+        }
+        private static List<int> GetPathFromRoot(RedNode node, RedNode root)
+        {
+            var path = new List<int>();
+            var curr = node;
+            while (curr != root && curr.Parent != null)
+            {
+                int index = curr.Parent.Children.IndexOf(curr);
+                if (index != -1)
+                {
+                    path.Add(index);
+                }
+                else
+                {
+                    break;
+                }
+                curr = curr.Parent;
+            }
+            path.Reverse();
+            return path;
+        }
+        private static RedNode ResolveNodePath(RedNode root, List<int> path)
+        {
+            var current = root;
+            foreach (var idx in path)
+            {
+                var children = current.Children;
+                if (idx < children.Count)
+                {
+                    current = children[idx];
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return current;
+        }
+        public List<RelativeQueryMatch> GetMatchesForNode(RedNode node)
+        {
+            if (node == null) return new List<RelativeQueryMatch>();
+            if (!_greenQueryCache.TryGetValue(node.Green, out var cacheMap))
+            {
+                cacheMap = new Dictionary<CSTQuery, List<RelativeQueryMatch>>();
+                _greenQueryCache.Remove(node.Green);
+                _greenQueryCache.Add(node.Green, cacheMap);
+            }
+            if (cacheMap.TryGetValue(this, out var cached))
+            {
+                return cached;
+            }
+            var localMatches = new List<RelativeQueryMatch>();
+            for (int i = 0; i < Patterns.Count; i++)
+            {
+                var pat = Patterns[i];
+                var captures = new List<QueryCapture>();
+                if (ExecutePatternMatch(node, pat, captures, RuleTokenNames))
+                {
+                    var caps = new List<RelativeQueryCapture>();
+                    foreach (var c in captures)
+                    {
+                        var relPath = GetPathFromRoot(c.Node, node);
+                        caps.Add(new RelativeQueryCapture
+                        {
+                            Name = c.Name,
+                            NodePath = relPath
+                        });
+                    }
+                    localMatches.Add(new RelativeQueryMatch
+                    {
+                        PatternIndex = i,
+                        NodePath = new List<int>(),
+                        Captures = caps
+                    });
+                }
+            }
+            var children = node.Children;
+            for (int idx = 0; idx < children.Count; idx++)
+            {
+                var child = children[idx];
+                if (child != null)
+                {
+                    var childMatches = GetMatchesForNode(child);
+                    foreach (var m in childMatches)
+                    {
+                        var shiftedPath = new List<int> { idx };
+                        shiftedPath.AddRange(m.NodePath);
+                        var shiftedCaps = new List<RelativeQueryCapture>();
+                        foreach (var c in m.Captures)
+                        {
+                            var shiftedCapPath = new List<int> { idx };
+                            shiftedCapPath.AddRange(c.NodePath);
+                            shiftedCaps.Add(new RelativeQueryCapture
+                            {
+                                Name = c.Name,
+                                NodePath = shiftedCapPath
+                            });
+                        }
+                        localMatches.Add(new RelativeQueryMatch
+                        {
+                            PatternIndex = m.PatternIndex,
+                            NodePath = shiftedPath,
+                            Captures = shiftedCaps
+                        });
+                    }
+                }
+            }
+            cacheMap[this] = localMatches;
+            return localMatches;
+        }
+        public List<QueryMatch> Run(RedNode ast)
+        {
+            if (ast == null) return new List<QueryMatch>();
+            var cached = GetMatchesForNode(ast);
+            var results = new List<QueryMatch>();
+            foreach (var rel in cached)
+            {
+                var matchNode = ResolveNodePath(ast, rel.NodePath);
+                var caps = new List<QueryCapture>();
+                foreach (var cap in rel.Captures)
+                {
+                    caps.Add(new QueryCapture
+                    {
+                        Name = cap.Name,
+                        Node = ResolveNodePath(ast, cap.NodePath)
+                    });
+                }
+                results.Add(new QueryMatch
+                {
+                    PatternIndex = rel.PatternIndex,
+                    Node = matchNode,
+                    Captures = caps
+                });
+            }
+            return results;
+        }
+        private static bool EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures)
+        {
+            if (pat.Predicates == null || pat.Predicates.Count == 0) return true;
+            foreach (var pred in pat.Predicates)
+            {
+                var targetCaptures = captures.Where(c => c.Name == pred.Capture).ToList();
+                if (targetCaptures.Count == 0) continue;
+                foreach (var cap in targetCaptures)
+                {
+                    string val = GetNodeText(cap.Node);
+                    if (pred.Operator == "#eq?")
+                    {
+                        if (val != pred.Value) return false;
+                    }
+                    else if (pred.Operator == "#not-eq?")
+                    {
+                        if (val == pred.Value) return false;
+                    }
+                    else if (pred.Operator == "#match?")
+                    {
+                        try
+                        {
+                            var r = new System.Text.RegularExpressions.Regex(pred.Value);
+                            if (!r.IsMatch(val)) return false;
+                        }
+                        catch { return false; }
+                    }
+                }
+            }
+            return true;
+        }
+        private static string GetNodeText(RedNode n)
+        {
+            if (n == null) return "";
+            return n.Value;
+        }
+        public static List<RedNode> GetStructuralNodes(RedNode node)
+        {
+            var result = new List<RedNode>();
+            if (node == null) return result;
+            
+            if (node.Green.Structure != NodeStructure.ZeroOrMore && node.Green.Structure != NodeStructure.OneOrMore)
+            {
+                result.Add(node);
+            }
+            else
+            {
+                foreach (var child in node.Children)
+                {
+                    result.AddRange(GetStructuralNodes(child));
+                }
+            }
+            return result;
+        }
+        public class CandInfo
+        {
+            public RedNode Node { get; set; }
+            public bool IsDirect { get; set; }
+        }
+        public static List<CandInfo> GetPreOrderCandidates(List<RedNode> nodes)
+        {
+            var result = new List<CandInfo>();
+            void Traverse(RedNode n, bool isDirect)
+            {
+                if (n == null) return;
+                result.Add(new CandInfo { Node = n, IsDirect = isDirect });
+                var children = GetStructuralNodes(n);
+                foreach (var child in children)
+                {
+                    Traverse(child, false);
+                }
+            }
+            foreach (var n in nodes)
+            {
+                Traverse(n, true);
+            }
+            return result;
+        }
+        private static bool MatchChildren(
+            RedNode parent,
+            List<CandInfo> candidates,
+            List<QueryPattern> childPatterns,
+            int childIdx,
+            int nodeIdx,
+            List<QueryCapture> captures,
+            out List<QueryCapture> result,
+            Dictionary<int, string> ruleTokenNames = null)
+        {
+            result = null;
+            if (childIdx >= childPatterns.Count)
+            {
+                result = captures;
+                return true;
+            }
+            var pat = childPatterns[childIdx];
+            char? q = pat.Quantifier;
+            bool isDescendantPat = pat.IsDescendant;
+            if (!string.IsNullOrEmpty(pat.Field))
+            {
+                var fieldNameCapitalized = char.ToUpper(pat.Field[0]) + pat.Field.Substring(1);
+                var prop = parent.GetType().GetProperty(pat.Field) ?? parent.GetType().GetProperty(fieldNameCapitalized);
+                object targetVal = prop?.GetValue(parent);
+                if (targetVal != null)
+                {
+                    var targetNodes = new List<RedNode>();
+                    if (targetVal is RedNode an) targetNodes.Add(an);
+                    else if (targetVal is IEnumerable<RedNode> en) targetNodes.AddRange(en);
+                    foreach (var tn in targetNodes)
+                    {
+                        var localCaptures = new List<QueryCapture>();
+                        if (ExecutePatternMatch(tn, pat, localCaptures, ruleTokenNames))
+                        {
+                            var newCaps = new List<QueryCapture>(captures);
+                            newCaps.AddRange(localCaptures);
+                            if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, newCaps, out var res, ruleTokenNames))
+                            {
+                                result = res;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if (q == '*' || q == '?')
+                {
+                    if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, out var res, ruleTokenNames))
+                    {
+                        result = res;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            for (int i = nodeIdx; i < candidates.Count; i++)
+            {
+                var cand = candidates[i];
+                if (!isDescendantPat && !cand.IsDirect)
+                {
+                    continue;
+                }
+                var localCaptures = new List<QueryCapture>();
+                if (ExecutePatternMatch(cand.Node, pat, localCaptures, ruleTokenNames))
+                {
+                    if (q == '?' || q == null)
+                    {
+                        var newCaps = new List<QueryCapture>(captures);
+                        newCaps.AddRange(localCaptures);
+                        if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, newCaps, out var res, ruleTokenNames))
+                        {
+                            result = res;
+                            return true;
+                        }
+                    }
+                    else if (q == '*' || q == '+')
+                    {
+                        var modifiedPat = new QueryPattern
+                        {
+                            Type = pat.Type,
+                            NodeType = pat.NodeType,
+                            LiteralValue = pat.LiteralValue,
+                            Children = pat.Children,
+                            Alternatives = pat.Alternatives,
+                            Capture = pat.Capture,
+                            Field = pat.Field,
+                            Quantifier = '*',
+                            IsDescendant = pat.IsDescendant,
+                            Predicates = pat.Predicates
+                        };
+                        var newPatterns = new List<QueryPattern>(childPatterns);
+                        newPatterns[childIdx] = modifiedPat;
+                        var newCaps = new List<QueryCapture>(captures);
+                        newCaps.AddRange(localCaptures);
+                        if (MatchChildren(parent, candidates, newPatterns, childIdx, i + 1, newCaps, out var res, ruleTokenNames))
+                        {
+                            result = res;
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (q == '*' || q == '?')
+            {
+                if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, out var res, ruleTokenNames))
+                {
+                    result = res;
+                    return true;
+                }
+            }
+            return false;
+        }
+        public static bool ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures, Dictionary<int, string> ruleTokenNames = null)
+        {
+            if (node == null && pat.Type != "wildcard") return false;
+            int startCapturesLen = captures.Count;
+            if (pat.Type == "wildcard")
+            {
+                if (!string.IsNullOrEmpty(pat.Capture))
+                {
+                    captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                }
+                return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+            }
+            if (pat.Type == "literal")
+            {
+                string textVal = node?.Value;
+                if (textVal == pat.LiteralValue)
+                {
+                    if (!string.IsNullOrEmpty(pat.Capture))
+                    {
+                        captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                    }
+                    return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                }
+                return false;
+            }
+            if (pat.Type == "alternation")
+            {
+                foreach (var alt in pat.Alternatives)
+                {
+                    var altCaptures = new List<QueryCapture>();
+                    if (ExecutePatternMatch(node, alt, altCaptures, ruleTokenNames))
+                    {
+                        captures.AddRange(altCaptures);
+                        if (!string.IsNullOrEmpty(pat.Capture))
+                        {
+                            captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                        }
+                        return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                    }
+                }
+                return false;
+            }
+            if (pat.Type == "node")
+            {
+                if (!string.IsNullOrEmpty(pat.NodeType) && pat.NodeType != "_")
+                {
+                    string target = pat.NodeType.ToLowerInvariant().Replace("_", "");
+                    string currentType = node.GetType().Name.ToLowerInvariant().Replace("node", "").Replace("_", "");
+                    string nodeTypeName = node.TypeObject.ToString().ToLowerInvariant().Replace("_", "");
+                    
+                    string ruleTokenName = null;
+                    if (ruleTokenNames != null && ruleTokenNames.TryGetValue(node.RuleId, out var rName))
+                    {
+                        ruleTokenName = rName.ToLowerInvariant().Replace("_", "");
+                    }
+                    
+                    if (currentType != target && nodeTypeName != target && ruleTokenName != target)
+                    {
+                        return false;
+                    }
+                }
+                if (pat.Children != null && pat.Children.Count > 0)
+                {
+                    var childrenNodes = GetStructuralNodes(node);
+                    var candidates = GetPreOrderCandidates(childrenNodes);
+                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, new List<QueryCapture>(), out var childMatchCaptures, ruleTokenNames))
+                    {
+                        return false;
+                    }
+                    captures.AddRange(childMatchCaptures);
+                }
+                if (!string.IsNullOrEmpty(pat.Capture))
+                {
+                    captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                }
+                return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+            }
+            return false;
+        }
+    }
+
+    public abstract class RedNode
+    {
+        public GreenNode Green { get; set; }
+        public RedNode Parent { get; set; }
+        public int Offset { get; set; }
+
+        public object TypeObject => Green.TypeObject;
+        private object _valueCache = null;
+
+        public RedNode(GreenNode green, RedNode parent, int offset)
+        {
+            Green = green;
+            Parent = parent;
+            Offset = offset;
+        }
+
+        public static RedNode CreateRedNode(GreenNode green, RedNode parent, int offset)
+        {
+            if (green == null) return null;
+            return green.CreateRedNode(parent, offset);
+        }
+
+        public int RuleId => Green.RuleId;
+        public int Start => Offset;
+        public int End => Offset + Green.Width;
+        public string Value
+        {
+            get
+            {
+                var val = this.ChildrenValue;
+                if (val is string s) return s;
+                return "";
+            }
+        }
+        public List<RedNode> Children
+        {
+            get
+            {
+                var val = this.ChildrenValue;
+                if (val is List<RedNode> list) return list;
+                return new List<RedNode>();
+            }
+        }
+        private object ChildrenValue
+        {
+            get
+            {
+                if (_valueCache != null) return _valueCache;
+                if (Green.Value is string s)
+                {
+                    _valueCache = s;
+                    return _valueCache;
+                }
+                if (Green.Value is IEnumerable<GreenNode> greenChildren)
+                {
+                    int currentOffset = Offset;
+                    var redChildren = new List<RedNode>();
+                    foreach (var childGreen in greenChildren)
+                    {
+                        if (childGreen != null)
+                        {
+                            redChildren.Add(CreateRedNode(childGreen, this, currentOffset));
+                            currentOffset += childGreen.Width;
+                        }
+                    }
+                    _valueCache = redChildren;
+                    return _valueCache;
+                }
+                _valueCache = string.Empty;
+                return _valueCache;
+            }
+        }
+
+        public T FindChild<T>() where T : RedNode
+        {
+            return Children.OfType<T>().FirstOrDefault();
+        }
+        public List<T> FindChildren<T>() where T : RedNode
+        {
+            return Children.OfType<T>().ToList();
+        }
+        public RedNode ReplaceNode(RedNode oldNode, RedNode newNode)
+        {
+            if (oldNode == null) throw new ArgumentNullException(nameof(oldNode));
+            if (this == oldNode) return newNode;
+            var path = new List<RedNode>();
+            var curr = oldNode;
+            while (curr != null && curr != this)
+            {
+                path.Add(curr);
+                curr = curr.Parent;
+            }
+            if (curr != this)
+            {
+                return this;
+            }
+            GreenNode currentNewGreen = newNode?.Green;
+            for (int i = 0; i < path.Count; i++)
+            {
+                var childNode = path[i];
+                var ancestor = childNode.Parent;
+                if (ancestor == null) break;
+                var greenList = ancestor.Green.Value as List<GreenNode>;
+                if (greenList != null)
+                {
+                    int redIndex = ancestor.Children.IndexOf(childNode);
+                    int greenIndex = -1;
+                    int nonNullCount = 0;
+                    for (int g = 0; g < greenList.Count; g++)
+                    {
+                        if (greenList[g] != null)
+                        {
+                            if (nonNullCount == redIndex)
+                            {
+                                greenIndex = g;
+                                break;
+                            }
+                            nonNullCount++;
+                        }
+                    }
+                    if (greenIndex != -1)
+                    {
+                        currentNewGreen = ancestor.Green.ReplaceChildAt(greenIndex, currentNewGreen);
+                    }
+                    else
+                    {
+                        currentNewGreen = ancestor.Green.ReplaceChild(childNode.Green, currentNewGreen);
+                    }
+                }
+                else
+                {
+                    currentNewGreen = ancestor.Green;
+                }
+            }
+            return CreateRedNode(currentNewGreen, null, 0);
+        }
+        public IEnumerable<RedNode> DescendantNodes()
+        {
+            foreach (var child in Children)
+            {
+                if (child != null)
+                {
+                    yield return child;
+                    foreach (var desc in child.DescendantNodes())
+                    {
+                        yield return desc;
+                    }
+                }
+            }
+        }
+        public IEnumerable<RedNode> DescendantNodesAndSelf()
+        {
+            yield return this;
+            foreach (var desc in DescendantNodes())
+            {
+                yield return desc;
+            }
+        }
+
+        public string AsText() => Green.AsText();
+        public string AsLiteral() => Green.AsLiteral();
+        public int AsInteger() => Green.AsInteger();
+        public float AsFloat() => Green.AsFloat();
+        public byte AsByte() => Green.AsByte();
+        public sbyte AsSByte() => Green.AsSByte();
+        public short AsInt16() => Green.AsInt16();
+        public ushort AsUInt16() => Green.AsUInt16();
+        public int AsInt32() => Green.AsInt32();
+        public uint AsUInt32() => Green.AsUInt32();
+        public long AsInt64() => Green.AsInt64();
+        public ulong AsUInt64() => Green.AsUInt64();
+        public float AsSingle() => Green.AsSingle();
+        public double AsDouble() => Green.AsDouble();
+        public bool AsBoolean() => Green.AsBoolean();
+    }
+}
