@@ -451,9 +451,13 @@ export class IncrementalParser {
         // Sort candidates: deepest first (smallest width)
         candidates.sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
-        for (const candidateNode of candidates) {
+        // Only the deepest (smallest) candidate is worth re-parsing: if it does not
+        // converge, every larger candidate re-parses the same region with the same
+        // failure, which costs more than the fallback full parse below.
+        const candidateNode = candidates[0];
+        if (candidateNode) {
           const candidateElement = getElementById(candidateNode.ruleId)!;
-          
+
           ctx.cacheHits = 0;
           ctx.cacheMisses = 0;
 
