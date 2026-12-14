@@ -24,12 +24,11 @@ if (typeof window !== 'undefined') {
 import('prismjs/components/prism-clike');
 import('prismjs/components/prism-javascript');
 import 'prismjs/themes/prism-tomorrow.css';
-import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, ScopeBuilder, LexicalScope, SymbolDefinition, SymbolReference, generateFullCSharp, generateModularCSharp, generateFullTypeScript, wrapASTTransformerWithIncrementalCache, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode } from './lib/engine';
+import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, ScopeBuilder, LexicalScope, SymbolDefinition, SymbolReference, generateFullCSharp, generateModularCSharp, wrapASTTransformerWithIncrementalCache, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode } from './lib/engine';
 import { cn } from './lib/utils';
 import { runGrammarDiagnostics, Diagnostic } from './lib/diagnostics';
 import { ProjectLibraryModal } from './components/ProjectLibraryModal';
 import { CSharpExportModal } from './components/CSharpExportModal';
-import { TypeScriptExportModal } from './components/TypeScriptExportModal';
 import { DEFAULT_CODE, DEFAULT_AST_CODE, DEFAULT_SCOPE_RESOLVER_CODE } from './lib/defaultTemplates';
 import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
@@ -200,24 +199,6 @@ export default function App() {
       });
     }
   }, [rootElement, debouncedCsNamespace, csExportMode, lastScopeBuilder, showCSharpModal]);
-
-  // TypeScript Code Export settings
-  const [showTSModal, setShowTSModal] = useState(false);
-  const [tsSelectedFileIndex, setTsSelectedFileIndex] = useState(0);
-  const [tsCopiedFileIndex, setTsCopiedFileIndex] = useState<number | null>(null);
-
-  const tsGeneratedFiles = useMemo(() => {
-    if (!rootElement || !showTSModal) return [];
-    try {
-      const code = generateFullTypeScript(rootElement);
-      const rootName = rootElement.name ? String(rootElement.name).replace(/[^a-zA-Z0-9]/g, '') : 'Parser';
-      const name = `${rootName}Bundle.ts`;
-      return [{ name, content: code }];
-    } catch (e) {
-      console.error(e);
-      return [{ name: "error.ts", content: `// Generation failed: ${e instanceof Error ? e.message : e}` }];
-    }
-  }, [rootElement, showTSModal]);
 
   const downloadSingleFile = (name: string, content: string) => {
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -1079,12 +1060,6 @@ export default function App() {
     setShowCSharpModal(true);
   };
 
-  const generateTypeScript = () => {
-    if (!rootElement) return;
-    setTsSelectedFileIndex(0);
-    setShowTSModal(true);
-  };
-
   return (
     <div className="h-screen bg-slate-950 text-slate-200 flex flex-col font-sans overflow-hidden relative">
       {/* Mesh Gradient Background Layers */}
@@ -1179,12 +1154,6 @@ export default function App() {
               className="px-3 py-1 text-[10px] font-bold text-slate-400 hover:text-white transition-colors flex items-center gap-1.5"
             >
               <Code2 className="w-3 h-3 text-indigo-400" /> C#
-            </button>
-            <button 
-              onClick={generateTypeScript}
-              className="px-3 py-1 text-[10px] font-bold text-slate-400 hover:text-white transition-colors flex items-center gap-1.5"
-            >
-              <Code2 className="w-3 h-3 text-orange-400" /> TS
             </button>
           </div>
           <button className="flex items-center gap-2 px-4 py-1.5 bg-indigo-500 hover:bg-indigo-400 text-white text-sm font-semibold rounded-lg shadow-lg shadow-indigo-500/30 transition-colors">
@@ -1599,18 +1568,6 @@ export default function App() {
         downloadSingleFile={downloadSingleFile}
         copiedFileIndex={copiedFileIndex}
         setCopiedFileIndex={setCopiedFileIndex}
-      />
-
-      {/* TS Export Modal */}
-      <TypeScriptExportModal
-        showTSModal={showTSModal}
-        setShowTSModal={setShowTSModal}
-        tsGeneratedFiles={tsGeneratedFiles}
-        tsSelectedFileIndex={tsSelectedFileIndex}
-        setTsSelectedFileIndex={setTsSelectedFileIndex}
-        downloadSingleFile={downloadSingleFile}
-        copiedFileIndex={tsCopiedFileIndex}
-        setCopiedFileIndex={setTsCopiedFileIndex}
       />
     </div>
   );
