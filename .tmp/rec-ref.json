@@ -1,0 +1,111 @@
+{
+  "success": true,
+  "error": null,
+  "newOffset": 7,
+  "recoveredErrors": [
+    {
+      "message": "Syntax Error in Call: Expected one of: \"(\", \\s*, Value, \",\", \")\", [a-z]+, Ident, Call, got ',' at offset 3. Recovered at offset 4",
+      "offset": 3,
+      "recoveredOffset": 4
+    }
+  ],
+  "ast": {
+    "type": "Call",
+    "start": 0,
+    "end": 7,
+    "value": [
+      {
+        "type": "Ident",
+        "start": 0,
+        "end": 1,
+        "value": [
+          {
+            "type": "token",
+            "start": 0,
+            "end": 1,
+            "value": "f"
+          }
+        ]
+      },
+      {
+        "type": "literal",
+        "start": 1,
+        "end": 2,
+        "value": "("
+      },
+      {
+        "type": "zeroOrMore",
+        "start": 2,
+        "end": 6,
+        "value": [
+          {
+            "type": "Value",
+            "start": 2,
+            "end": 3,
+            "value": [
+              {
+                "type": "Ident",
+                "start": 2,
+                "end": 3,
+                "value": [
+                  {
+                    "type": "token",
+                    "start": 2,
+                    "end": 3,
+                    "value": "a"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "literal",
+            "start": 3,
+            "end": 5,
+            "value": [
+              {
+                "type": "literal",
+                "start": 3,
+                "end": 4,
+                "value": ","
+              },
+              {
+                "type": "token",
+                "start": 4,
+                "end": 5,
+                "value": " "
+              }
+            ]
+          },
+          {
+            "type": "Value",
+            "start": 5,
+            "end": 6,
+            "value": [
+              {
+                "type": "Ident",
+                "start": 5,
+                "end": 6,
+                "value": [
+                  {
+                    "type": "token",
+                    "start": 5,
+                    "end": 6,
+                    "value": "b"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "literal",
+        "start": 6,
+        "end": 7,
+        "value": ")"
+      }
+    ]
+  },
+  "durationMs": 2.955100000000016
+}

@@ -1,0 +1,692 @@
+import regexpTree from 'regexp-tree';
+import { SyntaxElement } from './syntax-element';
+
+/**
+ * Normalizes a string to be a safe C# or TS identifier.
+ */
+export function sanitize(name: any): string {
+  if (name === null || name === undefined) return "";
+  const actualName = String(name);
+  if (!actualName) return "";
+  const parts = actualName
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2') // split camelCase
+    .replace(/[^a-zA-Z0-9]/g, ' ')          // replace non-alphanumeric with spaces
+    .split(/\s+/)
+    .filter(Boolean);
+  
+  if (parts.length === 0) return "_";
+  
+  const result = parts
+    .map(p => p.charAt(0).toUpperCase() + p.slice(1))
+    .join("");
+  
+  if (/^[0-9]/.test(result)) {
+    return '_' + result;
+  }
+  return result;
+}
+
+/**
+ * Escapes strings for code literal initialization.
+ */
+export function escapeString(str: any): string {
+  if (str === null || str === undefined) return '';
+  const actualStr = str instanceof RegExp ? str.source : String(str);
+  return actualStr
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t');
+}
+
+/**
+ * Collects all unique SyntaxElements reachable from root.
+ */
+export function collectElements(root: SyntaxElement): SyntaxElement[] {
+  const visited = new Set<number>();
+  const elements: SyntaxElement[] = [];
+
+  function extractSyntaxElements(val: any): SyntaxElement[] {
+    if (!val) return [];
+    if (val instanceof SyntaxElement) {
+      return [val];
+    }
+    if (Array.isArray(val)) {
+      const res: SyntaxElement[] = [];
+      for (const item of val) {
+        res.push(...extractSyntaxElements(item));
+      }
+      return res;
+    }
+    if (typeof val === 'object') {
+      if (val.__isTokenMarker && val.pattern) {
+        return extractSyntaxElements(val.pattern);
+      }
+      if (val.item !== undefined || val.separator !== undefined) {
+        return [
+          ...extractSyntaxElements(val.item),
+          ...extractSyntaxElements(val.separator)
+        ];
+      }
+    }
+    return [];
+  }
+
+  function visit(el: SyntaxElement) {
+    if (!el || visited.has(el.id)) return;
+    visited.add(el.id);
+    elements.push(el);
+    for (const rule of el.rules) {
+      const children = extractSyntaxElements(rule.value);
+      for (const child of children) {
+        visit(child);
+      }
+    }
+  }
+  visit(root);
+
+  // Also collect default leading and trailing trivias to make sure they are compiled if they are SyntaxElements!
+  if (SyntaxElement.defaultLeadingTrivia instanceof SyntaxElement) {
+    visit(SyntaxElement.defaultLeadingTrivia);
+  }
+  if (SyntaxElement.defaultTrailingTrivia instanceof SyntaxElement) {
+    visit(SyntaxElement.defaultTrailingTrivia);
+  }
+
+  return elements;
+}
+
+export interface ICodeGenerator {
+  generate(): string;
+}
+
+export abstract class BaseCodeGenerator implements ICodeGenerator {
+  protected rootElement: SyntaxElement;
+  protected elements: SyntaxElement[];
+
+  constructor(rootElement: SyntaxElement) {
+    this.rootElement = rootElement;
+    this.elements = collectElements(rootElement);
+  }
+
+  public abstract generate(): string;
+
+  protected getSanitizedName(el: SyntaxElement): string {
+    return sanitize(el.name);
+  }
+
+  protected isTokenElement(el: SyntaxElement): boolean {
+    return el.rules.some(r => r.isToken === true);
+  }
+}
+
+class NState {
+  id: number;
+  transitions: { range: [number, number]; target: NState }[] = [];
+  epsilonTransitions: NState[] = [];
+  isAccepting = false;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+function foldRange(start: number, end: number): [number, number][] {
+  const result: [number, number][] = [[start, end]];
+  
+  const startLower = Math.max(97, Math.min(122, start));
+  const endLower = Math.max(97, Math.min(122, end));
+  if (startLower <= endLower && startLower >= 97) {
+    result.push([startLower - 32, endLower - 32]);
+  }
+  
+  const startUpper = Math.max(65, Math.min(90, start));
+  const endUpper = Math.max(65, Math.min(90, end));
+  if (startUpper <= endUpper && startUpper >= 65) {
+    result.push([startUpper + 32, endUpper + 32]);
+  }
+  
+  return result;
+}
+function invertRanges(ranges: [number, number][]): [number, number][] {
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const r of sorted) {
+    if (merged.length === 0) {
+      merged.push([r[0], r[1]]);
+    } else {
+      const last = merged[merged.length - 1];
+      if (r[0] <= last[1] + 1) {
+        last[1] = Math.max(last[1], r[1]);
+      } else {
+        merged.push([r[0], r[1]]);
+      }
+    }
+  }
+  const inverted: [number, number][] = [];
+  let current = 0;
+  for (const r of merged) {
+    if (r[0] > current) {
+      inverted.push([current, r[0] - 1]);
+    }
+    current = r[1] + 1;
+  }
+  if (current <= 0xFFFF) {
+    inverted.push([current, 0xFFFF]);
+  }
+  return inverted;
+}
+function buildNFA(patternStr: string, flags: string = ""): NState {
+  const parsed = regexpTree.parse(`/${patternStr}/${flags}`);
+  const isCaseInsensitive = flags.includes('i');
+  
+  let stateCount = 0;
+  function createState() {
+    return new NState(stateCount++);
+  }
+  function getMetaRanges(value: string): [number, number][] {
+    if (value === '.') {
+      return [[0, 9], [11, 12], [14, 0xFFFF]];
+    }
+    if (value === '\\d') {
+      return [[48, 57]];
+    }
+    if (value === '\\D') {
+      return invertRanges([[48, 57]]);
+    }
+    if (value === '\\w') {
+      return [[48, 57], [65, 90], [95, 95], [97, 122]];
+    }
+    if (value === '\\W') {
+      return invertRanges([[48, 57], [65, 90], [95, 95], [97, 122]]);
+    }
+    if (value === '\\s') {
+      return [[9, 13], [32, 32]];
+    }
+    if (value === '\\S') {
+      return invertRanges([[9, 13], [32, 32]]);
+    }
+    if (value.startsWith('\\')) {
+      const c = value.slice(1);
+      if (c === 'n') return [[10, 10]];
+      if (c === 'r') return [[13, 13]];
+      if (c === 't') return [[9, 9]];
+      const code = c.charCodeAt(0);
+      return [[code, code]];
+    }
+    const code = value.charCodeAt(0);
+    return [[code, code]];
+  }
+  function toNFA(node: any): { entry: NState; exit: NState } {
+    if (!node) {
+      const entry = createState();
+      const exit = createState();
+      entry.epsilonTransitions.push(exit);
+      return { entry, exit };
+    }
+    if (node.type === 'Char') {
+      const entry = createState();
+      const exit = createState();
+      if (node.kind === 'simple') {
+        const code = node.value.charCodeAt(0);
+        const folded: [number, number][] = isCaseInsensitive ? foldRange(code, code) : [[code, code]];
+        for (const r of folded) {
+          entry.transitions.push({ range: r, target: exit });
+        }
+      } else if (node.kind === 'meta' || node.kind === 'escaped') {
+        const ranges = getMetaRanges(node.value);
+        for (const r of ranges) {
+          entry.transitions.push({ range: r, target: exit });
+        }
+      }
+      return { entry, exit };
+    }
+    if (node.type === 'CharacterClass') {
+      const entry = createState();
+      const exit = createState();
+      let rawRanges: [number, number][] = [];
+      const exprs = node.expressions || [];
+      for (const expr of exprs) {
+        if (expr.type === 'Char') {
+          if (expr.kind === 'simple') {
+            const code = expr.value.charCodeAt(0);
+            rawRanges.push([code, code]);
+          } else {
+            rawRanges.push(...getMetaRanges(expr.value));
+          }
+        } else if (expr.type === 'ClassRange') {
+          const fromCode = expr.from.value.charCodeAt(0);
+          const toCode = expr.to.value.charCodeAt(0);
+          rawRanges.push([fromCode, toCode]);
+        }
+      }
+      if (isCaseInsensitive) {
+        const folded: [number, number][] = [];
+        for (const r of rawRanges) {
+          folded.push(...foldRange(r[0], r[1]));
+        }
+        rawRanges = folded;
+      }
+      const finalRanges = node.negative ? invertRanges(rawRanges) : rawRanges;
+      for (const r of finalRanges) {
+        entry.transitions.push({ range: r, target: exit });
+      }
+      return { entry, exit };
+    }
+    if (node.type === 'Alternative') {
+      const exprs = node.expressions || [];
+      if (exprs.length === 0) {
+        const entry = createState();
+        const exit = createState();
+        entry.epsilonTransitions.push(exit);
+        return { entry, exit };
+      }
+      let prev = toNFA(exprs[0]);
+      const entry = prev.entry;
+      for (let i = 1; i < exprs.length; i++) {
+        const cur = toNFA(exprs[i]);
+        prev.exit.epsilonTransitions.push(cur.entry);
+        prev = cur;
+      }
+      const exit = prev.exit;
+      return { entry, exit };
+    }
+    if (node.type === 'Disjunction') {
+      const left = toNFA(node.left);
+      const right = toNFA(node.right);
+      const entry = createState();
+      const exit = createState();
+      entry.epsilonTransitions.push(left.entry);
+      entry.epsilonTransitions.push(right.entry);
+      left.exit.epsilonTransitions.push(exit);
+      right.exit.epsilonTransitions.push(exit);
+      return { entry, exit };
+    }
+    if (node.type === 'Repetition') {
+      const body = toNFA(node.expression);
+      const quant = node.quantifier || {};
+      const value = quant.value;
+      
+      const entry = createState();
+      const exit = createState();
+      
+      if (value === '*') {
+        entry.epsilonTransitions.push(body.entry);
+        entry.epsilonTransitions.push(exit);
+        body.exit.epsilonTransitions.push(body.entry);
+        body.exit.epsilonTransitions.push(exit);
+      } else if (value === '+') {
+        entry.epsilonTransitions.push(body.entry);
+        body.exit.epsilonTransitions.push(body.entry);
+        body.exit.epsilonTransitions.push(exit);
+      } else if (value === '?') {
+        entry.epsilonTransitions.push(body.entry);
+        entry.epsilonTransitions.push(exit);
+        body.exit.epsilonTransitions.push(exit);
+      } else {
+        entry.epsilonTransitions.push(body.entry);
+        entry.epsilonTransitions.push(exit);
+        body.exit.epsilonTransitions.push(body.entry);
+        body.exit.epsilonTransitions.push(exit);
+      }
+      return { entry, exit };
+    }
+    if (node.type === 'Group') {
+      return toNFA(node.expression);
+    }
+    if (node.type === 'Assertion') {
+      const entry = createState();
+      const exit = createState();
+      entry.epsilonTransitions.push(exit);
+      return { entry, exit };
+    }
+    const entry = createState();
+    const exit = createState();
+    entry.epsilonTransitions.push(exit);
+    return { entry, exit };
+  }
+  const rootNFA = toNFA(parsed.body);
+  rootNFA.exit.isAccepting = true;
+  return rootNFA.entry;
+}
+export function formatChar(cp: number): string {
+  if (cp === 10) return "'\\n'";
+  if (cp === 13) return "'\\r'";
+  if (cp === 9) return "'\\t'";
+  if (cp === 39) return "'\\''";
+  if (cp === 92) return "'\\\\'";
+  if (cp >= 32 && cp <= 126) return `'${String.fromCharCode(cp)}'`;
+  return `(char)${cp}`;
+}
+
+export class DFAState {
+  id: number;
+  nfaStates: Set<NState>;
+  transitions = new Map<number, DFAState>();
+  isAccepting = false;
+  constructor(id: number, nfaStates: Set<NState>) {
+    this.id = id;
+    this.nfaStates = nfaStates;
+    for (const s of nfaStates) {
+      if (s.isAccepting) {
+        this.isAccepting = true;
+        break;
+      }
+    }
+  }
+}
+
+export interface MinimizedDFA {
+  dfaStates: DFAState[];
+  intervals: [number, number][];
+}
+
+export function compileDFA(regex: RegExp): MinimizedDFA {
+  const patternStr = regex.source;
+  const flags = regex.flags;
+  const startState = buildNFA(patternStr, flags);
+  const allRanges: [number, number][] = [];
+  const visited = new Set<number>();
+  
+  function collectRanges(state: NState) {
+    if (visited.has(state.id)) return;
+    visited.add(state.id);
+    for (const t of state.transitions) {
+      allRanges.push(t.range);
+    }
+    for (const t of state.transitions) {
+      collectRanges(t.target);
+    }
+    for (const next of state.epsilonTransitions) {
+      collectRanges(next);
+    }
+  }
+  collectRanges(startState);
+  
+  const splitPointsSet = new Set<number>();
+  splitPointsSet.add(0);
+  splitPointsSet.add(0x10000);
+  for (const r of allRanges) {
+    splitPointsSet.add(r[0]);
+    splitPointsSet.add(r[1] + 1);
+  }
+  const splitPoints = Array.from(splitPointsSet).sort((a, b) => a - b);
+  
+  const intervals: [number, number][] = [];
+  for (let i = 0; i < splitPoints.length - 1; i++) {
+    intervals.push([splitPoints[i], splitPoints[i+1] - 1]);
+  }
+  
+  function getEpsilonClosure(states: Iterable<NState>): Set<NState> {
+    const closure = new Set<NState>(states);
+    const queue = Array.from(states);
+    while (queue.length > 0) {
+      const s = queue.shift()!;
+      for (const next of s.epsilonTransitions) {
+        if (!closure.has(next)) {
+          closure.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return closure;
+  }
+  
+  function getDFAStateKey(states: Set<NState>): string {
+    return Array.from(states).map(s => s.id).sort((a, b) => a - b).join(',');
+  }
+  
+  const dfaStates: DFAState[] = [];
+  const stateMap = new Map<string, DFAState>();
+  
+  const startClosure = getEpsilonClosure([startState]);
+  const startDFAState = new DFAState(0, startClosure);
+  dfaStates.push(startDFAState);
+  stateMap.set(getDFAStateKey(startClosure), startDFAState);
+  
+  const queue = [startDFAState];
+  while (queue.length > 0) {
+    const currentDFA = queue.shift()!;
+    
+    for (let intervalIdx = 0; intervalIdx < intervals.length; intervalIdx++) {
+      const [startCp] = intervals[intervalIdx];
+      const targets = new Set<NState>();
+      
+      for (const nState of currentDFA.nfaStates) {
+        for (const t of nState.transitions) {
+          if (startCp >= t.range[0] && startCp <= t.range[1]) {
+            targets.add(t.target);
+          }
+        }
+      }
+      
+      if (targets.size > 0) {
+        const closure = getEpsilonClosure(targets);
+        const key = getDFAStateKey(closure);
+        
+        let targetDFA = stateMap.get(key);
+        if (!targetDFA) {
+          targetDFA = new DFAState(dfaStates.length, closure);
+          dfaStates.push(targetDFA);
+          stateMap.set(key, targetDFA);
+          queue.push(targetDFA);
+        }
+        currentDFA.transitions.set(intervalIdx, targetDFA);
+      }
+    }
+  }
+
+  // MINIMIZATION (MOORE'S ALGORITHM)
+  let partition: DFAState[][] = [];
+  const nonAccepting = dfaStates.filter(s => !s.isAccepting);
+  const accepting = dfaStates.filter(s => s.isAccepting);
+  if (nonAccepting.length > 0) partition.push(nonAccepting);
+  if (accepting.length > 0) partition.push(accepting);
+
+  const stateToGroupId = new Map<number, number>();
+  function updateGroupIds() {
+    stateToGroupId.clear();
+    for (let gId = 0; gId < partition.length; gId++) {
+      for (const state of partition[gId]) {
+        stateToGroupId.set(state.id, gId);
+      }
+    }
+  }
+  updateGroupIds();
+
+  let partitionChanged = true;
+  while (partitionChanged) {
+    partitionChanged = false;
+    const newPartition: DFAState[][] = [];
+    for (const group of partition) {
+      if (group.length <= 1) {
+        newPartition.push(group);
+        continue;
+      }
+
+      const sigMap = new Map<string, DFAState[]>();
+      for (const s of group) {
+        const sig = Array.from({ length: intervals.length }, (_, idx) => {
+          const target = s.transitions.get(idx);
+          return target ? stateToGroupId.get(target.id)! : -1;
+        }).join(',');
+
+        if (!sigMap.has(sig)) {
+          sigMap.set(sig, []);
+        }
+        sigMap.get(sig)!.push(s);
+      }
+
+      if (sigMap.size > 1) {
+        partitionChanged = true;
+      }
+      for (const subset of sigMap.values()) {
+        newPartition.push(subset);
+      }
+    }
+    partition = newPartition;
+    updateGroupIds();
+  }
+
+  const startGroupIdx = partition.findIndex(group => group.some(s => s.id === 0));
+  if (startGroupIdx !== -1 && startGroupIdx !== 0) {
+    const [startGroup] = partition.splice(startGroupIdx, 1);
+    partition.unshift(startGroup);
+  }
+
+  const originalIdToMinId = new Map<number, number>();
+  for (let minId = 0; minId < partition.length; minId++) {
+    for (const s of partition[minId]) {
+      originalIdToMinId.set(s.id, minId);
+    }
+  }
+
+  const minDFAStates: DFAState[] = [];
+  for (let minId = 0; minId < partition.length; minId++) {
+    const rep = partition[minId][0];
+    const combinedNFAStates = new Set<NState>();
+    for (const s of partition[minId]) {
+      for (const ns of s.nfaStates) {
+        combinedNFAStates.add(ns);
+      }
+    }
+    const minState = new DFAState(minId, combinedNFAStates);
+    minState.isAccepting = rep.isAccepting;
+    minDFAStates.push(minState);
+  }
+
+  for (let minId = 0; minId < partition.length; minId++) {
+    const minState = minDFAStates[minId];
+    const rep = partition[minId][0];
+    for (const [intervalIdx, targetState] of rep.transitions.entries()) {
+      const targetMinId = originalIdToMinId.get(targetState.id)!;
+      minState.transitions.set(intervalIdx, minDFAStates[targetMinId]);
+    }
+  }
+
+  return { dfaStates: minDFAStates, intervals };
+}
+
+export interface CompiledDFATransitionConfig {
+  dStateId: number;
+  isAccepting: boolean;
+  targets: {
+    targetId: number;
+    ranges: { start: number; end: number }[];
+    isFallback: boolean;
+  }[];
+}
+
+export function compileDFATransitions(regex: RegExp): {
+  acceptingStateIds: number[];
+  transitions: CompiledDFATransitionConfig[];
+} {
+  const { dfaStates, intervals } = compileDFA(regex);
+  const acceptingStateIds = dfaStates.filter(s => s.isAccepting).map(s => s.id);
+
+  const transitions: CompiledDFATransitionConfig[] = [];
+  for (const dState of dfaStates) {
+    const targetGroups = new Map<number, {start: number; end: number}[]>();
+    for (const [intervalIdx, targetDFA] of dState.transitions.entries()) {
+      const interval = intervals[intervalIdx];
+      if (!targetGroups.has(targetDFA.id)) {
+        targetGroups.set(targetDFA.id, []);
+      }
+      targetGroups.get(targetDFA.id)!.push({start: interval[0], end: interval[1]});
+    }
+    
+    for (const [targetId, ranges] of targetGroups.entries()) {
+      const sorted = [...ranges].sort((a, b) => a.start - b.start);
+      const merged: {start: number; end: number}[] = [];
+      for (const r of sorted) {
+        if (merged.length === 0) {
+          merged.push({start: r.start, end: r.end});
+        } else {
+          const last = merged[merged.length - 1];
+          if (r.start <= last.end + 1) {
+            last.end = Math.max(last.end, r.end);
+          } else {
+            merged.push({start: r.start, end: r.end});
+          }
+        }
+      }
+      targetGroups.set(targetId, merged);
+    }
+    
+    const sortedTargets = Array.from(targetGroups.entries()).sort((a, b) => {
+      const aWidth = a[1].reduce((sum, r) => sum + (r.end - r.start + 1), 0);
+      const bWidth = b[1].reduce((sum, r) => sum + (r.end - r.start + 1), 0);
+      return aWidth - bWidth;
+    });
+
+    const targets = sortedTargets.map(([targetId, ranges], j) => {
+      const isFallback = (j === sortedTargets.length - 1 && ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0) > 30000);
+      return { targetId, ranges, isFallback };
+    });
+
+    transitions.push({
+      dStateId: dState.id,
+      isAccepting: dState.isAccepting,
+      targets
+    });
+  }
+
+  return { acceptingStateIds, transitions };
+}
+
+/**
+ * Generates a clean, unique, and safe identifier from a RegExp pattern.
+ */
+export function getRegexGeneratedId(p: RegExp): string {
+  const src = p.source;
+  
+  // Custom semantic mappings for common regex constructs to make them highly readable
+  let cleaned = src
+    .replace(/\[a-zA-Z0-9_\]/g, 'Word')
+    .replace(/\[a-zA-Z_\]/g, 'Alpha')
+    .replace(/\[a-zA-Z0-9\]/g, 'Alphanum')
+    .replace(/\[a-zA-Z\]/g, 'Letter')
+    .replace(/\[0-9a-fA-F\]/g, 'HexDigit')
+    .replace(/\[0-9\]/g, 'Digit')
+    .replace(/\\d/g, 'Digit')
+    .replace(/\\w/g, 'Word')
+    .replace(/\\s/g, 'Space')
+    .replace(/\\t/g, 'Tab')
+    .replace(/\\r/g, 'CarriageReturn')
+    .replace(/\\n/g, 'Newline');
+  
+  // Replace non-alphanumeric characters with underscores
+  cleaned = cleaned.replace(/[^a-zA-Z0-9]/g, '_');
+  
+  // Collapse consecutive underscores
+  cleaned = cleaned.replace(/_+/g, '_');
+  
+  // Trim leading/trailing underscores
+  cleaned = cleaned.replace(/^_+|_+$/g, '');
+  
+  // Fallback if empty
+  if (!cleaned) {
+    cleaned = 'Regex';
+  }
+  
+  // Truncate to reasonable length (e.g. 24 chars) to prevent oversized identifiers
+  if (cleaned.length > 24) {
+    cleaned = cleaned.slice(0, 24);
+  }
+  
+  // Ensure it doesn't start with a digit
+  if (/^[0-9]/.test(cleaned)) {
+    cleaned = '_' + cleaned;
+  }
+  
+  // Calculate a 32-bit stable hash of the source & flags for absolute uniqueness
+  const hashKey = `${p.source}///${p.flags}`;
+  let hash = 0;
+  for (let i = 0; i < hashKey.length; i++) {
+    hash = (hash << 5) - hash + hashKey.charCodeAt(i);
+    hash |= 0;
+  }
+  const unsignedHash = hash >>> 0;
+  const hexHash = unsignedHash.toString(16).toUpperCase();
+  
+  return `${cleaned}_${hexHash}`;
+}

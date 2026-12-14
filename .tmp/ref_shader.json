@@ -1,0 +1,826 @@
+{
+  "success": true,
+  "error": null,
+  "newOffset": 178,
+  "recoveredErrors": [],
+  "ast": {
+    "type": "ShaderBody",
+    "start": 0,
+    "end": 178,
+    "value": [
+      {
+        "type": "literal",
+        "start": 0,
+        "end": 6,
+        "value": "Shader"
+      },
+      {
+        "type": "TrailingTriva",
+        "start": 6,
+        "end": 7,
+        "value": [
+          {
+            "type": "zeroOrMore",
+            "start": 6,
+            "end": 7,
+            "value": [
+              {
+                "type": "token",
+                "start": 6,
+                "end": 7,
+                "value": " "
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "string",
+        "start": 7,
+        "end": 31,
+        "value": [
+          {
+            "type": "literal",
+            "start": 7,
+            "end": 8,
+            "value": "\""
+          },
+          {
+            "type": "token",
+            "start": 8,
+            "end": 30,
+            "value": "Custom/MyAwesomeShader"
+          },
+          {
+            "type": "literal",
+            "start": 30,
+            "end": 31,
+            "value": "\""
+          }
+        ]
+      },
+      {
+        "type": "TrailingTriva",
+        "start": 31,
+        "end": 32,
+        "value": [
+          {
+            "type": "zeroOrMore",
+            "start": 31,
+            "end": 32,
+            "value": [
+              {
+                "type": "token",
+                "start": 31,
+                "end": 32,
+                "value": " "
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "literal",
+        "start": 32,
+        "end": 33,
+        "value": "{"
+      },
+      {
+        "type": "TrailingTriva",
+        "start": 33,
+        "end": 34,
+        "value": [
+          {
+            "type": "token",
+            "start": 33,
+            "end": 34,
+            "value": "\n"
+          }
+        ]
+      },
+      {
+        "type": "PropertiesBlock",
+        "start": 34,
+        "end": 106,
+        "value": [
+          {
+            "type": "LeadingTriva",
+            "start": 34,
+            "end": 38,
+            "value": [
+              {
+                "type": "zeroOrMore",
+                "start": 34,
+                "end": 38,
+                "value": [
+                  {
+                    "type": "token",
+                    "start": 34,
+                    "end": 38,
+                    "value": "    "
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "literal",
+            "start": 38,
+            "end": 48,
+            "value": "Properties"
+          },
+          {
+            "type": "TrailingTriva",
+            "start": 48,
+            "end": 49,
+            "value": [
+              {
+                "type": "zeroOrMore",
+                "start": 48,
+                "end": 49,
+                "value": [
+                  {
+                    "type": "token",
+                    "start": 48,
+                    "end": 49,
+                    "value": " "
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "literal",
+            "start": 49,
+            "end": 50,
+            "value": "{"
+          },
+          {
+            "type": "TrailingTriva",
+            "start": 50,
+            "end": 51,
+            "value": [
+              {
+                "type": "token",
+                "start": 50,
+                "end": 51,
+                "value": "\n"
+              }
+            ]
+          },
+          {
+            "type": "zeroOrMore",
+            "start": 51,
+            "end": 104,
+            "value": [
+              {
+                "type": "Property",
+                "start": 51,
+                "end": 104,
+                "value": [
+                  {
+                    "type": "LeadingTriva",
+                    "start": 51,
+                    "end": 59,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 51,
+                        "end": 59,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 51,
+                            "end": 59,
+                            "value": "        "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "token",
+                    "start": 59,
+                    "end": 65,
+                    "value": "_Color"
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 65,
+                    "end": 66,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 65,
+                        "end": 66,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 65,
+                            "end": 66,
+                            "value": " "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "literal",
+                    "start": 66,
+                    "end": 67,
+                    "value": "("
+                  },
+                  {
+                    "type": "string",
+                    "start": 67,
+                    "end": 79,
+                    "value": [
+                      {
+                        "type": "literal",
+                        "start": 67,
+                        "end": 68,
+                        "value": "\""
+                      },
+                      {
+                        "type": "token",
+                        "start": 68,
+                        "end": 78,
+                        "value": "Main Color"
+                      },
+                      {
+                        "type": "literal",
+                        "start": 78,
+                        "end": 79,
+                        "value": "\""
+                      }
+                    ]
+                  },
+                  {
+                    "type": "literal",
+                    "start": 79,
+                    "end": 80,
+                    "value": ","
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 80,
+                    "end": 81,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 80,
+                        "end": 81,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 80,
+                            "end": 81,
+                            "value": " "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "literal",
+                    "start": 81,
+                    "end": 86,
+                    "value": "Color"
+                  },
+                  {
+                    "type": "literal",
+                    "start": 86,
+                    "end": 87,
+                    "value": ")"
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 87,
+                    "end": 88,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 87,
+                        "end": 88,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 87,
+                            "end": 88,
+                            "value": " "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "literal",
+                    "start": 88,
+                    "end": 89,
+                    "value": "="
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 89,
+                    "end": 90,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 89,
+                        "end": 90,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 89,
+                            "end": 90,
+                            "value": " "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "VectorLiteral",
+                    "start": 90,
+                    "end": 100,
+                    "value": [
+                      {
+                        "type": "literal",
+                        "start": 90,
+                        "end": 91,
+                        "value": "("
+                      },
+                      {
+                        "type": "token",
+                        "start": 91,
+                        "end": 92,
+                        "value": "1"
+                      },
+                      {
+                        "type": "literal",
+                        "start": 92,
+                        "end": 93,
+                        "value": ","
+                      },
+                      {
+                        "type": "token",
+                        "start": 93,
+                        "end": 94,
+                        "value": "1"
+                      },
+                      {
+                        "type": "literal",
+                        "start": 94,
+                        "end": 95,
+                        "value": ","
+                      },
+                      {
+                        "type": "token",
+                        "start": 95,
+                        "end": 96,
+                        "value": "1"
+                      },
+                      {
+                        "type": "literal",
+                        "start": 96,
+                        "end": 97,
+                        "value": ","
+                      },
+                      {
+                        "type": "token",
+                        "start": 97,
+                        "end": 98,
+                        "value": "1"
+                      },
+                      {
+                        "type": "literal",
+                        "start": 98,
+                        "end": 99,
+                        "value": ")"
+                      },
+                      {
+                        "type": "TrailingTriva",
+                        "start": 99,
+                        "end": 100,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 99,
+                            "end": 100,
+                            "value": "\n"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 100,
+                    "end": 104,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 100,
+                        "end": 104,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 100,
+                            "end": 104,
+                            "value": "    "
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "literal",
+            "start": 104,
+            "end": 105,
+            "value": "}"
+          },
+          {
+            "type": "TrailingTriva",
+            "start": 105,
+            "end": 106,
+            "value": [
+              {
+                "type": "token",
+                "start": 105,
+                "end": 106,
+                "value": "\n"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "oneOrMore",
+        "start": 106,
+        "end": 175,
+        "value": [
+          {
+            "type": "SubShaderBlock",
+            "start": 106,
+            "end": 175,
+            "value": [
+              {
+                "type": "LeadingTriva",
+                "start": 106,
+                "end": 110,
+                "value": [
+                  {
+                    "type": "zeroOrMore",
+                    "start": 106,
+                    "end": 110,
+                    "value": [
+                      {
+                        "type": "token",
+                        "start": 106,
+                        "end": 110,
+                        "value": "    "
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "SubShaderBlock",
+                "start": 110,
+                "end": 175,
+                "value": [
+                  {
+                    "type": "literal",
+                    "start": 110,
+                    "end": 119,
+                    "value": "SubShader"
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 119,
+                    "end": 120,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 119,
+                        "end": 120,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 119,
+                            "end": 120,
+                            "value": " "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "literal",
+                    "start": 120,
+                    "end": 121,
+                    "value": "{"
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 121,
+                    "end": 122,
+                    "value": [
+                      {
+                        "type": "token",
+                        "start": 121,
+                        "end": 122,
+                        "value": "\n"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "zeroOrMore",
+                    "start": 122,
+                    "end": 169,
+                    "value": [
+                      {
+                        "type": "PassBlock",
+                        "start": 122,
+                        "end": 169,
+                        "value": [
+                          {
+                            "type": "LeadingTriva",
+                            "start": 122,
+                            "end": 130,
+                            "value": [
+                              {
+                                "type": "zeroOrMore",
+                                "start": 122,
+                                "end": 130,
+                                "value": [
+                                  {
+                                    "type": "token",
+                                    "start": 122,
+                                    "end": 130,
+                                    "value": "        "
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "type": "literal",
+                            "start": 130,
+                            "end": 134,
+                            "value": "Pass"
+                          },
+                          {
+                            "type": "TrailingTriva",
+                            "start": 134,
+                            "end": 135,
+                            "value": [
+                              {
+                                "type": "zeroOrMore",
+                                "start": 134,
+                                "end": 135,
+                                "value": [
+                                  {
+                                    "type": "token",
+                                    "start": 134,
+                                    "end": 135,
+                                    "value": " "
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "type": "literal",
+                            "start": 135,
+                            "end": 136,
+                            "value": "{"
+                          },
+                          {
+                            "type": "TrailingTriva",
+                            "start": 136,
+                            "end": 137,
+                            "value": [
+                              {
+                                "type": "token",
+                                "start": 136,
+                                "end": 137,
+                                "value": "\n"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "zeroOrMore",
+                            "start": 137,
+                            "end": 159,
+                            "value": [
+                              {
+                                "type": "RenderState",
+                                "start": 137,
+                                "end": 159,
+                                "value": [
+                                  {
+                                    "type": "zeroOrMore",
+                                    "start": 137,
+                                    "end": 159,
+                                    "value": [
+                                      {
+                                        "type": "ZWriteCommand",
+                                        "start": 137,
+                                        "end": 159,
+                                        "value": [
+                                          {
+                                            "type": "LeadingTriva",
+                                            "start": 137,
+                                            "end": 149,
+                                            "value": [
+                                              {
+                                                "type": "zeroOrMore",
+                                                "start": 137,
+                                                "end": 149,
+                                                "value": [
+                                                  {
+                                                    "type": "token",
+                                                    "start": 137,
+                                                    "end": 149,
+                                                    "value": "            "
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          },
+                                          {
+                                            "type": "literal",
+                                            "start": 149,
+                                            "end": 155,
+                                            "value": "ZWrite"
+                                          },
+                                          {
+                                            "type": "TrailingTriva",
+                                            "start": 155,
+                                            "end": 156,
+                                            "value": [
+                                              {
+                                                "type": "zeroOrMore",
+                                                "start": 155,
+                                                "end": 156,
+                                                "value": [
+                                                  {
+                                                    "type": "token",
+                                                    "start": 155,
+                                                    "end": 156,
+                                                    "value": " "
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          },
+                                          {
+                                            "type": "OneOffValue",
+                                            "start": 156,
+                                            "end": 159,
+                                            "value": [
+                                              {
+                                                "type": "literal",
+                                                "start": 156,
+                                                "end": 158,
+                                                "value": "On"
+                                              },
+                                              {
+                                                "type": "TrailingTriva",
+                                                "start": 158,
+                                                "end": 159,
+                                                "value": [
+                                                  {
+                                                    "type": "token",
+                                                    "start": 158,
+                                                    "end": 159,
+                                                    "value": "\n"
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "type": "LeadingTriva",
+                            "start": 159,
+                            "end": 167,
+                            "value": [
+                              {
+                                "type": "zeroOrMore",
+                                "start": 159,
+                                "end": 167,
+                                "value": [
+                                  {
+                                    "type": "token",
+                                    "start": 159,
+                                    "end": 167,
+                                    "value": "        "
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "type": "literal",
+                            "start": 167,
+                            "end": 168,
+                            "value": "}"
+                          },
+                          {
+                            "type": "TrailingTriva",
+                            "start": 168,
+                            "end": 169,
+                            "value": [
+                              {
+                                "type": "token",
+                                "start": 168,
+                                "end": 169,
+                                "value": "\n"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "LeadingTriva",
+                    "start": 169,
+                    "end": 173,
+                    "value": [
+                      {
+                        "type": "zeroOrMore",
+                        "start": 169,
+                        "end": 173,
+                        "value": [
+                          {
+                            "type": "token",
+                            "start": 169,
+                            "end": 173,
+                            "value": "    "
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "literal",
+                    "start": 173,
+                    "end": 174,
+                    "value": "}"
+                  },
+                  {
+                    "type": "TrailingTriva",
+                    "start": 174,
+                    "end": 175,
+                    "value": [
+                      {
+                        "type": "token",
+                        "start": 174,
+                        "end": 175,
+                        "value": "\n"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "literal",
+        "start": 175,
+        "end": 176,
+        "value": "}"
+      },
+      {
+        "type": "TrailingTriva",
+        "start": 176,
+        "end": 178,
+        "value": [
+          {
+            "type": "token",
+            "start": 176,
+            "end": 178,
+            "value": "\r\n"
+          }
+        ]
+      }
+    ]
+  },
+  "durationMs": 7.791499999999985
+}
