@@ -21,45 +21,27 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
   const visited = new Set<SyntaxElement>();
   const elements: SyntaxElement[] = [];
 
+  function visitPattern(p: any) {
+    if (!p) return;
+    if (p instanceof SyntaxElement) {
+      visit(p);
+    } else if (Array.isArray(p)) {
+      for (const item of p) visitPattern(item);
+    } else if (typeof p === 'object') {
+      // Unwrap token markers and other pattern wrappers (e.g. from SeparatedByToken)
+      if ('pattern' in p) visitPattern(p.pattern);
+      if ('item' in p) visitPattern(p.item);
+      if ('separator' in p) visitPattern(p.separator);
+    }
+  }
+
   function visit(el: SyntaxElement) {
     if (!el || visited.has(el)) return;
     visited.add(el);
     elements.push(el);
 
     for (const rule of el.rules) {
-      if (rule.type === 'element' && rule.value instanceof SyntaxElement) {
-        visit(rule.value);
-      } else if (rule.type === 'choice' || rule.type === 'zeroOrMore' || rule.type === 'oneOrMore') {
-        if (Array.isArray(rule.value)) {
-          for (const choice of rule.value) {
-            if (choice instanceof SyntaxElement) {
-              visit(choice);
-            }
-          }
-        } else if (rule.value instanceof SyntaxElement) {
-          visit(rule.value);
-        }
-      } else if (
-        rule.type === 'optional' ||
-        rule.type === 'leadingTrivia' ||
-        rule.type === 'trailingTrivia' ||
-        rule.type === 'not' ||
-        rule.type === 'assert'
-      ) {
-        if (rule.value instanceof SyntaxElement) {
-          visit(rule.value);
-        }
-      } else if (rule.type === 'separatedBy' && rule.value) {
-        const visitPattern = (p: any) => {
-          if (p instanceof SyntaxElement) {
-            visit(p);
-          } else if (Array.isArray(p)) {
-            p.forEach(visitPattern);
-          }
-        };
-        visitPattern(rule.value.item);
-        visitPattern(rule.value.separator);
-      }
+      visitPattern(rule.value);
     }
   }
 

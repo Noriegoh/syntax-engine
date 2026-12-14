@@ -7,8 +7,6 @@ The **SyntaxEngine Workbench** empowers language and tool creators to rapidly pr
 Similar to ANTLR, SyntaxEngine lets you export an highly optimize parser code on various language (only c# supported at the moment :) )
 
 This project is still in its development phase, bugs are inevitable.
-You can preview it live [here](https://syntaxengine.ai.studio/)
-
 ---
 
 ## 🚀 Key Architectural Advantages
