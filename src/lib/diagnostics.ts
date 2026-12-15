@@ -304,6 +304,50 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
               }
             }
           }
+
+          // Ambiguity between alternatives beyond exact duplicates and plain
+          // string prefixes: compare the patterns each alternative can start
+          // with. Ordered choice always takes the first match, so an earlier
+          // alternative that starts like a later one hides it.
+          const maxReports = 4;
+          let reports = 0;
+          const reportedPairs = new Set<string>();
+          const alternatives = choiceList.filter(c => c !== undefined && c !== null);
+          for (let i = 0; i < alternatives.length && reports < maxReports; i++) {
+            for (let j = i + 1; j < alternatives.length && reports < maxReports; j++) {
+              const a = alternatives[i];
+              const b = alternatives[j];
+              if (a === b) continue; // exact duplicates are reported separately
+              if (typeof a === 'string' && typeof b === 'string') continue; // prefix check above
+              const startA = getStartingPatterns(a);
+              const startB = getStartingPatterns(b);
+              if (!triggerSetsOverlap(startA, startB)) continue;
+
+              const shadowed = triggerSetCovers(startA, startB);
+              // Partial overlaps between regex-only alternatives are expected in
+              // ordered PEG choices and would drown the real findings; keep them
+              // only when a concrete literal is involved.
+              if (!shadowed && !(startA.strings.length > 0 && startB.strings.length > 0)) continue;
+
+              // The same pattern pair often repeats inside one choice (e.g. an
+              // identifier regex used by several wrappers): report it once.
+              const pairKey = [patternLabel(a), patternLabel(b)].sort().join(' | ');
+              if (reportedPairs.has(pairKey)) continue;
+              reportedPairs.add(pairKey);
+
+              reports++;
+              diagnostics.push({
+                type: shadowed ? "warning" : "info",
+                nodeName: elName,
+                message: shadowed
+                  ? `Shadowed choice alternative: ${patternLabel(b)} (index ${j}) can only start with input that ${patternLabel(a)} (index ${i}) already matches, and ordered choice tries the earlier alternative first.`
+                  : `Overlapping choice alternatives: ${patternLabel(a)} (index ${i}) and ${patternLabel(b)} (index ${j}) can start with the same input; the earlier alternative wins, so their order matters.`,
+                suggestion: shadowed
+                  ? `Reorder the choice so ${patternLabel(b)} is tried first, or remove/merge the shadowed alternative.`
+                  : `If both are intended, order the more specific alternative first (Sort(...) helps for literals); otherwise merge or disambiguate them.`
+              });
+            }
+          }
         }
       } else if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore') {
         if (rule.hasLiteralMatchWarning) {
@@ -921,6 +965,59 @@ function getStartingPatterns(ruleValue: any, visited = new Set<any>()): { string
   }
 
   return result;
+}
+
+type StartingTriggers = { strings: string[]; regexes: RegExp[] };
+
+function patternLabel(p: any): string {
+  if (p instanceof SyntaxElement) return p.name;
+  if (p instanceof RegExp) return String(p);
+  if (p && typeof p === 'object') {
+    // Wrapped patterns (LiteralMatch / token markers) keep their payload.
+    const inner = p.pattern ?? p.item ?? p.literal;
+    if (inner !== undefined && inner !== p) return patternLabel(inner);
+  }
+  return `"${String(p)}"`;
+}
+
+function regexStartsString(regex: RegExp, str: string): boolean {
+  if (!str) return false;
+  const m = matchRegex(regex, str, 0);
+  return !!m && m[0].length > 0;
+}
+
+const OVERLAP_SAMPLES = ["a", "z", "A", "Z", "0", "9", "_", " ", "{", "}", "[", "]", "\"", ".", "-", "+", "/", "\n"];
+
+function regexesShareSample(a: RegExp, b: RegExp): boolean {
+  for (const ch of OVERLAP_SAMPLES) {
+    if (regexStartsString(a, ch) && regexStartsString(b, ch)) return true;
+  }
+  return false;
+}
+
+/** Whether two alternatives could both start matching at the same input. */
+function triggerSetsOverlap(a: StartingTriggers, b: StartingTriggers): boolean {
+  for (const s of a.strings) {
+    for (const t of b.strings) if (t.startsWith(s) || s.startsWith(t)) return true;
+    for (const r of b.regexes) if (regexStartsString(r, s)) return true;
+  }
+  for (const r of a.regexes) {
+    for (const t of b.strings) if (regexStartsString(r, t)) return true;
+    for (const r2 of b.regexes) if (regexesShareSample(r, r2)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether `a` provably matches everything `b` can start with. Only claimed when
+ * `b` starts with plain strings: a regex start cannot be proven covered without
+ * a real automaton, so it never produces a shadowing warning.
+ */
+function triggerSetCovers(a: StartingTriggers, b: StartingTriggers): boolean {
+  if (b.strings.length === 0 || b.regexes.length > 0) return false;
+  return b.strings.every(t =>
+    a.strings.some(s => t.startsWith(s)) || a.regexes.some(r => regexStartsString(r, t))
+  );
 }
 
 function canCharBlend(literal: string, char: string, boundaryRegex: RegExp): boolean {

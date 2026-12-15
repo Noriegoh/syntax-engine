@@ -157,6 +157,10 @@ Idea backlog (not committed):
         `ZeroOrMore`)
       - duplicate choice alternatives were already covered by the existing
         check (verified, not re-implemented)
-- [ ] Ambiguity reporting beyond duplicates: overlapping regex/literal
-      alternatives are only approximated by the existing starting-pattern
-      analysis.
+- [x] Ambiguity reporting beyond duplicates: choice alternatives are compared
+      by the patterns they can start with (existing `getStartingPatterns`).
+      A provably shadowed alternative (its starts are covered by an earlier
+      one) is a warning; partial overlaps involving a concrete literal are
+      info. Regex-only overlaps are skipped as expected PEG noise, and
+      repeated pattern pairs are reported once. Real findings on the default
+      grammar: `/Int/i` after `/Integer/i`, `/2D/i` after `/2DArray/i`, etc.
