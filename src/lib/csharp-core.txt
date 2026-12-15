@@ -632,7 +632,10 @@ namespace __NAMESPACE_NAME__
                 }
                 
                 currentOffsetRef = recoveredOffset;
-                panicked = true;
+                // Continue with the remaining rules of the element at the recovered
+                // offset instead of skipping them. The rule sequence is finite, so
+                // this always terminates.
+                panicked = false;
                 return true;
             }
 

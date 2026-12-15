@@ -2087,8 +2087,31 @@ ${ruleBlocks}
       ruleCasesList.push(`                case ${rule.id}: if (${dfaMethodName}(text, offset, out string mval_${rule.id})) return new ParseResult { Success = true, NewOffset = offset + mval_${rule.id}.Length }; return null;`);
     } else if (rule.type === 'eof') {
       ruleCasesList.push(`                case ${rule.id}: if (offset == text.Length) return new ParseResult { Success = true, NewOffset = offset }; return null;`);
-    } else if ((rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type === 'optional') && rule.value instanceof SyntaxElement) {
-      ruleCasesList.push(`                case ${rule.id}: return Parse${sanitize(rule.value.name)}(text, offset, memo, ctx);`);
+    } else if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type === 'optional') {
+      // A loop can serve as a recovery sync point: it matches when any of its
+      // items matches. Single-element loops dispatch directly; multi-item loops
+      // try each element item in order.
+      const items = (Array.isArray(rule.value) ? rule.value : [rule.value])
+        .map((item: any) => SyntaxElement.unwrapPattern(item))
+        .filter((item: any) => item instanceof SyntaxElement);
+      const uniqueItems: SyntaxElement[] = [];
+      for (const item of items) {
+        if (!uniqueItems.some(existing => existing.name === item.name)) uniqueItems.push(item);
+      }
+      if (uniqueItems.length === 1) {
+        ruleCasesList.push(`                case ${rule.id}: return Parse${sanitize(uniqueItems[0].name)}(text, offset, memo, ctx);`);
+      } else if (uniqueItems.length > 1) {
+        const attempts = uniqueItems.map(item =>
+          `                        res_${rule.id} = Parse${sanitize(item.name)}(text, offset, memo, ctx);
+                        if (res_${rule.id} != null && res_${rule.id}.Success) return res_${rule.id};`
+        ).join("\n");
+        ruleCasesList.push(`                case ${rule.id}:
+                    {
+                        ParseResult res_${rule.id};
+${attempts}
+                        return null;
+                    }`);
+      }
     }
   }
   const ruleCases = ruleCasesList.join("\n");

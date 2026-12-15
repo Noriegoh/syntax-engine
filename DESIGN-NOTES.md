@@ -1,0 +1,137 @@
+# Design notes: alternatives and decisions
+
+Records the approaches considered for non-obvious implementation choices,
+which one we picked, and how to switch later. Keep entries short: context,
+options, chosen, why, where the code lives.
+
+## C# recovery sync points
+
+**Context.** `TryRecover` scans forward from a failure for a position where a
+candidate rule matches. TS recovery can evaluate any rule object; the C#
+`ParseRule` is a generated switch, so only rules with a case can be sync
+points.
+
+**Options**
+
+1. *Generated helper per loop.* For each multi-item loop emit
+   `SpeculativeLoopMatch_<id>` built on `compileSpeculativeMatch` and
+   dispatch to it from `ParseRule`.
+   - Pros: faithful to the loop (handles regex/literal items, trivia wrapper,
+     `newOffset > beforeIterOffset`).
+   - Cons: more generated code; helper must roll back `ctx.RecoveredErrors`
+     between failed items.
+   - How: extend the `ruleCasesList` loop in `codegen-cs.ts` and emit the
+     helper next to the other per-element methods.
+2. *Inline per-item cases (chosen).* The `ParseRule` case for a loop tries each
+   unwrapped element item in order and returns the first success.
+   - Pros: tiny diff; no new methods; no ctx side effects.
+   - Cons: only element items; approximates the loop as "an item could start
+     here".
+   - Location: `codegen-cs.ts`, `ruleCasesList` generation.
+3. *Extend `RuleNextSiblings` with loop items.* Rejected: the table is keyed by
+   rule `uniqueId` while items are elements (separate id space), and it also
+   feeds error message refinement.
+
+## Recovery resume
+
+**Context.** After `TryRecover` recovers, the old code set `panicked = true`,
+and rules are wrapped in `if (!panicked)`, so the rest of the element was
+skipped.
+
+**Options**
+
+1. *Continue at the recovered offset (chosen).* Set `panicked = false` after a
+   successful recovery. The rule sequence is finite, so it terminates.
+   - Pros: two-line change; fixed the `Category` conformance case.
+   - Cons: does not re-run the exact matched rule (TS repositions with
+     `rIdx = matchedIndex - 1`).
+   - Location: `csharp-core.txt`, `TryRecover`.
+2. *Goto dispatch to the matched rule.* Emit a label before each rule block,
+   a shared `recovery_dispatch` switch, and a `pendingResume` variable.
+   - Pros: exact TS semantics.
+   - Cons: must route `pendingResume` through helpers; a recovery inside a
+     rolled-back speculative branch leaves a stale resume unless saved and
+     restored; needs a resume-count guard.
+   - How: `TryRecover` sets `ctx.PendingResume`; each rule block checks it
+     after its `try/finally`; dispatch is emitted before the final result.
+3. *Re-parse the element from the recovered offset.* Rejected: wrong
+   semantics (loses already-committed prefix).
+
+## Green node identity
+
+**Context.** `GreenNode.create` hash-conses by content only; `ruleId` is not in
+the key, so a shared node can carry another rule's `ruleId`.
+
+**Options**
+
+1. *Match by node type name (chosen).* Element names are unique.
+   - Location: `replaceInGreenTree`, `findTreeCandidate` (`spatial-index.ts`);
+     C# mirrors via `TypeObject` comparison.
+2. *Include `ruleId` in the cache key.* Makes `ruleId` truthful everywhere at
+   the cost of less sharing. Measured on the default grammar: 127 vs 128 cache
+   entries, Both-mode whitespace edits slower (1.64ms vs 0.2ms - the old fast
+   path was patching the wrong node).
+3. *Mutate the cached node's `ruleId` on reuse.* Rejected: nodes are shared
+   across trees, so old trees would change retroactively.
+
+## DFA fallback transitions
+
+**Context.** Transitions covering >30k chars were emitted as an unguarded
+`state = target;` that accepts any char, so `[^"\\]` also matched `"`.
+
+**Options**
+
+1. *Guard the fallback with the complement set (chosen).* Emit
+   `else if (!(c == ...)) { ... }`; clamp ranges to the BMP since `c` is a
+   `char`. Location: `compileDFATransitions` (`codegen-core.ts`) and
+   `generateDFACSharpMethod` (`codegen-cs.ts`).
+2. *Drop the fallback.* Correct but can produce huge `if` chains for
+   near-full-range classes.
+3. *Emit exact ranges.* Same as 2 in size terms.
+
+## DFA quantifiers
+
+**Context.** `regexp-tree` stores `{ kind: '+', ... }`, but the NFA builder read
+`quantifier.value`, so every quantifier fell through to star semantics and all
+DFAs accepted the empty string.
+
+**Implementation.** Map `kind` to `from`/`to` (`*` 0..∞, `+` 1..∞, `?` 0..1,
+`Range` uses `from`/`to`), concatenate `from` required copies, then either a
+star (unbounded) or chained optional copies (bounded). Each optional stage has
+a skip edge to the exit. Location: `buildNFA` (`codegen-core.ts`).
+
+## Error message canonicalization
+
+**Context.** `error_node` text must be identical for incremental and fresh
+parses, because nodes are memoized and shifted across edits.
+
+**Options**
+
+1. *Accumulated expected paths (original).* Non-canonical: depends on
+   exploration history, memo hits, and subtree context.
+2. *Deterministic from the failed rule (chosen).* Use the failed rule plus its
+   static next siblings, and never embed absolute offsets in the node text.
+   - Location: `syntax-element.ts` (`describeRulePatterns`, recovery block);
+     C# mirrors through the `RuleExpectations` table.
+3. *Replay recorded expectations on memo hits.* Faithful but needs expectation
+   data stored per memo entry - much more memory and complexity.
+
+## Convergence candidate selection
+
+**Context.** The convergence check re-parses invalidated nodes after an edit.
+
+**Options**
+
+1. *Try all candidates, deepest first (original).* Measured 1,864 re-parses /
+   711ms for a single edit: each ancestor attempt repeats the failing region at
+   roughly full-parse cost.
+2. *Only the deepest candidate (chosen).* If it does not converge, fall back
+   to a full parse. Location: `spatial-index.ts`, `IncrementalParser.Parse`.
+
+## Green node cache lifetime
+
+- C# uses `WeakReference` entries plus periodic pruning (`codegen-cs.ts`
+  emits the cache).
+- TS uses an unbounded static `Map` cleared only by `GreenNode.clearCache()`.
+  A long-running session grows it; if that becomes a problem, prune by
+  generation or size.
