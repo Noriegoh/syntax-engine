@@ -1,0 +1,97 @@
+# Syntax Engine Roadmap
+
+Grammar-first parser workbench: a TypeScript reference engine plus
+generated runtimes for other languages. This roadmap is ordered by
+dependency, not by preference - correctness gates performance, and
+conformance gates new targets.
+
+## Ordering rationale
+
+- **Correctness before performance.** Optimizing a target that does not
+  compile or does not match the reference parse just hides bugs.
+- **One conformance harness before many targets.** Every new codegen target
+  needs the same "same grammar, same input, same tree" test.
+- **Parallel tracks.** Workbench UI work is independent of engine/runtime
+  work and can proceed at any time.
+
+## Phase 0 - Make the C# target real (highest priority)
+
+- [ ] Fix generated C# compilation (see blockers below).
+- [ ] Add a real compile check for generated C# to `run_node_test_v2.js`
+      (the script currently only verifies DFA method declarations).
+- [ ] Build a cross-language conformance harness: parse the same grammar and
+      inputs with the TS engine and the generated C# parser, then compare
+      tree shape, offsets and error message text.
+- [ ] Add C# runtime tests (incremental edits, error recovery, memo modes).
+
+### C# compile blockers (grouped by cause)
+
+1. `using` directives emitted after namespace members (CS1529).
+2. Unqualified `SpeculativeMatch*` / `SpeculativeParseElement` calls - they
+   live on `ParserExtensions` (CS0103).
+3. `ctx.MatchLiteral(...)` - `MatchLiteral` is on `ParserExtensions`, not
+   `ParserContext` (CS1061).
+4. `SyntaxGreenNode` constructor assigns non-existent `_type` / `_structure`
+   and does not pass `type` / `structure` to the base constructor
+   (CS0103, CS7036).
+5. Abstract `SyntaxRedNode` instantiated in the default factory case
+   (CS0144).
+6. `RedNode` passed where `SyntaxRedNode` is required - generated node
+   constructors take `SyntaxRedNode parent`, visitor calls take
+   `SyntaxRedNode` (CS1503, CS0266).
+7. `GetNodeType(RedNode)` pattern-matches the red node instead of its green
+   node (CS8121).
+8. `SyntaxRewriter.VisitDefault` references a non-existent `ShaderBody`
+   type, `node.Structure` on a red node, and returns `RedNode` as
+   `SyntaxRedNode` (CS0103, CS1061, CS0266).
+
+## Phase 1 - Engine correctness and robustness
+
+- [ ] Automate the incremental invariant: after random edits, incremental
+      results must equal a fresh parse (shape, offsets, error text).
+- [ ] Fuzz harness over the default grammar (random edit scripts).
+- [ ] Finish error-recovery parity between TS and C# payloads.
+- [ ] Document invariants as they are discovered (see `AGENTS.md`).
+
+## Phase 2 - Performance
+
+Two independent tracks. C# optimization only starts once Phase 0/1 give it
+tests to guard regressions.
+
+### Workbench UI performance
+
+- [ ] Profile the playground on large grammars and documents.
+- [ ] Reduce re-renders (memoized selectors, split contexts).
+- [ ] Virtualize/limit CST tree rendering.
+
+### C# runtime performance
+
+- [ ] Benchmark suite (parse, incremental edit, error-heavy input).
+- [ ] Profile hot paths (`GreenNode` cache, memo lookups, recovery scan).
+- [ ] Optimize allocations in the recovery/backtracking paths.
+
+## Phase 3 - CLI tooling
+
+- [ ] `syntax-engine` CLI: validate a grammar file.
+- [ ] Generate for a target (`--target cs`, later others).
+- [ ] Parse a file and print the CST/AST or diagnostics.
+- [ ] Self-check: diff incremental vs fresh parse for a file.
+- [ ] Package as an npm `bin`.
+
+## Phase 4 - Multi-target codegen
+
+- [ ] Extract shared codegen layers (grammar model -> target emitters);
+      avoid duplicating structure between targets.
+- [ ] Recreate the TypeScript codegen from scratch on the shared layers.
+- [ ] Add further targets (decide per demand - e.g. Rust, Python, Go).
+- [ ] Each target ships with a compile check and the conformance harness.
+
+## Phase 5 - DSL / SyntaxElement exploration
+
+Idea backlog (not committed):
+
+- [ ] Richer field/scope APIs and enum mappings.
+- [ ] More expressive assertions / lookahead / negative matching.
+- [ ] Custom error messages and recovery hints per element.
+- [ ] Incremental hooks (e.g. fine-grained invalidation hints).
+- [ ] Grammar diagnostics expansion (dead rules, ambiguity reporting).
