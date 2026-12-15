@@ -51,27 +51,6 @@ conformance gates new targets.
       approximation: C# may recover twice at one offset, and the error-node
       tree may differ on error inputs.
 
-### C# compile blockers (grouped by cause)
-
-1. `using` directives emitted after namespace members (CS1529).
-2. Unqualified `SpeculativeMatch*` / `SpeculativeParseElement` calls - they
-   live on `ParserExtensions` (CS0103).
-3. `ctx.MatchLiteral(...)` - `MatchLiteral` is on `ParserExtensions`, not
-   `ParserContext` (CS1061).
-4. `SyntaxGreenNode` constructor assigns non-existent `_type` / `_structure`
-   and does not pass `type` / `structure` to the base constructor
-   (CS0103, CS7036).
-5. Abstract `SyntaxRedNode` instantiated in the default factory case
-   (CS0144).
-6. `RedNode` passed where `SyntaxRedNode` is required - generated node
-   constructors take `SyntaxRedNode parent`, visitor calls take
-   `SyntaxRedNode` (CS1503, CS0266).
-7. `GetNodeType(RedNode)` pattern-matches the red node instead of its green
-   node (CS8121).
-8. `SyntaxRewriter.VisitDefault` references a non-existent `ShaderBody`
-   type, `node.Structure` on a red node, and returns `RedNode` as
-   `SyntaxRedNode` (CS0103, CS1061, CS0266).
-
 ## Phase 1 - Engine correctness and robustness
 
 - [x] Automate the incremental invariant: after random edits, incremental
