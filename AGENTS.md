@@ -47,6 +47,13 @@ editors and AI agents.
   `codegen-cs.ts`; when changing message wording or expected-rule
   descriptions, update the TS runtime and the C# emitter together.
 
+- **Recovery payloads are canonical and trivia-free.** `expectedRules` is
+  derived from the failed rule plus static follow rules - never from
+  accumulated exploration state - and excludes leading/trailing trivia. The
+  TS and C# payloads intentionally differ in breadth (see DESIGN-NOTES.md
+  "Recovery payload parity"); offsets and recovered offsets are the parity
+  invariant, not the entry count.
+
 ## C# runtime mirror
 
 - `src/lib/csharp-core.txt` (runtime) and `src/lib/codegen-cs.ts` (emitter)

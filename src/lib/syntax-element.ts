@@ -3172,12 +3172,14 @@ export class SyntaxElement {
     ctx: any
   ): { newOffset: number; matchedRule: Rule; dependencyLimit: number; expectedRules: any[] } | null {
     const candidates = this.collectFollowRules(failedRule, ctx);
-    const allExpected = [failedRule, ...candidates];
-    const expectedRules = this.recordRulesExpectations(offset, allExpected, ctx);
-
-    // Filter out trivia rules
-    const filteredCandidates = allExpected.filter(r => r.type !== 'leadingTrivia' && r.type !== 'trailingTrivia');
+    // Trivia is excluded from both the scan and the reported payload: it is not
+    // something the user can meaningfully "expect" at an error, and the generated
+    // C# next-sibling table excludes it too (see CODEGEN-GUIDE.md).
+    const filteredCandidates = [failedRule, ...candidates]
+      .filter(r => r.type !== 'leadingTrivia' && r.type !== 'trailingTrivia');
     if (filteredCandidates.length === 0) return null;
+
+    const expectedRules = this.recordRulesExpectations(offset, filteredCandidates, ctx);
 
     const speculativeCtx = {
       ...ctx,

@@ -136,6 +136,31 @@ parses, because nodes are memoized and shifted across edits.
 3. *Replay recorded expectations on memo hits.* Faithful but needs expectation
    data stored per memo entry - much more memory and complexity.
 
+## Recovery payload parity (TS vs C#)
+
+**Context.** Recovered errors carry a payload (`expectedRules`). TS derived it
+from the runtime rule graph and the active rule stack; C# from the generated
+`RuleExpectations` table. On `Blend SrcAlpha Nope` the offsets, recovered
+offsets and `got` token already agreed, but TS reported the failure in
+`BlendFactor` with 56 entries while C# reported `BlendArgs` with 10.
+
+**Chosen.** Keep both payloads statically derived (never from accumulated
+exploration state) and exclude trivia from both - TS now filters trivia from
+the payload like the generated C# next-sibling table. Accept the remaining
+difference as deliberate:
+
+- TS recovers in the deepest element because `forceRecover` propagates into
+  children once an ancestor committed; C# passes only the current element's
+  `hasCommitted`, so it recovers one level up.
+- Payload breadth differs because TS walks the runtime stack's
+  `nextSiblingRules` (choice alternatives included) while C#'s table is a
+  static per-rule approximation.
+
+**Alternative.** Aligning C# recovery semantics (`ctx.ForceRecover`, resets in
+choice/loop) would touch every generated rule block and has no C# parity
+harness to catch regressions - revisit once the cross-language conformance
+harness exists.
+
 ## ApplyEdit strategy
 
 **Context.** Every edit shifts/invalidates the whole memo (`SpatialCSTIndex.ApplyEdit`), which is O(nodes) per edit.
