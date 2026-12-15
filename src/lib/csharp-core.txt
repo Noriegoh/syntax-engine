@@ -1168,7 +1168,10 @@ namespace __NAMESPACE_NAME__
                 var candidates = new List<CSTNode>();
                 foreach (var node in _memo.LastDiscardedNodes)
                 {
-                    if (node.Start <= editOffset && node.DependencyLimit >= editOffset)
+                    // The node must fully contain the edited span: a node ending at
+                    // the edit offset could converge while the untouched suffix
+                    // starts in changed text.
+                    if (node.Start <= editOffset && node.End >= editOffset + removedLength)
                     {
                         candidates.Add(node);
                     }
