@@ -188,11 +188,16 @@ ambiguous targets for the same reason.
 have consumed all of its text (`newOffset == lastText.length`); a partial or
 error tree has no trustworthy suffix to keep.
 
-**A failed parse clears the memo.** Failure entries cached at offsets outside
-the next edit survive it, so undoing the mistake kept failing against stale
-results. After a failed/partial full parse the persistent memo is dropped and
-rebuilt next time. Location: `spatial-index.ts` `IncrementalParser.parse`, and
-the C# mirror in `csharp-core.txt`.
+**A failed parse remembers its failed tail instead of clearing everything.**
+Failure entries cached at offsets outside the next edit survive it, so undoing
+the mistake kept failing against stale results. Clearing the whole memo would
+be correct but rescans the document on every syntax error. Instead the parser
+records where the failed parse stopped: the next edit drops the memo only when
+it starts at or before that offset (it can repair the failed tail); an edit
+after it cannot affect the failure, so the prefix cache stays valid. Verified:
+restoring the space now matches a fresh parse, while continued typing after an
+error keeps the prefix. Location: `spatial-index.ts`
+`IncrementalParser.parse`, and the C# mirror in `csharp-core.txt`.
 
 ## Convergence candidate selection
 

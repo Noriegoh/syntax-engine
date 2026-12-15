@@ -1153,6 +1153,8 @@ namespace __NAMESPACE_NAME__
         private ITextDocument _lastText = null;
         private SpatialCSTIndex _memo = new SpatialCSTIndex();
         private ParseResult _lastResult = null;
+        // Offset where the last parse stopped failing, or -1 after a clean parse.
+        private int _failedParseEnd = -1;
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
         public void Clear()
@@ -1160,6 +1162,7 @@ namespace __NAMESPACE_NAME__
             _lastText = null;
             _memo.Clear();
             _lastResult = null;
+            _failedParseEnd = -1;
         }
         public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
         {
@@ -1192,13 +1195,25 @@ namespace __NAMESPACE_NAME__
                 return _lastResult;
             }
             
+            // Capture completeness before ApplyEdit updates _lastText.
+            bool lastParseComplete = _lastResult != null && _lastResult.NewOffset == _lastText.Length;
+
+            // Entries in the failed tail were explored against broken text and
+            // survive edits that do not overlap them. An edit at or before the
+            // failure point can repair that tail, so drop the memo then; an edit
+            // after it cannot affect the failure, so the prefix stays cached.
+            if (_failedParseEnd >= 0 && editOffset <= _failedParseEnd)
+            {
+                _memo.Clear();
+            }
+
             ApplyEdit(editOffset, removedLength, insertedLength, newText);
             int delta = insertedLength - removedLength;
 
             // --- CONVERGENCE CHECK START ---
             // Only converge from a complete previous parse: a partial/error tree
             // has no trustworthy suffix to keep.
-            if (_lastResult != null && _lastResult.Node != null && _lastResult.NewOffset == _lastText.Length)
+            if (_lastResult != null && _lastResult.Node != null && lastParseComplete)
             {
                 var candidates = new List<CSTNode>();
                 foreach (var node in _memo.LastDiscardedNodes)
@@ -1224,12 +1239,11 @@ namespace __NAMESPACE_NAME__
                     var candidateNode = candidates[0];
                     var candidateCtx = new ParserContext();
                     var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
-                    // Trivia is not a semantic unit: patching it can change a token
-                    // boundary without re-checking it (removing the space in
-                    // "ZWrite On" made "ZWriteOn" parse cleanly).
-                    bool isTrivia = result?.Node != null &&
-                        (result.Node.TypeObject?.ToString() == "LeadingTriva" || result.Node.TypeObject?.ToString() == "TrailingTriva");
-                    if (result != null && result.Success && result.Error == null && !isTrivia)
+                    // A zero-width result is rejected: it can shrink trivia to
+                    // nothing without re-checking the token boundary it was
+                    // attached to (removing the space in "ZWrite On" made
+                    // "ZWriteOn" parse cleanly).
+                    if (result != null && result.Success && result.Error == null && result.NewOffset > candidateNode.Start)
                     {
                         if (result.NewOffset == candidateNode.End + delta)
                         {
@@ -1264,6 +1278,7 @@ namespace __NAMESPACE_NAME__
 
                                 _lastText = newText;
                                 _lastResult = finalResult;
+                                _failedParseEnd = -1;
                                 return finalResult;
                             }
                         }
@@ -1277,12 +1292,15 @@ namespace __NAMESPACE_NAME__
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
             _lastResult = nextRes;
-            // A failed parse leaves partial/failure entries in the persistent memo.
-            // They survive edits that do not overlap them, so a later edit (e.g.
-            // undoing the mistake) keeps failing against stale results.
+            // Remember where the parse stopped: an edit at or before this point
+            // drops the memo (see above), an edit after it keeps the prefix.
             if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.Length)
             {
-                _memo.Clear();
+                _failedParseEnd = nextRes?.NewOffset ?? 0;
+            }
+            else
+            {
+                _failedParseEnd = -1;
             }
             return _lastResult;
         }

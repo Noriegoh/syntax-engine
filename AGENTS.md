@@ -22,9 +22,13 @@ editors and AI agents.
   re-parsed. Trivia candidates are skipped too: patching trivia can change a
   token boundary without re-checking it (removing the space in `ZWrite On`
   made `ZWriteOn` parse cleanly).
-- **Convergence requires a complete previous parse, and a failed parse clears
-  the memo.** Failure entries cached outside the next edit would otherwise
-  poison it (undoing a mistake kept failing).
+- **Convergence requires a complete previous parse.** `newOffset` is where the
+  parse stopped; if it is less than the text length the tree has an
+  untrustworthy tail and no suffix may be kept from it.
+- **A failed parse remembers its failed tail.** The next edit drops the memo
+  only when it starts at or before the failure offset - that edit can repair
+  the tail. Clearing on every error would rescan the document per keystroke;
+  never clearing it kept undoing a mistake broken.
 - **Only the deepest convergence candidate is worth re-parsing.** Trying
   ancestor candidates re-parses the same failing region with the same failure;
   each attempt costs roughly a full parse (measured: 1,864 re-parses / 711ms
