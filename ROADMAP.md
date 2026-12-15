@@ -90,8 +90,14 @@ tests to guard regressions.
       list per element parse), lazily built recovery payloads, list-based
       dedupe instead of a per-call HashSet. Full parse ~35-50% faster,
       incremental edits ~50-60% faster, allocations down ~35%.
-- [ ] Next: pre-size `ParserContext.DfaCache` and loop result lists; revisit
-      `ApplyEdit` (full memo shift per edit).
+- [ ] Next: revisit `ApplyEdit` (full memo shift per edit).
+- [x] ParserOptions feature toggles on `ParserContext`: `EnableRecovery`,
+      `PopulateExpectedRules`, `EnableDfaCache` (all default true). Verified:
+      disabling recovery makes broken input fail instead of recovering;
+      disabling the payload leaves `ExpectedRules` null; disabling the DFA
+      cache yields identical trees.
+- [x] Pre-size loop result lists (DFA cache pre-sizing showed no measurable
+      gain and was reverted).
 
 ## Phase 3 - CLI tooling
 

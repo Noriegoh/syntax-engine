@@ -153,17 +153,20 @@ namespace __NAMESPACE_NAME__
             if (panicked) return true;
 
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -203,17 +206,20 @@ namespace __NAMESPACE_NAME__
             if (panicked) return true;
 
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -333,17 +339,20 @@ namespace __NAMESPACE_NAME__
             out int newOffset)
         {
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -375,17 +384,20 @@ namespace __NAMESPACE_NAME__
             out int newOffset)
         {
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -449,7 +461,7 @@ namespace __NAMESPACE_NAME__
         )
         {
             failResult = null;
-            if (ctx != null && ctx.IsRecoveringSkip)
+            if (ctx != null && (ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery))
             {
                 failResult = new ParseResult
                 {
@@ -598,19 +610,23 @@ namespace __NAMESPACE_NAME__
                 if (ctx != null)
                 {
                     // Payload only: build it lazily so failed recovery scans pay nothing.
-                    var expectedRules = new List<ExpectedRule>();
-                    var expectedSeen = new List<string>();
-                    foreach (int uid in candidateUniqueIds)
+                    List<ExpectedRule> expectedRules = null;
+                    if (ctx.Options.PopulateExpectedRules)
                     {
-                        if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
+                        expectedRules = new List<ExpectedRule>();
+                        var expectedSeen = new List<string>();
+                        foreach (int uid in candidateUniqueIds)
                         {
-                            foreach (var t in templates)
+                            if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
                             {
-                                string key = $"{t.RuleId}|{t.Description}|{t.ElementName}";
-                                if (!expectedSeen.Contains(key))
+                                foreach (var t in templates)
                                 {
-                                    expectedSeen.Add(key);
-                                    expectedRules.Add(new ExpectedRule { RuleId = t.RuleId, Description = t.Description, ElementName = t.ElementName });
+                                    string key = $"{t.RuleId}|{t.Description}|{t.ElementName}";
+                                    if (!expectedSeen.Contains(key))
+                                    {
+                                        expectedSeen.Add(key);
+                                        expectedRules.Add(new ExpectedRule { RuleId = t.RuleId, Description = t.Description, ElementName = t.ElementName });
+                                    }
                                 }
                             }
                         }
@@ -1096,8 +1112,18 @@ namespace __NAMESPACE_NAME__
             LastDiscardedNodes = discarded;
         }
     }
+    public class ParserOptions
+    {
+        /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
+        public bool EnableRecovery { get; set; } = true;
+        /// <summary>Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).</summary>
+        public bool PopulateExpectedRules { get; set; } = true;
+        /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
+        public bool EnableDfaCache { get; set; } = true;
+    }
     public class ParserContext
     {
+        public ParserOptions Options { get; set; } = new ParserOptions();
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();

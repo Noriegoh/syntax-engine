@@ -1,4 +1,4 @@
-﻿import { SyntaxElement, unwrapToken, NamedRegExp } from './syntax-element';
+import { SyntaxElement, unwrapToken, NamedRegExp } from './syntax-element';
 import csharpCoreTemplate from './csharp-core.txt?raw';
 import { 
   sanitize, 
@@ -1532,7 +1532,7 @@ ${choiceChecks.join("\n")}
               {
                   int startOffset_${ruleId} = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -1569,7 +1569,7 @@ ${choiceChecks.join("\n")}
               {
                   int startOffset_${ruleId} = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
@@ -1638,7 +1638,7 @@ ${choiceChecks.join("\n")}
               {
                   int startOffset_${ruleId} = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -1680,7 +1680,7 @@ ${choiceChecks.join("\n")}
               {
                   int startOffset_${ruleId} = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
@@ -1941,7 +1941,7 @@ ${choiceChecks.join("\n")}
             if (!panicked)
             {
                 int startOffset_${ruleId} = currentOffset;
-                var listResults = new List<GreenNode>();
+                var listResults = new List<GreenNode>(8);
                 
                 int ${escErrorsVar}_first = ctx.RecoveredErrors.Count;
                 ${specItem1.code.trim()}
