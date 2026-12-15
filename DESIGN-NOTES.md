@@ -136,6 +136,30 @@ parses, because nodes are memoized and shifted across edits.
 3. *Replay recorded expectations on memo hits.* Faithful but needs expectation
    data stored per memo entry - much more memory and complexity.
 
+## ApplyEdit strategy
+
+**Context.** Every edit shifts/invalidates the whole memo (`SpatialCSTIndex.ApplyEdit`), which is O(nodes) per edit.
+
+**Options**
+
+1. *Full rebuild per edit (chosen - unchanged).* New dictionary, shifted
+   `ParseResult`/`CSTNode` per moved node.
+2. *In-place removal and reinsertion.* Scan, `Map.delete` invalidated and
+   shifted entries, reinsert shifted ones.
+   - Measured **slower**: Both mode 13.2ms vs 11.3ms average over 100 edits on
+     a 6.8KB shader input (Packrat 20.1 vs 18.1). Map mutation overhead beats
+     rebuilding. Reverted.
+3. *Lazy offset translation.* Keep the index in the last full-parse coordinate
+   space plus a pending-edit list; translate offsets on lookup.
+   - Pros: `applyEdit` becomes O(1).
+   - Cons: every memo hit pays translation; newly parsed nodes live in current
+     coordinates, so the index would mix coordinate spaces (needs epoch tags);
+     invalidation still needs an O(nodes) scan without an interval index, and
+     Both mode scans for discarded nodes on every edit anyway. Likely a
+     regression for the default mode.
+   - If pursued: needs an interval index over node spans and epoch-tagged
+     entries - a project, not a tweak.
+
 ## Convergence patch soundness
 
 **Context.** After an edit, the convergence check re-parses one invalidated node

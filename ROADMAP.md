@@ -90,7 +90,10 @@ tests to guard regressions.
       list per element parse), lazily built recovery payloads, list-based
       dedupe instead of a per-call HashSet. Full parse ~35-50% faster,
       incremental edits ~50-60% faster, allocations down ~35%.
-- [ ] Next: revisit `ApplyEdit` (full memo shift per edit).
+- [x] Revisit `ApplyEdit` (full memo shift per edit): an in-place
+      remove/reinsert variant measured slower and was reverted; lazy offset
+      translation needs a two-space index with an interval index to pay off.
+      See DESIGN-NOTES.md ("ApplyEdit strategy").
 - [x] ParserOptions feature toggles on `ParserContext`: `EnableRecovery`,
       `PopulateExpectedRules`, `EnableDfaCache` (all default true). Verified:
       disabling recovery makes broken input fail instead of recovering;
