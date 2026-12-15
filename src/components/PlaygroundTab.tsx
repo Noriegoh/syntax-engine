@@ -67,15 +67,6 @@ interface PlaygroundTabProps {
   copiedMap: Record<string, boolean>;
   doCopy: (key: string, val: string) => void;
   
-  // Investigate mode specific
-  pinnedOffset: number | null;
-  setPinnedOffset: (val: number | null) => void;
-  hoveredOffset: number | null;
-  setHoveredOffset: (val: number | null) => void;
-  investigateHoveredNode: any;
-  setInvestigateHoveredNode: (node: any) => void;
-  debouncedInvestigateOffset: number | null;
-
   // Scopes view specific
   scopeSearchQuery: string;
   setScopeSearchQuery: (val: string) => void;
@@ -143,14 +134,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   setQueryText,
   copiedMap,
   doCopy,
-  
-  pinnedOffset,
-  setPinnedOffset,
-  hoveredOffset,
-  setHoveredOffset,
-  investigateHoveredNode,
-  setInvestigateHoveredNode,
-  debouncedInvestigateOffset,
   
   scopeSearchQuery,
   setScopeSearchQuery,
@@ -900,13 +883,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               ) : cstViewMode === 'investigate' ? (
                 <CstInvestigatorTab
                   debouncedTestInput={debouncedTestInput}
-                  pinnedOffset={pinnedOffset}
-                  setPinnedOffset={setPinnedOffset}
-                  hoveredOffset={hoveredOffset}
-                  setHoveredOffset={setHoveredOffset}
-                  investigateHoveredNode={investigateHoveredNode}
-                  setInvestigateHoveredNode={setInvestigateHoveredNode}
-                  debouncedInvestigateOffset={debouncedInvestigateOffset}
                   parseResult={parseResult}
                   setSelectedCstNode={setSelectedCstNode}
                 />

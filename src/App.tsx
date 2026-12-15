@@ -222,17 +222,6 @@ export default function App() {
   const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'scopes' | 'performance' | 'investigate'>('json');
   const [ruleViewMode, setRuleViewMode] = useState<'list' | 'graph'>('list');
   const [visualizeMode, setVisualizeMode] = useState<'cst' | 'ast'>('cst');
-  const [hoveredOffset, setHoveredOffset] = useState<number | null>(null);
-  const [pinnedOffset, setPinnedOffset] = useState<number | null>(null);
-  const [investigateHoveredNode, setInvestigateHoveredNode] = useState<any | null>(null);
-  const [debouncedInvestigateOffset, setDebouncedInvestigateOffset] = useState<number | null>(null);
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedInvestigateOffset(hoveredOffset);
-    }, 40);
-    return () => clearTimeout(handler);
-  }, [hoveredOffset]);
   const [selectedSymbol, setSelectedSymbol] = useState<SymbolDefinition | null>(null);
   const [hoveredSymbol, setHoveredSymbol] = useState<SymbolDefinition | null>(null);
   const [selectedReference, setSelectedReference] = useState<SymbolReference | null>(null);
@@ -1515,13 +1504,6 @@ export default function App() {
               setQueryText={setQueryText}
               copiedMap={copiedMap}
               doCopy={doCopy}
-              pinnedOffset={pinnedOffset}
-              setPinnedOffset={setPinnedOffset}
-              hoveredOffset={hoveredOffset}
-              setHoveredOffset={setHoveredOffset}
-              investigateHoveredNode={investigateHoveredNode}
-              setInvestigateHoveredNode={setInvestigateHoveredNode}
-              debouncedInvestigateOffset={debouncedInvestigateOffset}
               scopeSearchQuery={scopeSearchQuery}
               setScopeSearchQuery={setScopeSearchQuery}
               scopeError={scopeError}

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Search, Layers, MousePointer } from 'lucide-react';
 import { cn } from '../lib/utils';
 
@@ -56,7 +56,6 @@ const CodeLine: React.FC<CodeLineProps> = React.memo(({
             <span
               key={charIdx}
               onMouseEnter={() => setHoveredOffset(charOffset)}
-              onMouseLeave={() => setHoveredOffset(null)}
               onClick={() => {
                 if (pinnedOffset === charOffset) {
                   setPinnedOffset(null);
@@ -82,7 +81,6 @@ const CodeLine: React.FC<CodeLineProps> = React.memo(({
         {line.length === 0 && (
           <span
             onMouseEnter={() => setHoveredOffset(lineStart)}
-            onMouseLeave={() => setHoveredOffset(null)}
             onClick={() => {
               if (pinnedOffset === lineStart) setPinnedOffset(null);
               else setPinnedOffset(lineStart);
@@ -104,29 +102,29 @@ CodeLine.displayName = 'CodeLine';
 
 interface CstInvestigatorTabProps {
   debouncedTestInput: string;
-  pinnedOffset: number | null;
-  setPinnedOffset: (val: number | null) => void;
-  hoveredOffset: number | null;
-  setHoveredOffset: (val: number | null) => void;
-  investigateHoveredNode: any;
-  setInvestigateHoveredNode: (node: any) => void;
-  debouncedInvestigateOffset: number | null;
   parseResult: any;
   setSelectedCstNode: (node: any) => void;
 }
 
 export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
   debouncedTestInput,
-  pinnedOffset,
-  setPinnedOffset,
-  hoveredOffset,
-  setHoveredOffset,
-  investigateHoveredNode,
-  setInvestigateHoveredNode,
-  debouncedInvestigateOffset,
   parseResult,
   setSelectedCstNode,
 }) => {
+  // Hover/pin state is local so moving over characters re-renders this tab
+  // only, not the whole workbench.
+  const [hoveredOffset, setHoveredOffset] = useState<number | null>(null);
+  const [pinnedOffset, setPinnedOffset] = useState<number | null>(null);
+  const [investigateHoveredNode, setInvestigateHoveredNode] = useState<any | null>(null);
+  const [debouncedInvestigateOffset, setDebouncedInvestigateOffset] = useState<number | null>(null);
+
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedInvestigateOffset(hoveredOffset);
+    }, 40);
+    return () => clearTimeout(handler);
+  }, [hoveredOffset]);
+
   const code = debouncedTestInput || "";
   const lines = useMemo(() => code.split("\n"), [code]);
   const lineStarts = useMemo(() => {
@@ -198,7 +196,11 @@ export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
           </div>
         </div>
 
-        <div className="flex-1 p-3 overflow-auto custom-scrollbar font-mono bg-black/20 select-none">
+        <div
+          className="flex-1 p-3 overflow-auto custom-scrollbar font-mono bg-black/20 select-none"
+          // Leaving the matrix clears the hover once, instead of every char.
+          onMouseLeave={() => setHoveredOffset(null)}
+        >
           {lines.map((line, lineIdx) => {
             const lineStart = lineStarts[lineIdx];
             const lineEnd = lineStart + line.length;
