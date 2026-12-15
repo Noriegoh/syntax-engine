@@ -74,6 +74,20 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
     }
   }
 
+  // 1.1 Unused elements: defined but unreachable from the root. Elements
+  // referenced only by other unreachable elements are dead too, which the
+  // root-based reachability walk already captures.
+  for (const el of sourceElements) {
+    if (!el.name || el.name === "Inlined") continue;
+    if (visited.has(el)) continue;
+    diagnostics.push({
+      type: "warning",
+      nodeName: el.name,
+      message: `Unused SyntaxElement: "${el.name}" is defined but never referenced from the root element "${rootElement.name}".`,
+      suggestion: "Reference it from a reachable rule (directly or through another reachable element), or remove the definition."
+    });
+  }
+
   // Compute callers mapped for element analysis
   const callers = new Map<SyntaxElement, Set<SyntaxElement>>();
   for (const el of elements) {
@@ -179,6 +193,19 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
         changed = true;
       }
     }
+  }
+
+  // Whether a rule value can match without consuming input, given `nullable`.
+  function isValueNullable(value: any): boolean {
+    if (!value) return true;
+    if (value instanceof SyntaxElement) return nullable.get(value) ?? false;
+    if (Array.isArray(value)) return value.every(isValueNullable);
+    if (typeof value === 'object') {
+      if ('pattern' in value) return isValueNullable(value.pattern);
+      if ('item' in value) return isValueNullable(value.item);
+      if ('value' in value) return isValueNullable(value.value);
+    }
+    return false; // literals, strings and regexes consume input
   }
 
   // Detect direct, indirect, and dynamic left-recursion cycles using targeted DFS per element
@@ -298,6 +325,14 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
               suggestion: `Use ${rule.type === 'zeroOrMore' ? 'ZeroOrMore' : 'OneOrMore'} directly, as it supports arrays and multiple arguments natively. E.g. ${rule.type === 'zeroOrMore' ? '.ZeroOrMore(rule1, rule2)' : '.OneOrMore(rule1, rule2)'} rather than ${rule.type === 'zeroOrMore' ? '.ZeroOrMore(new SyntaxElement(...).OneOff(rule1, rule2))' : '.OneOrMore(new SyntaxElement(...).OneOff(rule1, rule2))'}.`
             });
           }
+        }
+        if (isValueNullable(rule.value)) {
+          diagnostics.push({
+            type: "warning",
+            nodeName: elName,
+            message: `Loop body can match empty input: an iteration of ${rule.type === 'zeroOrMore' ? 'ZeroOrMore' : 'OneOrMore'} may consume nothing, so parsing stops after the empty match.`,
+            suggestion: "Make at least one part of the loop body required (e.g. remove an Optional() around it), or use Optional() instead if at most one item is intended."
+          });
         }
       } else if (rule.type === 'optional') {
         const isSingleRequired = rule.requiredIndices && rule.requiredIndices.has(0) && (!Array.isArray(rule.value) || rule.value.length === 1);

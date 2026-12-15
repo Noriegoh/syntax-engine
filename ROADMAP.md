@@ -156,4 +156,16 @@ Idea backlog (not committed):
 - [ ] More expressive assertions / lookahead / negative matching.
 - [ ] Custom error messages and recovery hints per element.
 - [ ] Incremental hooks (e.g. fine-grained invalidation hints).
-- [ ] Grammar diagnostics expansion (dead rules, ambiguity reporting).
+- [x] Grammar diagnostics expansion (first pass):
+      - dead elements: defined but unreachable from the root
+        (`SyntaxElement.allInstances` minus the reachability walk)
+      - loop bodies that can match empty input: a `ZeroOrMore`/`OneOrMore`
+        iteration that consumes nothing, so the loop stops after the empty
+        match (found a real case in the default grammar:
+        `CategoryBlock.OneOrMore(renderState)` where `renderState` is
+        `ZeroOrMore`)
+      - duplicate choice alternatives were already covered by the existing
+        check (verified, not re-implemented)
+- [ ] Ambiguity reporting beyond duplicates: overlapping regex/literal
+      alternatives are only approximated by the existing starting-pattern
+      analysis.
