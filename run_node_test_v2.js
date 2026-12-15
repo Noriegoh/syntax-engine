@@ -28,3 +28,18 @@ try {
   if (fs.existsSync('src/lib/codegen-cs-node.ts')) fs.unlinkSync('src/lib/codegen-cs-node.ts');
   if (fs.existsSync('test_csharp_generation_node.js')) fs.unlinkSync('test_csharp_generation_node.js');
 }
+
+// 3. Real compile check: the conformance project compiles generated.cs.
+let hasDotnet = true;
+try {
+  execSync('dotnet --version', { stdio: 'ignore' });
+} catch {
+  hasDotnet = false;
+}
+if (!hasDotnet) {
+  console.warn('\ndotnet not found: skipping the generated C# compile check.');
+} else {
+  console.log('\nCompiling the generated C# (conformance project)...');
+  execSync('dotnet build conformance -c Release --nologo -v q', { stdio: 'inherit' });
+  console.log('Compile check passed: generated C# builds with no errors.');
+}

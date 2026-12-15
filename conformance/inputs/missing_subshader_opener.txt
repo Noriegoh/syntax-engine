@@ -1,0 +1,6 @@
+Shader "S" {
+        Tags { "A"="B" }
+        LOD 100
+        Pass { ZWrite On }
+    }
+}

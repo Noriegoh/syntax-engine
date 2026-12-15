@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <OutputType>Exe</OutputType>
+    <Optimize>true</Optimize>
+    <NoWarn>CS0108;CS0114;CS0162;CS0168;CS0219;CS8632;CS0414</NoWarn>
+    <AssemblyName>Conformance</AssemblyName>
+    <RootNamespace>Conformance</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../generated.cs" Link="Generated.cs" />
+  </ItemGroup>
+</Project>

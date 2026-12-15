@@ -2017,12 +2017,37 @@ ${choiceChecks.join("\n")}
     }).map((codeBlock, idx) => {
       const rule = el.rules[idx];
       const uniqueId = rule.uniqueId ?? rule.id;
+
+      // Mirror the TS engine's forceRecover handling: the flag propagates into
+      // children once an ancestor committed, but choice/optional/trivia/loops
+      // reset it (oneOrMore keeps it for the first iteration only).
+      let inner = codeBlock;
+      let forceOpen = "";
+      let forceClose = "";
+      if (rule.type === 'choice' || rule.type === 'optional' || rule.type === 'leadingTrivia' ||
+          rule.type === 'trailingTrivia' || rule.type === 'zeroOrMore' || rule.type === 'separatedBy') {
+        forceOpen = `bool savedForce_${uniqueId} = ctx.ForceRecover;\n            ctx.ForceRecover = false;`;
+        forceClose = `ctx.ForceRecover = savedForce_${uniqueId};`;
+      } else if (rule.type === 'oneOrMore') {
+        forceOpen = `bool savedForce_${uniqueId} = ctx.ForceRecover;\n            int forceIteration_${uniqueId} = 0;`;
+        forceClose = `ctx.ForceRecover = savedForce_${uniqueId};`;
+        inner = codeBlock.replace(
+          /while \(currentOffset < text\.Length\)\s*\{/,
+          (m) => `${m}\n                      ctx.ForceRecover = forceIteration_${uniqueId}++ == 0 && savedForce_${uniqueId};`
+        );
+      }
+
       return `
+            bool prevForceRecover_${uniqueId} = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_${uniqueId} || hasCommitted;
             ctx.ActiveRuleStack.Add(${uniqueId});
             try {
-                  ${codeBlock}
+                  ${forceOpen}
+                  ${inner}
+                  ${forceClose}
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_${uniqueId};
             }`;
     }).join("\n");
     const instantiator = `SyntaxGreenNode.Create(NodeType.${elName}, NodeStructure.Node, results, ruleId, currentOffset - offset)`;
@@ -2035,7 +2060,16 @@ ${choiceChecks.join("\n")}
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }

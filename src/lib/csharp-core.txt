@@ -474,7 +474,7 @@ namespace __NAMESPACE_NAME__
                 return false;
             }
 
-            bool shouldRecover = hasCommitted;
+            bool shouldRecover = hasCommitted || (ctx != null && ctx.ForceRecover);
 
             int recoveredOffset = -1;
             int recoveredRuleId = -1;
@@ -1141,6 +1141,13 @@ namespace __NAMESPACE_NAME__
             LastDiscardedNodes = discarded;
         }
     }
+    public enum IncrementalMode
+    {
+        None = 0,
+        PackratMemo = 1,
+        Convergence = 2,
+        Both = 3
+    }
     public class ParserOptions
     {
         /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
@@ -1157,6 +1164,9 @@ namespace __NAMESPACE_NAME__
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
         public bool IsRecoveringSkip { get; set; } = false;
+        // True once any ancestor rule committed: mirrors forceRecover in the TS
+        // engine so recovery can fire inside a child element too.
+        public bool ForceRecover { get; set; } = false;
         public Dictionary<long, string> DfaCache { get; } = new Dictionary<long, string>();
     }
     // Element rules are keyed in their own space in the ParseRule switch so
@@ -1184,6 +1194,9 @@ namespace __NAMESPACE_NAME__
         private ParseResult _lastResult = null;
         // Offset where the last parse stopped failing, or -1 after a clean parse.
         private int _failedParseEnd = -1;
+        /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
+        public IncrementalMode Mode { get; set; } = IncrementalMode.Both;
+        public bool LastParseConverged { get; private set; }
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
         public void Clear()
@@ -1192,6 +1205,7 @@ namespace __NAMESPACE_NAME__
             _memo.Clear();
             _lastResult = null;
             _failedParseEnd = -1;
+            LastParseConverged = false;
         }
         public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
         {
@@ -1215,6 +1229,18 @@ namespace __NAMESPACE_NAME__
 
         public ParseResult Parse(IParserRunner parser, ITextDocument newText, int editOffset, int removedLength, int insertedLength)
         {
+            LastParseConverged = false;
+
+            // Baseline: full parse without the persistent memo (the memo is left untouched).
+            if (Mode == IncrementalMode.None)
+            {
+                var noneCtx = new ParserContext();
+                var noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
+                _lastText = newText;
+                _lastResult = noneRes;
+                return _lastResult;
+            }
+
             if (_lastText == null)
             {
                 var context = new ParserContext();
@@ -1229,6 +1255,7 @@ namespace __NAMESPACE_NAME__
                 {
                     _failedParseEnd = -1;
                 }
+                if (Mode == IncrementalMode.Convergence) _memo.Clear();
                 return _lastResult;
             }
             
@@ -1253,9 +1280,10 @@ namespace __NAMESPACE_NAME__
             }
 
             // --- CONVERGENCE CHECK START ---
+            bool performConvergenceCheck = Mode == IncrementalMode.Convergence || Mode == IncrementalMode.Both;
             // Only converge from a complete previous parse: a partial/error tree
             // has no trustworthy suffix to keep.
-            if (_lastResult != null && _lastResult.Node != null && lastParseComplete)
+            if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete)
             {
                 var candidates = new List<CSTNode>();
                 foreach (var node in _memo.LastDiscardedNodes)
@@ -1321,6 +1349,8 @@ namespace __NAMESPACE_NAME__
                                 _lastText = newText;
                                 _lastResult = finalResult;
                                 _failedParseEnd = -1;
+                                LastParseConverged = true;
+                                if (Mode == IncrementalMode.Convergence) _memo.Clear();
                                 return finalResult;
                             }
                         }
@@ -1344,6 +1374,7 @@ namespace __NAMESPACE_NAME__
             {
                 _failedParseEnd = -1;
             }
+            if (Mode == IncrementalMode.Convergence) _memo.Clear();
             return _lastResult;
         }
         public ParseResult Parse(IParserRunner parser)

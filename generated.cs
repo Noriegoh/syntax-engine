@@ -481,7 +481,7 @@ namespace SyntaxEngine.Core
                 return false;
             }
 
-            bool shouldRecover = hasCommitted;
+            bool shouldRecover = hasCommitted || (ctx != null && ctx.ForceRecover);
 
             int recoveredOffset = -1;
             int recoveredRuleId = -1;
@@ -1148,6 +1148,13 @@ namespace SyntaxEngine.Core
             LastDiscardedNodes = discarded;
         }
     }
+    public enum IncrementalMode
+    {
+        None = 0,
+        PackratMemo = 1,
+        Convergence = 2,
+        Both = 3
+    }
     public class ParserOptions
     {
         /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
@@ -1164,6 +1171,9 @@ namespace SyntaxEngine.Core
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
         public bool IsRecoveringSkip { get; set; } = false;
+        // True once any ancestor rule committed: mirrors forceRecover in the TS
+        // engine so recovery can fire inside a child element too.
+        public bool ForceRecover { get; set; } = false;
         public Dictionary<long, string> DfaCache { get; } = new Dictionary<long, string>();
     }
     // Element rules are keyed in their own space in the ParseRule switch so
@@ -1191,6 +1201,9 @@ namespace SyntaxEngine.Core
         private ParseResult _lastResult = null;
         // Offset where the last parse stopped failing, or -1 after a clean parse.
         private int _failedParseEnd = -1;
+        /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
+        public IncrementalMode Mode { get; set; } = IncrementalMode.Both;
+        public bool LastParseConverged { get; private set; }
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
         public void Clear()
@@ -1199,6 +1212,7 @@ namespace SyntaxEngine.Core
             _memo.Clear();
             _lastResult = null;
             _failedParseEnd = -1;
+            LastParseConverged = false;
         }
         public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
         {
@@ -1222,6 +1236,18 @@ namespace SyntaxEngine.Core
 
         public ParseResult Parse(IParserRunner parser, ITextDocument newText, int editOffset, int removedLength, int insertedLength)
         {
+            LastParseConverged = false;
+
+            // Baseline: full parse without the persistent memo (the memo is left untouched).
+            if (Mode == IncrementalMode.None)
+            {
+                var noneCtx = new ParserContext();
+                var noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
+                _lastText = newText;
+                _lastResult = noneRes;
+                return _lastResult;
+            }
+
             if (_lastText == null)
             {
                 var context = new ParserContext();
@@ -1236,6 +1262,7 @@ namespace SyntaxEngine.Core
                 {
                     _failedParseEnd = -1;
                 }
+                if (Mode == IncrementalMode.Convergence) _memo.Clear();
                 return _lastResult;
             }
             
@@ -1260,9 +1287,10 @@ namespace SyntaxEngine.Core
             }
 
             // --- CONVERGENCE CHECK START ---
+            bool performConvergenceCheck = Mode == IncrementalMode.Convergence || Mode == IncrementalMode.Both;
             // Only converge from a complete previous parse: a partial/error tree
             // has no trustworthy suffix to keep.
-            if (_lastResult != null && _lastResult.Node != null && lastParseComplete)
+            if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete)
             {
                 var candidates = new List<CSTNode>();
                 foreach (var node in _memo.LastDiscardedNodes)
@@ -1328,6 +1356,8 @@ namespace SyntaxEngine.Core
                                 _lastText = newText;
                                 _lastResult = finalResult;
                                 _failedParseEnd = -1;
+                                LastParseConverged = true;
+                                if (Mode == IncrementalMode.Convergence) _memo.Clear();
                                 return finalResult;
                             }
                         }
@@ -1351,6 +1381,7 @@ namespace SyntaxEngine.Core
             {
                 _failedParseEnd = -1;
             }
+            if (Mode == IncrementalMode.Convergence) _memo.Clear();
             return _lastResult;
         }
         public ParseResult Parse(IParserRunner parser)
@@ -5502,7 +5533,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -5518,8 +5558,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_1 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_1 || hasCommitted;
             ctx.ActiveRuleStack.Add(1);
             try {
+                  bool savedForce_1 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 1)
             if (!panicked)
@@ -5538,22 +5582,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_1;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_1;
             }
 
+            bool prevForceRecover_2 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_2 || hasCommitted;
             ctx.ActiveRuleStack.Add(2);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Shader" (id: 112), (uniqueId: 2)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 112, 2, "Shader", 6, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Shader", out var failRes_112))
                 return failRes_112;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_2;
             }
 
+            bool prevForceRecover_3 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_3 || hasCommitted;
             ctx.ActiveRuleStack.Add(3);
             try {
+                  bool savedForce_3 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 3)
             if (!panicked)
@@ -5572,12 +5627,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_3;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_3;
             }
 
+            bool prevForceRecover_4 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_4 || hasCommitted;
             ctx.ActiveRuleStack.Add(4);
             try {
+                  bool savedForce_4 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 4)
             if (!panicked)
@@ -5596,22 +5657,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_4;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_4;
             }
 
+            bool prevForceRecover_5 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_5 || hasCommitted;
             ctx.ActiveRuleStack.Add(5);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 5)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 5, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_5;
             }
 
+            bool prevForceRecover_6 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_6 || hasCommitted;
             ctx.ActiveRuleStack.Add(6);
             try {
+                  bool savedForce_6 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 6)
             if (!panicked)
@@ -5630,12 +5702,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_6;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_6;
             }
 
+            bool prevForceRecover_7 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_7 || hasCommitted;
             ctx.ActiveRuleStack.Add(7);
             try {
+                  bool savedForce_7 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 7)
             if (!panicked)
@@ -5654,22 +5732,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_7;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_7;
             }
 
+            bool prevForceRecover_8 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_8 || hasCommitted;
             ctx.ActiveRuleStack.Add(8);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 8)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 8, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_8;
             }
 
+            bool prevForceRecover_9 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_9 || hasCommitted;
             ctx.ActiveRuleStack.Add(9);
             try {
+                  bool savedForce_9 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 9)
             if (!panicked)
@@ -5688,12 +5777,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_9;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_9;
             }
 
+            bool prevForceRecover_10 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_10 || hasCommitted;
             ctx.ActiveRuleStack.Add(10);
             try {
+                  bool savedForce_10 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 113), (uniqueId: 10)
             if (!panicked)
@@ -5712,12 +5807,18 @@ public enum NodeType
                     currentOffset = startOffset_113;
                 }
             }
+                  ctx.ForceRecover = savedForce_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_10;
             }
 
+            bool prevForceRecover_11 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_11 || hasCommitted;
             ctx.ActiveRuleStack.Add(11);
             try {
+                  bool savedForce_11 = ctx.ForceRecover;
+            int forceIteration_11 = 0;
                   
               // One Or More Rule (id: 114), (uniqueId: 11)
               if (!panicked)
@@ -5727,6 +5828,7 @@ public enum NodeType
                   var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
+                      ctx.ForceRecover = forceIteration_11++ == 0 && savedForce_11;
                       bool matchedBranch = false;
                       GreenNode matchedNode = null;
                       int branchNewOffset = currentOffset;
@@ -5838,12 +5940,18 @@ public enum NodeType
                         return failRes;
                   }
               }
+                  ctx.ForceRecover = savedForce_11;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_11;
             }
 
+            bool prevForceRecover_12 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_12 || hasCommitted;
             ctx.ActiveRuleStack.Add(12);
             try {
+                  bool savedForce_12 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional List Rule (id: 115), (uniqueId: 12)
             if (!panicked)
@@ -5909,12 +6017,18 @@ public enum NodeType
                 }
                 
             }
+                  ctx.ForceRecover = savedForce_12;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_12;
             }
 
+            bool prevForceRecover_13 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_13 || hasCommitted;
             ctx.ActiveRuleStack.Add(13);
             try {
+                  bool savedForce_13 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 13)
             if (!panicked)
@@ -5933,22 +6047,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_13;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_13;
             }
 
+            bool prevForceRecover_14 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_14 || hasCommitted;
             ctx.ActiveRuleStack.Add(14);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 14)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 14, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_14;
             }
 
+            bool prevForceRecover_15 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_15 || hasCommitted;
             ctx.ActiveRuleStack.Add(15);
             try {
+                  bool savedForce_15 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 15)
             if (!panicked)
@@ -5967,8 +6092,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_15;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_15;
             }
             var nextRes = new ParseResult
             {
@@ -5992,7 +6119,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -6008,8 +6144,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_16 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_16 || hasCommitted;
             ctx.ActiveRuleStack.Add(16);
             try {
+                  bool savedForce_16 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 1), (uniqueId: 16)
               if (!panicked)
@@ -6072,8 +6212,10 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_16;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_16;
             }
             var nextRes = new ParseResult
             {
@@ -6097,7 +6239,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -6113,8 +6264,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_17 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_17 || hasCommitted;
             ctx.ActiveRuleStack.Add(17);
             try {
+                  bool savedForce_17 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 2), (uniqueId: 17)
               if (!panicked)
@@ -6177,12 +6332,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_17;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_17;
             }
 
+            bool prevForceRecover_18 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_18 || hasCommitted;
             ctx.ActiveRuleStack.Add(18);
             try {
+                  bool savedForce_18 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 3), (uniqueId: 18)
             if (!panicked)
@@ -6201,8 +6362,10 @@ public enum NodeType
                     currentOffset = startOffset_3;
                 }
             }
+                  ctx.ForceRecover = savedForce_18;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_18;
             }
             var nextRes = new ParseResult
             {
@@ -6226,7 +6389,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -6242,34 +6414,49 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_19 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_19 || hasCommitted;
             ctx.ActiveRuleStack.Add(19);
             try {
+                  
                   
             // Literal Rule: "\"" (id: 4), (uniqueId: 19)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 4, 19, '\"', "\"", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: \"", out var failRes_4))
                 return failRes_4;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_19;
             }
 
+            bool prevForceRecover_20 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_20 || hasCommitted;
             ctx.ActiveRuleStack.Add(20);
             try {
+                  
                   
             // Regex Rule: ([^"\\]|\\.)* (id: 5), (uniqueId: 20)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 5, 20, 4, NodeStructure.Token, MatchDFA_Regex_4AF9C756, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: ([^\"\\\\]|\\\\.)*", out var failRes_5))
                 return failRes_5;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_20;
             }
 
+            bool prevForceRecover_21 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_21 || hasCommitted;
             ctx.ActiveRuleStack.Add(21);
             try {
+                  
                   
             // Literal Rule: "\"" (id: 4), (uniqueId: 21)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 4, 21, '\"', "\"", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: \"", out var failRes_4))
                 return failRes_4;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_21;
             }
             var nextRes = new ParseResult
             {
@@ -6293,7 +6480,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -6309,8 +6505,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_22 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_22 || hasCommitted;
             ctx.ActiveRuleStack.Add(22);
             try {
+                  bool savedForce_22 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 22)
             if (!panicked)
@@ -6329,22 +6529,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_22;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_22;
             }
 
+            bool prevForceRecover_23 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_23 || hasCommitted;
             ctx.ActiveRuleStack.Add(23);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Properties" (id: 102), (uniqueId: 23)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 102, 23, "Properties", 10, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Properties", out var failRes_102))
                 return failRes_102;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_23;
             }
 
+            bool prevForceRecover_24 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_24 || hasCommitted;
             ctx.ActiveRuleStack.Add(24);
             try {
+                  bool savedForce_24 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 24)
             if (!panicked)
@@ -6363,12 +6574,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_24;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_24;
             }
 
+            bool prevForceRecover_25 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_25 || hasCommitted;
             ctx.ActiveRuleStack.Add(25);
             try {
+                  bool savedForce_25 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 25)
             if (!panicked)
@@ -6387,22 +6604,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_25;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_25;
             }
 
+            bool prevForceRecover_26 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_26 || hasCommitted;
             ctx.ActiveRuleStack.Add(26);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 26)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 26, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_26;
             }
 
+            bool prevForceRecover_27 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_27 || hasCommitted;
             ctx.ActiveRuleStack.Add(27);
             try {
+                  bool savedForce_27 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 27)
             if (!panicked)
@@ -6421,12 +6649,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_27;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_27;
             }
 
+            bool prevForceRecover_28 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_28 || hasCommitted;
             ctx.ActiveRuleStack.Add(28);
             try {
+                  bool savedForce_28 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 103), (uniqueId: 28)
               if (!panicked)
@@ -6456,12 +6690,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_28;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_28;
             }
 
+            bool prevForceRecover_29 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_29 || hasCommitted;
             ctx.ActiveRuleStack.Add(29);
             try {
+                  bool savedForce_29 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 29)
             if (!panicked)
@@ -6480,22 +6720,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_29;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_29;
             }
 
+            bool prevForceRecover_30 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_30 || hasCommitted;
             ctx.ActiveRuleStack.Add(30);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 30)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 30, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_30;
             }
 
+            bool prevForceRecover_31 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_31 || hasCommitted;
             ctx.ActiveRuleStack.Add(31);
             try {
+                  bool savedForce_31 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 31)
             if (!panicked)
@@ -6514,8 +6765,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_31;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_31;
             }
             var nextRes = new ParseResult
             {
@@ -6539,7 +6792,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -6555,8 +6817,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_32 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_32 || hasCommitted;
             ctx.ActiveRuleStack.Add(32);
             try {
+                  bool savedForce_32 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 99), (uniqueId: 32)
               if (!panicked)
@@ -6586,12 +6852,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_32;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_32;
             }
 
+            bool prevForceRecover_33 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_33 || hasCommitted;
             ctx.ActiveRuleStack.Add(33);
             try {
+                  bool savedForce_33 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 33)
             if (!panicked)
@@ -6610,22 +6882,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_33;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_33;
             }
 
+            bool prevForceRecover_34 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_34 || hasCommitted;
             ctx.ActiveRuleStack.Add(34);
             try {
+                  
                   
             // Regex Rule: [a-zA-Z_][a-zA-Z0-9_]* (id: 13), (uniqueId: 34)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 13, 34, 5, NodeStructure.Token, MatchDFA_AlphaWord_31C3CD1D, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: [a-zA-Z_][a-zA-Z0-9_]*", out var failRes_13))
                 return failRes_13;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_34;
             }
 
+            bool prevForceRecover_35 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_35 || hasCommitted;
             ctx.ActiveRuleStack.Add(35);
             try {
+                  bool savedForce_35 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 35)
             if (!panicked)
@@ -6644,12 +6927,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_35;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_35;
             }
 
+            bool prevForceRecover_36 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_36 || hasCommitted;
             ctx.ActiveRuleStack.Add(36);
             try {
+                  bool savedForce_36 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 36)
             if (!panicked)
@@ -6668,22 +6957,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_36;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_36;
             }
 
+            bool prevForceRecover_37 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_37 || hasCommitted;
             ctx.ActiveRuleStack.Add(37);
             try {
+                  
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 37)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 37, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_37;
             }
 
+            bool prevForceRecover_38 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_38 || hasCommitted;
             ctx.ActiveRuleStack.Add(38);
             try {
+                  bool savedForce_38 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 38)
             if (!panicked)
@@ -6702,22 +7002,33 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_38;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_38;
             }
 
+            bool prevForceRecover_39 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_39 || hasCommitted;
             ctx.ActiveRuleStack.Add(39);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 39)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 39, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_39;
             }
 
+            bool prevForceRecover_40 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_40 || hasCommitted;
             ctx.ActiveRuleStack.Add(40);
             try {
+                  bool savedForce_40 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 40)
             if (!panicked)
@@ -6736,22 +7047,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_40;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_40;
             }
 
+            bool prevForceRecover_41 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_41 || hasCommitted;
             ctx.ActiveRuleStack.Add(41);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 41)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 41, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_41;
             }
 
+            bool prevForceRecover_42 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_42 || hasCommitted;
             ctx.ActiveRuleStack.Add(42);
             try {
+                  bool savedForce_42 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 42)
             if (!panicked)
@@ -6770,12 +7092,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_42;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_42;
             }
 
+            bool prevForceRecover_43 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_43 || hasCommitted;
             ctx.ActiveRuleStack.Add(43);
             try {
+                  bool savedForce_43 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 43)
             if (!panicked)
@@ -6794,12 +7122,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_43;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_43;
             }
 
+            bool prevForceRecover_44 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_44 || hasCommitted;
             ctx.ActiveRuleStack.Add(44);
             try {
+                  bool savedForce_44 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 100), (uniqueId: 44)
             if (!panicked)
@@ -7197,12 +7531,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_44;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_44;
             }
 
+            bool prevForceRecover_45 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_45 || hasCommitted;
             ctx.ActiveRuleStack.Add(45);
             try {
+                  bool savedForce_45 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 45)
             if (!panicked)
@@ -7221,12 +7561,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_45;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_45;
             }
 
+            bool prevForceRecover_46 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_46 || hasCommitted;
             ctx.ActiveRuleStack.Add(46);
             try {
+                  bool savedForce_46 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 46)
             if (!panicked)
@@ -7245,22 +7591,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_46;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_46;
             }
 
+            bool prevForceRecover_47 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_47 || hasCommitted;
             ctx.ActiveRuleStack.Add(47);
             try {
+                  
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 47)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 47, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_47;
             }
 
+            bool prevForceRecover_48 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_48 || hasCommitted;
             ctx.ActiveRuleStack.Add(48);
             try {
+                  bool savedForce_48 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 48)
             if (!panicked)
@@ -7279,12 +7636,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_48;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_48;
             }
 
+            bool prevForceRecover_49 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_49 || hasCommitted;
             ctx.ActiveRuleStack.Add(49);
             try {
+                  bool savedForce_49 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 49)
             if (!panicked)
@@ -7303,22 +7666,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_49;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_49;
             }
 
+            bool prevForceRecover_50 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_50 || hasCommitted;
             ctx.ActiveRuleStack.Add(50);
             try {
+                  
                   
             // Literal Rule: "=" (id: 82), (uniqueId: 50)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 82, 50, '=', "=", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: =", out var failRes_82))
                 return failRes_82;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_50;
             }
 
+            bool prevForceRecover_51 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_51 || hasCommitted;
             ctx.ActiveRuleStack.Add(51);
             try {
+                  bool savedForce_51 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 51)
             if (!panicked)
@@ -7337,12 +7711,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_51;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_51;
             }
 
+            bool prevForceRecover_52 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_52 || hasCommitted;
             ctx.ActiveRuleStack.Add(52);
             try {
+                  bool savedForce_52 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 52)
             if (!panicked)
@@ -7361,12 +7741,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_52;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_52;
             }
 
+            bool prevForceRecover_53 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_53 || hasCommitted;
             ctx.ActiveRuleStack.Add(53);
             try {
+                  bool savedForce_53 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 101), (uniqueId: 53)
             if (!panicked)
@@ -7485,12 +7871,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_53;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_53;
             }
 
+            bool prevForceRecover_54 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_54 || hasCommitted;
             ctx.ActiveRuleStack.Add(54);
             try {
+                  bool savedForce_54 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 54)
             if (!panicked)
@@ -7509,8 +7901,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_54;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_54;
             }
             var nextRes = new ParseResult
             {
@@ -7534,7 +7928,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -7550,8 +7953,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_55 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_55 || hasCommitted;
             ctx.ActiveRuleStack.Add(55);
             try {
+                  bool savedForce_55 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 55)
             if (!panicked)
@@ -7570,22 +7977,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_55;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_55;
             }
 
+            bool prevForceRecover_56 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_56 || hasCommitted;
             ctx.ActiveRuleStack.Add(56);
             try {
+                  
                   
             // Literal Rule: "[" (id: 12), (uniqueId: 56)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 12, 56, '[', "[", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: [", out var failRes_12))
                 return failRes_12;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_56;
             }
 
+            bool prevForceRecover_57 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_57 || hasCommitted;
             ctx.ActiveRuleStack.Add(57);
             try {
+                  bool savedForce_57 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 57)
             if (!panicked)
@@ -7604,12 +8022,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_57;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_57;
             }
 
+            bool prevForceRecover_58 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_58 || hasCommitted;
             ctx.ActiveRuleStack.Add(58);
             try {
+                  bool savedForce_58 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 58)
             if (!panicked)
@@ -7628,22 +8052,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_58;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_58;
             }
 
+            bool prevForceRecover_59 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_59 || hasCommitted;
             ctx.ActiveRuleStack.Add(59);
             try {
+                  
                   
             // Regex Rule: [a-zA-Z_][a-zA-Z0-9_]* (id: 13), (uniqueId: 59)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 13, 59, 5, NodeStructure.Token, MatchDFA_AlphaWord_31C3CD1D, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: [a-zA-Z_][a-zA-Z0-9_]*", out var failRes_13))
                 return failRes_13;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_59;
             }
 
+            bool prevForceRecover_60 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_60 || hasCommitted;
             ctx.ActiveRuleStack.Add(60);
             try {
+                  bool savedForce_60 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 60)
             if (!panicked)
@@ -7662,12 +8097,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_60;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_60;
             }
 
+            bool prevForceRecover_61 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_61 || hasCommitted;
             ctx.ActiveRuleStack.Add(61);
             try {
+                  bool savedForce_61 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 96), (uniqueId: 61)
             if (!panicked)
@@ -7686,12 +8127,18 @@ public enum NodeType
                     currentOffset = startOffset_96;
                 }
             }
+                  ctx.ForceRecover = savedForce_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_61;
             }
 
+            bool prevForceRecover_62 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_62 || hasCommitted;
             ctx.ActiveRuleStack.Add(62);
             try {
+                  bool savedForce_62 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 62)
             if (!panicked)
@@ -7710,22 +8157,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_62;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_62;
             }
 
+            bool prevForceRecover_63 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_63 || hasCommitted;
             ctx.ActiveRuleStack.Add(63);
             try {
+                  
                   
             // Literal Rule: "]" (id: 14), (uniqueId: 63)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 14, 63, ']', "]", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ]", out var failRes_14))
                 return failRes_14;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_63;
             }
 
+            bool prevForceRecover_64 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_64 || hasCommitted;
             ctx.ActiveRuleStack.Add(64);
             try {
+                  bool savedForce_64 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 64)
             if (!panicked)
@@ -7744,8 +8202,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_64;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_64;
             }
             var nextRes = new ParseResult
             {
@@ -7769,7 +8229,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -7785,8 +8254,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_65 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_65 || hasCommitted;
             ctx.ActiveRuleStack.Add(65);
             try {
+                  bool savedForce_65 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 65)
             if (!panicked)
@@ -7805,22 +8278,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_65;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_65;
             }
 
+            bool prevForceRecover_66 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_66 || hasCommitted;
             ctx.ActiveRuleStack.Add(66);
             try {
+                  
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 66)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 66, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_66;
             }
 
+            bool prevForceRecover_67 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_67 || hasCommitted;
             ctx.ActiveRuleStack.Add(67);
             try {
+                  bool savedForce_67 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 67)
             if (!panicked)
@@ -7839,12 +8323,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_67;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_67;
             }
 
+            bool prevForceRecover_68 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_68 || hasCommitted;
             ctx.ActiveRuleStack.Add(68);
             try {
+                  bool savedForce_68 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Separated By List Rule (id: 95), (uniqueId: 68)
             if (!panicked)
@@ -8009,12 +8499,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_68;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_68;
             }
 
+            bool prevForceRecover_69 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_69 || hasCommitted;
             ctx.ActiveRuleStack.Add(69);
             try {
+                  bool savedForce_69 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 69)
             if (!panicked)
@@ -8033,22 +8529,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_69;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_69;
             }
 
+            bool prevForceRecover_70 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_70 || hasCommitted;
             ctx.ActiveRuleStack.Add(70);
             try {
+                  
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 70)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 70, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_70;
             }
 
+            bool prevForceRecover_71 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_71 || hasCommitted;
             ctx.ActiveRuleStack.Add(71);
             try {
+                  bool savedForce_71 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 71)
             if (!panicked)
@@ -8067,8 +8574,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_71;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_71;
             }
             var nextRes = new ParseResult
             {
@@ -8092,7 +8601,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -8108,8 +8626,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_72 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_72 || hasCommitted;
             ctx.ActiveRuleStack.Add(72);
             try {
+                  bool savedForce_72 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 72)
             if (!panicked)
@@ -8128,22 +8650,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_72;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_72;
             }
 
+            bool prevForceRecover_73 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_73 || hasCommitted;
             ctx.ActiveRuleStack.Add(73);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Range" (id: 97), (uniqueId: 73)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 97, 73, "Range", 5, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Range", out var failRes_97))
                 return failRes_97;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_73;
             }
 
+            bool prevForceRecover_74 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_74 || hasCommitted;
             ctx.ActiveRuleStack.Add(74);
             try {
+                  bool savedForce_74 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 74)
             if (!panicked)
@@ -8162,12 +8695,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_74;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_74;
             }
 
+            bool prevForceRecover_75 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_75 || hasCommitted;
             ctx.ActiveRuleStack.Add(75);
             try {
+                  bool savedForce_75 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 75)
             if (!panicked)
@@ -8186,22 +8725,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_75;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_75;
             }
 
+            bool prevForceRecover_76 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_76 || hasCommitted;
             ctx.ActiveRuleStack.Add(76);
             try {
+                  
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 76)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 76, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_76;
             }
 
+            bool prevForceRecover_77 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_77 || hasCommitted;
             ctx.ActiveRuleStack.Add(77);
             try {
+                  bool savedForce_77 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 77)
             if (!panicked)
@@ -8220,12 +8770,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_77;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_77;
             }
 
+            bool prevForceRecover_78 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_78 || hasCommitted;
             ctx.ActiveRuleStack.Add(78);
             try {
+                  bool savedForce_78 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 78)
             if (!panicked)
@@ -8244,22 +8800,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_78;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_78;
             }
 
+            bool prevForceRecover_79 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_79 || hasCommitted;
             ctx.ActiveRuleStack.Add(79);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 79)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 79, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_79;
             }
 
+            bool prevForceRecover_80 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_80 || hasCommitted;
             ctx.ActiveRuleStack.Add(80);
             try {
+                  bool savedForce_80 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 80)
             if (!panicked)
@@ -8278,12 +8845,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_80;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_80;
             }
 
+            bool prevForceRecover_81 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_81 || hasCommitted;
             ctx.ActiveRuleStack.Add(81);
             try {
+                  bool savedForce_81 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 81)
             if (!panicked)
@@ -8302,22 +8875,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_81;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_81;
             }
 
+            bool prevForceRecover_82 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_82 || hasCommitted;
             ctx.ActiveRuleStack.Add(82);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 82)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 82, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_82;
             }
 
+            bool prevForceRecover_83 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_83 || hasCommitted;
             ctx.ActiveRuleStack.Add(83);
             try {
+                  bool savedForce_83 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 83)
             if (!panicked)
@@ -8336,12 +8920,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_83;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_83;
             }
 
+            bool prevForceRecover_84 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_84 || hasCommitted;
             ctx.ActiveRuleStack.Add(84);
             try {
+                  bool savedForce_84 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 84)
             if (!panicked)
@@ -8360,22 +8950,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_84;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_84;
             }
 
+            bool prevForceRecover_85 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_85 || hasCommitted;
             ctx.ActiveRuleStack.Add(85);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 85)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 85, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_85;
             }
 
+            bool prevForceRecover_86 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_86 || hasCommitted;
             ctx.ActiveRuleStack.Add(86);
             try {
+                  bool savedForce_86 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 86)
             if (!panicked)
@@ -8394,12 +8995,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_86;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_86;
             }
 
+            bool prevForceRecover_87 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_87 || hasCommitted;
             ctx.ActiveRuleStack.Add(87);
             try {
+                  bool savedForce_87 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 87)
             if (!panicked)
@@ -8418,22 +9025,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_87;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_87;
             }
 
+            bool prevForceRecover_88 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_88 || hasCommitted;
             ctx.ActiveRuleStack.Add(88);
             try {
+                  
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 88)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 88, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_88;
             }
 
+            bool prevForceRecover_89 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_89 || hasCommitted;
             ctx.ActiveRuleStack.Add(89);
             try {
+                  bool savedForce_89 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 89)
             if (!panicked)
@@ -8452,8 +9070,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_89;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_89;
             }
             var nextRes = new ParseResult
             {
@@ -8477,7 +9097,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -8493,8 +9122,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_90 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_90 || hasCommitted;
             ctx.ActiveRuleStack.Add(90);
             try {
+                  bool savedForce_90 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 90)
             if (!panicked)
@@ -8513,22 +9146,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_90;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_90;
             }
 
+            bool prevForceRecover_91 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_91 || hasCommitted;
             ctx.ActiveRuleStack.Add(91);
             try {
+                  
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 91)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 91, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_91;
             }
 
+            bool prevForceRecover_92 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_92 || hasCommitted;
             ctx.ActiveRuleStack.Add(92);
             try {
+                  bool savedForce_92 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 92)
             if (!panicked)
@@ -8547,12 +9191,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_92;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_92;
             }
 
+            bool prevForceRecover_93 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_93 || hasCommitted;
             ctx.ActiveRuleStack.Add(93);
             try {
+                  bool savedForce_93 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 93)
             if (!panicked)
@@ -8571,22 +9221,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_93;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_93;
             }
 
+            bool prevForceRecover_94 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_94 || hasCommitted;
             ctx.ActiveRuleStack.Add(94);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 94)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 94, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_94;
             }
 
+            bool prevForceRecover_95 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_95 || hasCommitted;
             ctx.ActiveRuleStack.Add(95);
             try {
+                  bool savedForce_95 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 95)
             if (!panicked)
@@ -8605,12 +9266,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_95;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_95;
             }
 
+            bool prevForceRecover_96 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_96 || hasCommitted;
             ctx.ActiveRuleStack.Add(96);
             try {
+                  bool savedForce_96 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 96)
             if (!panicked)
@@ -8629,22 +9296,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_96;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_96;
             }
 
+            bool prevForceRecover_97 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_97 || hasCommitted;
             ctx.ActiveRuleStack.Add(97);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 97)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 97, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_97;
             }
 
+            bool prevForceRecover_98 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_98 || hasCommitted;
             ctx.ActiveRuleStack.Add(98);
             try {
+                  bool savedForce_98 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 98)
             if (!panicked)
@@ -8663,12 +9341,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_98;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_98;
             }
 
+            bool prevForceRecover_99 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_99 || hasCommitted;
             ctx.ActiveRuleStack.Add(99);
             try {
+                  bool savedForce_99 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 99)
             if (!panicked)
@@ -8687,22 +9371,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_99;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_99;
             }
 
+            bool prevForceRecover_100 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_100 || hasCommitted;
             ctx.ActiveRuleStack.Add(100);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 100)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 100, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_100;
             }
 
+            bool prevForceRecover_101 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_101 || hasCommitted;
             ctx.ActiveRuleStack.Add(101);
             try {
+                  bool savedForce_101 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 101)
             if (!panicked)
@@ -8721,12 +9416,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_101;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_101;
             }
 
+            bool prevForceRecover_102 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_102 || hasCommitted;
             ctx.ActiveRuleStack.Add(102);
             try {
+                  bool savedForce_102 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 102)
             if (!panicked)
@@ -8745,22 +9446,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_102;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_102;
             }
 
+            bool prevForceRecover_103 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_103 || hasCommitted;
             ctx.ActiveRuleStack.Add(103);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 103)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 103, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_103;
             }
 
+            bool prevForceRecover_104 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_104 || hasCommitted;
             ctx.ActiveRuleStack.Add(104);
             try {
+                  bool savedForce_104 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 104)
             if (!panicked)
@@ -8779,12 +9491,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_104;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_104;
             }
 
+            bool prevForceRecover_105 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_105 || hasCommitted;
             ctx.ActiveRuleStack.Add(105);
             try {
+                  bool savedForce_105 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 105)
             if (!panicked)
@@ -8803,22 +9521,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_105;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_105;
             }
 
+            bool prevForceRecover_106 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_106 || hasCommitted;
             ctx.ActiveRuleStack.Add(106);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 106)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 106, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_106;
             }
 
+            bool prevForceRecover_107 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_107 || hasCommitted;
             ctx.ActiveRuleStack.Add(107);
             try {
+                  bool savedForce_107 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 107)
             if (!panicked)
@@ -8837,12 +9566,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_107;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_107;
             }
 
+            bool prevForceRecover_108 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_108 || hasCommitted;
             ctx.ActiveRuleStack.Add(108);
             try {
+                  bool savedForce_108 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 108)
             if (!panicked)
@@ -8861,22 +9596,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_108;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_108;
             }
 
+            bool prevForceRecover_109 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_109 || hasCommitted;
             ctx.ActiveRuleStack.Add(109);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 109)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 109, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_109;
             }
 
+            bool prevForceRecover_110 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_110 || hasCommitted;
             ctx.ActiveRuleStack.Add(110);
             try {
+                  bool savedForce_110 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 110)
             if (!panicked)
@@ -8895,12 +9641,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_110;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_110;
             }
 
+            bool prevForceRecover_111 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_111 || hasCommitted;
             ctx.ActiveRuleStack.Add(111);
             try {
+                  bool savedForce_111 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 111)
             if (!panicked)
@@ -8919,22 +9671,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_111;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_111;
             }
 
+            bool prevForceRecover_112 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_112 || hasCommitted;
             ctx.ActiveRuleStack.Add(112);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 112)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 112, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_112;
             }
 
+            bool prevForceRecover_113 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_113 || hasCommitted;
             ctx.ActiveRuleStack.Add(113);
             try {
+                  bool savedForce_113 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 113)
             if (!panicked)
@@ -8953,12 +9716,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_113;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_113;
             }
 
+            bool prevForceRecover_114 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_114 || hasCommitted;
             ctx.ActiveRuleStack.Add(114);
             try {
+                  bool savedForce_114 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 114)
             if (!panicked)
@@ -8977,22 +9746,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_114;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_114;
             }
 
+            bool prevForceRecover_115 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_115 || hasCommitted;
             ctx.ActiveRuleStack.Add(115);
             try {
+                  
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 115)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 115, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_115;
             }
 
+            bool prevForceRecover_116 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_116 || hasCommitted;
             ctx.ActiveRuleStack.Add(116);
             try {
+                  bool savedForce_116 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 116)
             if (!panicked)
@@ -9011,8 +9791,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_116;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_116;
             }
             var nextRes = new ParseResult
             {
@@ -9036,7 +9818,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -9052,18 +9843,27 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_117 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_117 || hasCommitted;
             ctx.ActiveRuleStack.Add(117);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 117)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 117, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_117;
             }
 
+            bool prevForceRecover_118 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_118 || hasCommitted;
             ctx.ActiveRuleStack.Add(118);
             try {
+                  bool savedForce_118 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 118)
             if (!panicked)
@@ -9082,22 +9882,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_118;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_118;
             }
 
+            bool prevForceRecover_119 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_119 || hasCommitted;
             ctx.ActiveRuleStack.Add(119);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 119)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 119, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_119;
             }
 
+            bool prevForceRecover_120 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_120 || hasCommitted;
             ctx.ActiveRuleStack.Add(120);
             try {
+                  bool savedForce_120 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 120)
             if (!panicked)
@@ -9116,12 +9927,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_120;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_120;
             }
 
+            bool prevForceRecover_121 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_121 || hasCommitted;
             ctx.ActiveRuleStack.Add(121);
             try {
+                  bool savedForce_121 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 98), (uniqueId: 121)
               if (!panicked)
@@ -9177,12 +9994,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_121;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_121;
             }
 
+            bool prevForceRecover_122 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_122 || hasCommitted;
             ctx.ActiveRuleStack.Add(122);
             try {
+                  bool savedForce_122 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 122)
             if (!panicked)
@@ -9201,22 +10024,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_122;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_122;
             }
 
+            bool prevForceRecover_123 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_123 || hasCommitted;
             ctx.ActiveRuleStack.Add(123);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 123)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 123, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_123;
             }
 
+            bool prevForceRecover_124 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_124 || hasCommitted;
             ctx.ActiveRuleStack.Add(124);
             try {
+                  bool savedForce_124 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 124)
             if (!panicked)
@@ -9235,8 +10069,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_124;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_124;
             }
             var nextRes = new ParseResult
             {
@@ -9260,7 +10096,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -9276,8 +10121,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_125 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_125 || hasCommitted;
             ctx.ActiveRuleStack.Add(125);
             try {
+                  bool savedForce_125 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 125)
             if (!panicked)
@@ -9296,22 +10145,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_125;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_125;
             }
 
+            bool prevForceRecover_126 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_126 || hasCommitted;
             ctx.ActiveRuleStack.Add(126);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "SubShader" (id: 93), (uniqueId: 126)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 93, 126, "SubShader", 9, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: SubShader", out var failRes_93))
                 return failRes_93;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_126;
             }
 
+            bool prevForceRecover_127 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_127 || hasCommitted;
             ctx.ActiveRuleStack.Add(127);
             try {
+                  bool savedForce_127 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 127)
             if (!panicked)
@@ -9330,12 +10190,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_127;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_127;
             }
 
+            bool prevForceRecover_128 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_128 || hasCommitted;
             ctx.ActiveRuleStack.Add(128);
             try {
+                  bool savedForce_128 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 128)
             if (!panicked)
@@ -9354,22 +10220,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_128;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_128;
             }
 
+            bool prevForceRecover_129 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_129 || hasCommitted;
             ctx.ActiveRuleStack.Add(129);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 129)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 129, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_129;
             }
 
+            bool prevForceRecover_130 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_130 || hasCommitted;
             ctx.ActiveRuleStack.Add(130);
             try {
+                  bool savedForce_130 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 130)
             if (!panicked)
@@ -9388,12 +10265,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_130;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_130;
             }
 
+            bool prevForceRecover_131 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_131 || hasCommitted;
             ctx.ActiveRuleStack.Add(131);
             try {
+                  bool savedForce_131 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 94), (uniqueId: 131)
               if (!panicked)
@@ -9564,12 +10447,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_131;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_131;
             }
 
+            bool prevForceRecover_132 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_132 || hasCommitted;
             ctx.ActiveRuleStack.Add(132);
             try {
+                  bool savedForce_132 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 132)
             if (!panicked)
@@ -9588,22 +10477,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_132;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_132;
             }
 
+            bool prevForceRecover_133 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_133 || hasCommitted;
             ctx.ActiveRuleStack.Add(133);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 133)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 133, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_133;
             }
 
+            bool prevForceRecover_134 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_134 || hasCommitted;
             ctx.ActiveRuleStack.Add(134);
             try {
+                  bool savedForce_134 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 134)
             if (!panicked)
@@ -9622,8 +10522,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_134;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_134;
             }
             var nextRes = new ParseResult
             {
@@ -9647,7 +10549,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -9663,8 +10574,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_135 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_135 || hasCommitted;
             ctx.ActiveRuleStack.Add(135);
             try {
+                  bool savedForce_135 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 135)
             if (!panicked)
@@ -9683,22 +10598,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_135;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_135;
             }
 
+            bool prevForceRecover_136 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_136 || hasCommitted;
             ctx.ActiveRuleStack.Add(136);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Pass" (id: 88), (uniqueId: 136)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 88, 136, "Pass", 4, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Pass", out var failRes_88))
                 return failRes_88;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_136;
             }
 
+            bool prevForceRecover_137 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_137 || hasCommitted;
             ctx.ActiveRuleStack.Add(137);
             try {
+                  bool savedForce_137 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 137)
             if (!panicked)
@@ -9717,12 +10643,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_137;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_137;
             }
 
+            bool prevForceRecover_138 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_138 || hasCommitted;
             ctx.ActiveRuleStack.Add(138);
             try {
+                  bool savedForce_138 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 138)
             if (!panicked)
@@ -9741,22 +10673,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_138;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_138;
             }
 
+            bool prevForceRecover_139 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_139 || hasCommitted;
             ctx.ActiveRuleStack.Add(139);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 139)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 139, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_139;
             }
 
+            bool prevForceRecover_140 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_140 || hasCommitted;
             ctx.ActiveRuleStack.Add(140);
             try {
+                  bool savedForce_140 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 140)
             if (!panicked)
@@ -9775,12 +10718,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_140;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_140;
             }
 
+            bool prevForceRecover_141 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_141 || hasCommitted;
             ctx.ActiveRuleStack.Add(141);
             try {
+                  bool savedForce_141 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 89), (uniqueId: 141)
               if (!panicked)
@@ -9915,12 +10864,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_141;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_141;
             }
 
+            bool prevForceRecover_142 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_142 || hasCommitted;
             ctx.ActiveRuleStack.Add(142);
             try {
+                  bool savedForce_142 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 142)
             if (!panicked)
@@ -9939,22 +10894,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_142;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_142;
             }
 
+            bool prevForceRecover_143 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_143 || hasCommitted;
             ctx.ActiveRuleStack.Add(143);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 143)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 143, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_143;
             }
 
+            bool prevForceRecover_144 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_144 || hasCommitted;
             ctx.ActiveRuleStack.Add(144);
             try {
+                  bool savedForce_144 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 144)
             if (!panicked)
@@ -9973,8 +10939,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_144;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_144;
             }
             var nextRes = new ParseResult
             {
@@ -9998,7 +10966,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -10014,8 +10991,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_145 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_145 || hasCommitted;
             ctx.ActiveRuleStack.Add(145);
             try {
+                  bool savedForce_145 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 145)
             if (!panicked)
@@ -10034,22 +11015,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_145;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_145;
             }
 
+            bool prevForceRecover_146 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_146 || hasCommitted;
             ctx.ActiveRuleStack.Add(146);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Tags" (id: 83), (uniqueId: 146)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 83, 146, "Tags", 4, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Tags", out var failRes_83))
                 return failRes_83;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_146;
             }
 
+            bool prevForceRecover_147 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_147 || hasCommitted;
             ctx.ActiveRuleStack.Add(147);
             try {
+                  bool savedForce_147 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 147)
             if (!panicked)
@@ -10068,12 +11060,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_147;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_147;
             }
 
+            bool prevForceRecover_148 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_148 || hasCommitted;
             ctx.ActiveRuleStack.Add(148);
             try {
+                  bool savedForce_148 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 148)
             if (!panicked)
@@ -10092,22 +11090,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_148;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_148;
             }
 
+            bool prevForceRecover_149 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_149 || hasCommitted;
             ctx.ActiveRuleStack.Add(149);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 149)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 149, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_149;
             }
 
+            bool prevForceRecover_150 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_150 || hasCommitted;
             ctx.ActiveRuleStack.Add(150);
             try {
+                  bool savedForce_150 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 150)
             if (!panicked)
@@ -10126,12 +11135,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_150;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_150;
             }
 
+            bool prevForceRecover_151 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_151 || hasCommitted;
             ctx.ActiveRuleStack.Add(151);
             try {
+                  bool savedForce_151 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 84), (uniqueId: 151)
               if (!panicked)
@@ -10187,12 +11202,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_151;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_151;
             }
 
+            bool prevForceRecover_152 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_152 || hasCommitted;
             ctx.ActiveRuleStack.Add(152);
             try {
+                  bool savedForce_152 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 152)
             if (!panicked)
@@ -10211,22 +11232,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_152;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_152;
             }
 
+            bool prevForceRecover_153 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_153 || hasCommitted;
             ctx.ActiveRuleStack.Add(153);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 153)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 153, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_153;
             }
 
+            bool prevForceRecover_154 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_154 || hasCommitted;
             ctx.ActiveRuleStack.Add(154);
             try {
+                  bool savedForce_154 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 154)
             if (!panicked)
@@ -10245,8 +11277,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_154;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_154;
             }
             var nextRes = new ParseResult
             {
@@ -10270,7 +11304,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -10286,18 +11329,27 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_155 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_155 || hasCommitted;
             ctx.ActiveRuleStack.Add(155);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 155)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 155, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_155;
             }
 
+            bool prevForceRecover_156 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_156 || hasCommitted;
             ctx.ActiveRuleStack.Add(156);
             try {
+                  bool savedForce_156 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 156)
             if (!panicked)
@@ -10316,22 +11368,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_156;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_156;
             }
 
+            bool prevForceRecover_157 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_157 || hasCommitted;
             ctx.ActiveRuleStack.Add(157);
             try {
+                  
                   
             // Literal Rule: "=" (id: 82), (uniqueId: 157)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 82, 157, '=', "=", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: =", out var failRes_82))
                 return failRes_82;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_157;
             }
 
+            bool prevForceRecover_158 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_158 || hasCommitted;
             ctx.ActiveRuleStack.Add(158);
             try {
+                  bool savedForce_158 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 158)
             if (!panicked)
@@ -10350,18 +11413,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_158;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_158;
             }
 
+            bool prevForceRecover_159 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_159 || hasCommitted;
             ctx.ActiveRuleStack.Add(159);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 159)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 159, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_159;
             }
             var nextRes = new ParseResult
             {
@@ -10385,7 +11455,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -10401,8 +11480,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_160 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_160 || hasCommitted;
             ctx.ActiveRuleStack.Add(160);
             try {
+                  bool savedForce_160 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 160)
             if (!panicked)
@@ -10421,22 +11504,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_160;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_160;
             }
 
+            bool prevForceRecover_161 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_161 || hasCommitted;
             ctx.ActiveRuleStack.Add(161);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Name" (id: 87), (uniqueId: 161)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 87, 161, "Name", 4, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Name", out var failRes_87))
                 return failRes_87;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_161;
             }
 
+            bool prevForceRecover_162 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_162 || hasCommitted;
             ctx.ActiveRuleStack.Add(162);
             try {
+                  bool savedForce_162 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 162)
             if (!panicked)
@@ -10455,18 +11549,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_162;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_162;
             }
 
+            bool prevForceRecover_163 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_163 || hasCommitted;
             ctx.ActiveRuleStack.Add(163);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 163)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 163, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_163;
             }
             var nextRes = new ParseResult
             {
@@ -10490,7 +11591,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -10506,8 +11616,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_164 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_164 || hasCommitted;
             ctx.ActiveRuleStack.Add(164);
             try {
+                  bool savedForce_164 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 164)
             if (!panicked)
@@ -10526,22 +11640,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_164;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_164;
             }
 
+            bool prevForceRecover_165 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_165 || hasCommitted;
             ctx.ActiveRuleStack.Add(165);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "LOD" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 79), (uniqueId: 165)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 79, 165, 5, MatchDFA_AlphaWord_31C3CD1D, "LOD", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"LOD\"", out var failRes_79))
                 return failRes_79;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_165;
             }
 
+            bool prevForceRecover_166 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_166 || hasCommitted;
             ctx.ActiveRuleStack.Add(166);
             try {
+                  bool savedForce_166 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 166)
             if (!panicked)
@@ -10560,12 +11685,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_166;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_166;
             }
 
+            bool prevForceRecover_167 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_167 || hasCommitted;
             ctx.ActiveRuleStack.Add(167);
             try {
+                  bool savedForce_167 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 167)
             if (!panicked)
@@ -10584,22 +11715,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_167;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_167;
             }
 
+            bool prevForceRecover_168 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_168 || hasCommitted;
             ctx.ActiveRuleStack.Add(168);
             try {
+                  
                   
             // Regex Rule: -?[0-9]+ (id: 80), (uniqueId: 168)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 80, 168, 7, NodeStructure.Token, MatchDFA_Digit_2BC193AE, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?[0-9]+", out var failRes_80))
                 return failRes_80;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_168;
             }
 
+            bool prevForceRecover_169 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_169 || hasCommitted;
             ctx.ActiveRuleStack.Add(169);
             try {
+                  bool savedForce_169 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 169)
             if (!panicked)
@@ -10618,8 +11760,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_169;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_169;
             }
             var nextRes = new ParseResult
             {
@@ -10643,7 +11787,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -10659,8 +11812,11 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_170 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_170 || hasCommitted;
             ctx.ActiveRuleStack.Add(170);
             try {
+                  
                   
             // Not Lookahead Rule: (id: 116), (uniqueId: 170)
             if (!panicked)
@@ -10689,12 +11845,18 @@ public enum NodeType
                 }
                 else ctx.RecoveredErrors.RemoveRange(notErrors_116, ctx.RecoveredErrors.Count - notErrors_116);
             }
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_170;
             }
 
+            bool prevForceRecover_171 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_171 || hasCommitted;
             ctx.ActiveRuleStack.Add(171);
             try {
+                  bool savedForce_171 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 78), (uniqueId: 171)
               if (!panicked)
@@ -11009,8 +12171,10 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_171;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_171;
             }
             var nextRes = new ParseResult
             {
@@ -11034,7 +12198,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -11050,8 +12223,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_172 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_172 || hasCommitted;
             ctx.ActiveRuleStack.Add(172);
             try {
+                  bool savedForce_172 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 172)
             if (!panicked)
@@ -11070,22 +12247,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_172;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_172;
             }
 
+            bool prevForceRecover_173 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_173 || hasCommitted;
             ctx.ActiveRuleStack.Add(173);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Blend" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 16), (uniqueId: 173)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 16, 173, 5, MatchDFA_AlphaWord_31C3CD1D, "Blend", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Blend\"", out var failRes_16))
                 return failRes_16;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_173;
             }
 
+            bool prevForceRecover_174 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_174 || hasCommitted;
             ctx.ActiveRuleStack.Add(174);
             try {
+                  bool savedForce_174 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 174)
             if (!panicked)
@@ -11104,12 +12292,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_174;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_174;
             }
 
+            bool prevForceRecover_175 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_175 || hasCommitted;
             ctx.ActiveRuleStack.Add(175);
             try {
+                  bool savedForce_175 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 175)
             if (!panicked)
@@ -11128,12 +12322,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_175;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_175;
             }
 
+            bool prevForceRecover_176 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_176 || hasCommitted;
             ctx.ActiveRuleStack.Add(176);
             try {
+                  bool savedForce_176 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 20), (uniqueId: 176)
             if (!panicked)
@@ -11221,12 +12421,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_176;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_176;
             }
 
+            bool prevForceRecover_177 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_177 || hasCommitted;
             ctx.ActiveRuleStack.Add(177);
             try {
+                  bool savedForce_177 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 177)
             if (!panicked)
@@ -11245,8 +12451,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_177;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_177;
             }
             var nextRes = new ParseResult
             {
@@ -11270,7 +12478,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -11286,8 +12503,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_178 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_178 || hasCommitted;
             ctx.ActiveRuleStack.Add(178);
             try {
+                  bool savedForce_178 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 17), (uniqueId: 178)
             if (!panicked)
@@ -11332,32 +12553,48 @@ public enum NodeType
                     currentOffset = startOffset_17;
                 }
             }
+                  ctx.ForceRecover = savedForce_178;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_178;
             }
 
+            bool prevForceRecover_179 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_179 || hasCommitted;
             ctx.ActiveRuleStack.Add(179);
             try {
+                  
                   
             // Element Rule: BlendFactor (id: 18), (uniqueId: 179)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 18, 179, ParseBlendFactor, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element BlendFactor", out var failRes_18))
                 return failRes_18;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_179;
             }
 
+            bool prevForceRecover_180 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_180 || hasCommitted;
             ctx.ActiveRuleStack.Add(180);
             try {
+                  
                   
             // Element Rule: BlendFactor (id: 18), (uniqueId: 180)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 18, 180, ParseBlendFactor, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element BlendFactor", out var failRes_18))
                 return failRes_18;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_180;
             }
 
+            bool prevForceRecover_181 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_181 || hasCommitted;
             ctx.ActiveRuleStack.Add(181);
             try {
+                  bool savedForce_181 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 19), (uniqueId: 181)
             if (!panicked)
@@ -11376,8 +12613,10 @@ public enum NodeType
                     currentOffset = startOffset_19;
                 }
             }
+                  ctx.ForceRecover = savedForce_181;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_181;
             }
             var nextRes = new ParseResult
             {
@@ -11401,7 +12640,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -11417,8 +12665,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_182 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_182 || hasCommitted;
             ctx.ActiveRuleStack.Add(182);
             try {
+                  bool savedForce_182 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 182)
             if (!panicked)
@@ -11437,12 +12689,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_182;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_182;
             }
 
+            bool prevForceRecover_183 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_183 || hasCommitted;
             ctx.ActiveRuleStack.Add(183);
             try {
+                  bool savedForce_183 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 15), (uniqueId: 183)
             if (!panicked)
@@ -11840,12 +13098,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_183;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_183;
             }
 
+            bool prevForceRecover_184 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_184 || hasCommitted;
             ctx.ActiveRuleStack.Add(184);
             try {
+                  bool savedForce_184 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 184)
             if (!panicked)
@@ -11864,8 +13128,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_184;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_184;
             }
             var nextRes = new ParseResult
             {
@@ -11889,7 +13155,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -11905,8 +13180,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_185 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_185 || hasCommitted;
             ctx.ActiveRuleStack.Add(185);
             try {
+                  bool savedForce_185 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 185)
             if (!panicked)
@@ -11925,22 +13204,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_185;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_185;
             }
 
+            bool prevForceRecover_186 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_186 || hasCommitted;
             ctx.ActiveRuleStack.Add(186);
             try {
+                  
                   
             // Literal Rule: "[" (id: 12), (uniqueId: 186)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 12, 186, '[', "[", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: [", out var failRes_12))
                 return failRes_12;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_186;
             }
 
+            bool prevForceRecover_187 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_187 || hasCommitted;
             ctx.ActiveRuleStack.Add(187);
             try {
+                  bool savedForce_187 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 187)
             if (!panicked)
@@ -11959,12 +13249,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_187;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_187;
             }
 
+            bool prevForceRecover_188 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_188 || hasCommitted;
             ctx.ActiveRuleStack.Add(188);
             try {
+                  bool savedForce_188 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 188)
             if (!panicked)
@@ -11983,22 +13279,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_188;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_188;
             }
 
+            bool prevForceRecover_189 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_189 || hasCommitted;
             ctx.ActiveRuleStack.Add(189);
             try {
+                  
                   
             // Regex Rule: [a-zA-Z_][a-zA-Z0-9_]* (id: 13), (uniqueId: 189)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 13, 189, 5, NodeStructure.Token, MatchDFA_AlphaWord_31C3CD1D, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: [a-zA-Z_][a-zA-Z0-9_]*", out var failRes_13))
                 return failRes_13;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_189;
             }
 
+            bool prevForceRecover_190 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_190 || hasCommitted;
             ctx.ActiveRuleStack.Add(190);
             try {
+                  bool savedForce_190 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 190)
             if (!panicked)
@@ -12017,12 +13324,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_190;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_190;
             }
 
+            bool prevForceRecover_191 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_191 || hasCommitted;
             ctx.ActiveRuleStack.Add(191);
             try {
+                  bool savedForce_191 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 191)
             if (!panicked)
@@ -12041,22 +13354,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_191;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_191;
             }
 
+            bool prevForceRecover_192 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_192 || hasCommitted;
             ctx.ActiveRuleStack.Add(192);
             try {
+                  
                   
             // Literal Rule: "]" (id: 14), (uniqueId: 192)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 14, 192, ']', "]", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ]", out var failRes_14))
                 return failRes_14;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_192;
             }
 
+            bool prevForceRecover_193 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_193 || hasCommitted;
             ctx.ActiveRuleStack.Add(193);
             try {
+                  bool savedForce_193 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 193)
             if (!panicked)
@@ -12075,8 +13399,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_193;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_193;
             }
             var nextRes = new ParseResult
             {
@@ -12100,7 +13426,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -12116,8 +13451,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_194 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_194 || hasCommitted;
             ctx.ActiveRuleStack.Add(194);
             try {
+                  bool savedForce_194 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 194)
             if (!panicked)
@@ -12136,22 +13475,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_194;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_194;
             }
 
+            bool prevForceRecover_195 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_195 || hasCommitted;
             ctx.ActiveRuleStack.Add(195);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 195)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 195, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_195;
             }
 
+            bool prevForceRecover_196 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_196 || hasCommitted;
             ctx.ActiveRuleStack.Add(196);
             try {
+                  bool savedForce_196 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 196)
             if (!panicked)
@@ -12170,28 +13520,40 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_196;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_196;
             }
 
+            bool prevForceRecover_197 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_197 || hasCommitted;
             ctx.ActiveRuleStack.Add(197);
             try {
+                  
                   
             // Element Rule: BlendFactor (id: 18), (uniqueId: 197)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 18, 197, ParseBlendFactor, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element BlendFactor", out var failRes_18))
                 return failRes_18;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_197;
             }
 
+            bool prevForceRecover_198 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_198 || hasCommitted;
             ctx.ActiveRuleStack.Add(198);
             try {
+                  
                   
             // Element Rule: BlendFactor (id: 18), (uniqueId: 198)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 18, 198, ParseBlendFactor, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element BlendFactor", out var failRes_18))
                 return failRes_18;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_198;
             }
             var nextRes = new ParseResult
             {
@@ -12215,7 +13577,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -12231,8 +13602,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_199 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_199 || hasCommitted;
             ctx.ActiveRuleStack.Add(199);
             try {
+                  bool savedForce_199 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 199)
             if (!panicked)
@@ -12251,22 +13626,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_199;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_199;
             }
 
+            bool prevForceRecover_200 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_200 || hasCommitted;
             ctx.ActiveRuleStack.Add(200);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "BlendOp" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 22), (uniqueId: 200)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 22, 200, 5, MatchDFA_AlphaWord_31C3CD1D, "BlendOp", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"BlendOp\"", out var failRes_22))
                 return failRes_22;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_200;
             }
 
+            bool prevForceRecover_201 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_201 || hasCommitted;
             ctx.ActiveRuleStack.Add(201);
             try {
+                  bool savedForce_201 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 201)
             if (!panicked)
@@ -12285,12 +13671,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_201;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_201;
             }
 
+            bool prevForceRecover_202 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_202 || hasCommitted;
             ctx.ActiveRuleStack.Add(202);
             try {
+                  bool savedForce_202 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 17), (uniqueId: 202)
             if (!panicked)
@@ -12335,22 +13727,33 @@ public enum NodeType
                     currentOffset = startOffset_17;
                 }
             }
+                  ctx.ForceRecover = savedForce_202;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_202;
             }
 
+            bool prevForceRecover_203 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_203 || hasCommitted;
             ctx.ActiveRuleStack.Add(203);
             try {
+                  
                   
             // Element Rule: BlendOperation (id: 23), (uniqueId: 203)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 23, 203, ParseBlendOperation, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element BlendOperation", out var failRes_23))
                 return failRes_23;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_203;
             }
 
+            bool prevForceRecover_204 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_204 || hasCommitted;
             ctx.ActiveRuleStack.Add(204);
             try {
+                  bool savedForce_204 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 24), (uniqueId: 204)
             if (!panicked)
@@ -12369,8 +13772,10 @@ public enum NodeType
                     currentOffset = startOffset_24;
                 }
             }
+                  ctx.ForceRecover = savedForce_204;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_204;
             }
             var nextRes = new ParseResult
             {
@@ -12394,7 +13799,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -12410,8 +13824,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_205 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_205 || hasCommitted;
             ctx.ActiveRuleStack.Add(205);
             try {
+                  bool savedForce_205 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 205)
             if (!panicked)
@@ -12430,12 +13848,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_205;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_205;
             }
 
+            bool prevForceRecover_206 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_206 || hasCommitted;
             ctx.ActiveRuleStack.Add(206);
             try {
+                  bool savedForce_206 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 21), (uniqueId: 206)
             if (!panicked)
@@ -13577,12 +15001,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_206;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_206;
             }
 
+            bool prevForceRecover_207 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_207 || hasCommitted;
             ctx.ActiveRuleStack.Add(207);
             try {
+                  bool savedForce_207 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 207)
             if (!panicked)
@@ -13601,8 +15031,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_207;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_207;
             }
             var nextRes = new ParseResult
             {
@@ -13626,7 +15058,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -13642,8 +15083,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_208 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_208 || hasCommitted;
             ctx.ActiveRuleStack.Add(208);
             try {
+                  bool savedForce_208 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 208)
             if (!panicked)
@@ -13662,22 +15107,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_208;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_208;
             }
 
+            bool prevForceRecover_209 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_209 || hasCommitted;
             ctx.ActiveRuleStack.Add(209);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 209)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 209, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_209;
             }
 
+            bool prevForceRecover_210 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_210 || hasCommitted;
             ctx.ActiveRuleStack.Add(210);
             try {
+                  bool savedForce_210 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 210)
             if (!panicked)
@@ -13696,18 +15152,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_210;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_210;
             }
 
+            bool prevForceRecover_211 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_211 || hasCommitted;
             ctx.ActiveRuleStack.Add(211);
             try {
+                  
                   
             // Element Rule: BlendOperation (id: 23), (uniqueId: 211)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 23, 211, ParseBlendOperation, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element BlendOperation", out var failRes_23))
                 return failRes_23;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_211;
             }
             var nextRes = new ParseResult
             {
@@ -13731,7 +15194,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -13747,8 +15219,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_212 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_212 || hasCommitted;
             ctx.ActiveRuleStack.Add(212);
             try {
+                  bool savedForce_212 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 212)
             if (!panicked)
@@ -13767,22 +15243,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_212;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_212;
             }
 
+            bool prevForceRecover_213 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_213 || hasCommitted;
             ctx.ActiveRuleStack.Add(213);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ZWrite" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 26), (uniqueId: 213)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 26, 213, 5, MatchDFA_AlphaWord_31C3CD1D, "ZWrite", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZWrite\"", out var failRes_26))
                 return failRes_26;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_213;
             }
 
+            bool prevForceRecover_214 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_214 || hasCommitted;
             ctx.ActiveRuleStack.Add(214);
             try {
+                  bool savedForce_214 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 214)
             if (!panicked)
@@ -13801,18 +15288,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_214;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_214;
             }
 
+            bool prevForceRecover_215 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_215 || hasCommitted;
             ctx.ActiveRuleStack.Add(215);
             try {
+                  
                   
             // Element Rule: OneOffValue (id: 27), (uniqueId: 215)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 27, 215, ParseOneOffValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element OneOffValue", out var failRes_27))
                 return failRes_27;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_215;
             }
             var nextRes = new ParseResult
             {
@@ -13836,7 +15330,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -13852,8 +15355,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_216 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_216 || hasCommitted;
             ctx.ActiveRuleStack.Add(216);
             try {
+                  bool savedForce_216 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 216)
             if (!panicked)
@@ -13872,12 +15379,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_216;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_216;
             }
 
+            bool prevForceRecover_217 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_217 || hasCommitted;
             ctx.ActiveRuleStack.Add(217);
             try {
+                  bool savedForce_217 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 25), (uniqueId: 217)
             if (!panicked)
@@ -13996,12 +15509,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_217;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_217;
             }
 
+            bool prevForceRecover_218 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_218 || hasCommitted;
             ctx.ActiveRuleStack.Add(218);
             try {
+                  bool savedForce_218 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 218)
             if (!panicked)
@@ -14020,8 +15539,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_218;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_218;
             }
             var nextRes = new ParseResult
             {
@@ -14045,7 +15566,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -14061,8 +15591,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_219 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_219 || hasCommitted;
             ctx.ActiveRuleStack.Add(219);
             try {
+                  bool savedForce_219 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 219)
             if (!panicked)
@@ -14081,22 +15615,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_219;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_219;
             }
 
+            bool prevForceRecover_220 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_220 || hasCommitted;
             ctx.ActiveRuleStack.Add(220);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ZTest" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 29), (uniqueId: 220)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 29, 220, 5, MatchDFA_AlphaWord_31C3CD1D, "ZTest", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZTest\"", out var failRes_29))
                 return failRes_29;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_220;
             }
 
+            bool prevForceRecover_221 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_221 || hasCommitted;
             ctx.ActiveRuleStack.Add(221);
             try {
+                  bool savedForce_221 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 221)
             if (!panicked)
@@ -14115,18 +15660,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_221;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_221;
             }
 
+            bool prevForceRecover_222 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_222 || hasCommitted;
             ctx.ActiveRuleStack.Add(222);
             try {
+                  
                   
             // Element Rule: CompareFunction (id: 30), (uniqueId: 222)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 30, 222, ParseCompareFunction, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element CompareFunction", out var failRes_30))
                 return failRes_30;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_222;
             }
             var nextRes = new ParseResult
             {
@@ -14150,7 +15702,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -14166,8 +15727,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_223 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_223 || hasCommitted;
             ctx.ActiveRuleStack.Add(223);
             try {
+                  bool savedForce_223 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 223)
             if (!panicked)
@@ -14186,12 +15751,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_223;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_223;
             }
 
+            bool prevForceRecover_224 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_224 || hasCommitted;
             ctx.ActiveRuleStack.Add(224);
             try {
+                  bool savedForce_224 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 28), (uniqueId: 224)
             if (!panicked)
@@ -14527,12 +16098,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_224;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_224;
             }
 
+            bool prevForceRecover_225 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_225 || hasCommitted;
             ctx.ActiveRuleStack.Add(225);
             try {
+                  bool savedForce_225 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 225)
             if (!panicked)
@@ -14551,8 +16128,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_225;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_225;
             }
             var nextRes = new ParseResult
             {
@@ -14576,7 +16155,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -14592,8 +16180,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_226 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_226 || hasCommitted;
             ctx.ActiveRuleStack.Add(226);
             try {
+                  bool savedForce_226 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 226)
             if (!panicked)
@@ -14612,22 +16204,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_226;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_226;
             }
 
+            bool prevForceRecover_227 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_227 || hasCommitted;
             ctx.ActiveRuleStack.Add(227);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ZClip" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 31), (uniqueId: 227)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 31, 227, 5, MatchDFA_AlphaWord_31C3CD1D, "ZClip", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZClip\"", out var failRes_31))
                 return failRes_31;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_227;
             }
 
+            bool prevForceRecover_228 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_228 || hasCommitted;
             ctx.ActiveRuleStack.Add(228);
             try {
+                  bool savedForce_228 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 228)
             if (!panicked)
@@ -14646,18 +16249,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_228;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_228;
             }
 
+            bool prevForceRecover_229 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_229 || hasCommitted;
             ctx.ActiveRuleStack.Add(229);
             try {
+                  
                   
             // Element Rule: OneOffValue (id: 27), (uniqueId: 229)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 27, 229, ParseOneOffValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element OneOffValue", out var failRes_27))
                 return failRes_27;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_229;
             }
             var nextRes = new ParseResult
             {
@@ -14681,7 +16291,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -14697,8 +16316,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_230 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_230 || hasCommitted;
             ctx.ActiveRuleStack.Add(230);
             try {
+                  bool savedForce_230 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 230)
             if (!panicked)
@@ -14717,22 +16340,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_230;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_230;
             }
 
+            bool prevForceRecover_231 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_231 || hasCommitted;
             ctx.ActiveRuleStack.Add(231);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Cull" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 32), (uniqueId: 231)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 32, 231, 5, MatchDFA_AlphaWord_31C3CD1D, "Cull", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Cull\"", out var failRes_32))
                 return failRes_32;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_231;
             }
 
+            bool prevForceRecover_232 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_232 || hasCommitted;
             ctx.ActiveRuleStack.Add(232);
             try {
+                  bool savedForce_232 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 232)
             if (!panicked)
@@ -14751,12 +16385,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_232;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_232;
             }
 
+            bool prevForceRecover_233 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_233 || hasCommitted;
             ctx.ActiveRuleStack.Add(233);
             try {
+                  bool savedForce_233 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 233)
             if (!panicked)
@@ -14775,12 +16415,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_233;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_233;
             }
 
+            bool prevForceRecover_234 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_234 || hasCommitted;
             ctx.ActiveRuleStack.Add(234);
             try {
+                  bool savedForce_234 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 33), (uniqueId: 234)
             if (!panicked)
@@ -14930,12 +16576,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_234;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_234;
             }
 
+            bool prevForceRecover_235 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_235 || hasCommitted;
             ctx.ActiveRuleStack.Add(235);
             try {
+                  bool savedForce_235 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 235)
             if (!panicked)
@@ -14954,8 +16606,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_235;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_235;
             }
             var nextRes = new ParseResult
             {
@@ -14979,7 +16633,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -14995,8 +16658,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_236 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_236 || hasCommitted;
             ctx.ActiveRuleStack.Add(236);
             try {
+                  bool savedForce_236 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 236)
             if (!panicked)
@@ -15015,22 +16682,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_236;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_236;
             }
 
+            bool prevForceRecover_237 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_237 || hasCommitted;
             ctx.ActiveRuleStack.Add(237);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Offset" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 34), (uniqueId: 237)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 34, 237, 5, MatchDFA_AlphaWord_31C3CD1D, "Offset", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Offset\"", out var failRes_34))
                 return failRes_34;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_237;
             }
 
+            bool prevForceRecover_238 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_238 || hasCommitted;
             ctx.ActiveRuleStack.Add(238);
             try {
+                  bool savedForce_238 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 238)
             if (!panicked)
@@ -15049,12 +16727,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_238;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_238;
             }
 
+            bool prevForceRecover_239 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_239 || hasCommitted;
             ctx.ActiveRuleStack.Add(239);
             try {
+                  bool savedForce_239 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 239)
             if (!panicked)
@@ -15073,12 +16757,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_239;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_239;
             }
 
+            bool prevForceRecover_240 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_240 || hasCommitted;
             ctx.ActiveRuleStack.Add(240);
             try {
+                  bool savedForce_240 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 35), (uniqueId: 240)
             if (!panicked)
@@ -15166,12 +16856,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_240;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_240;
             }
 
+            bool prevForceRecover_241 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_241 || hasCommitted;
             ctx.ActiveRuleStack.Add(241);
             try {
+                  bool savedForce_241 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 241)
             if (!panicked)
@@ -15190,12 +16886,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_241;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_241;
             }
 
+            bool prevForceRecover_242 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_242 || hasCommitted;
             ctx.ActiveRuleStack.Add(242);
             try {
+                  bool savedForce_242 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 242)
             if (!panicked)
@@ -15214,22 +16916,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_242;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_242;
             }
 
+            bool prevForceRecover_243 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_243 || hasCommitted;
             ctx.ActiveRuleStack.Add(243);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 243)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 243, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_243;
             }
 
+            bool prevForceRecover_244 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_244 || hasCommitted;
             ctx.ActiveRuleStack.Add(244);
             try {
+                  bool savedForce_244 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 244)
             if (!panicked)
@@ -15248,12 +16961,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_244;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_244;
             }
 
+            bool prevForceRecover_245 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_245 || hasCommitted;
             ctx.ActiveRuleStack.Add(245);
             try {
+                  bool savedForce_245 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 245)
             if (!panicked)
@@ -15272,12 +16991,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_245;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_245;
             }
 
+            bool prevForceRecover_246 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_246 || hasCommitted;
             ctx.ActiveRuleStack.Add(246);
             try {
+                  bool savedForce_246 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 35), (uniqueId: 246)
             if (!panicked)
@@ -15365,12 +17090,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_246;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_246;
             }
 
+            bool prevForceRecover_247 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_247 || hasCommitted;
             ctx.ActiveRuleStack.Add(247);
             try {
+                  bool savedForce_247 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 247)
             if (!panicked)
@@ -15389,8 +17120,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_247;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_247;
             }
             var nextRes = new ParseResult
             {
@@ -15414,7 +17147,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -15430,8 +17172,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_248 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_248 || hasCommitted;
             ctx.ActiveRuleStack.Add(248);
             try {
+                  bool savedForce_248 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 248)
             if (!panicked)
@@ -15450,22 +17196,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_248;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_248;
             }
 
+            bool prevForceRecover_249 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_249 || hasCommitted;
             ctx.ActiveRuleStack.Add(249);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ColorMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 36), (uniqueId: 249)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 36, 249, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ColorMask\"", out var failRes_36))
                 return failRes_36;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_249;
             }
 
+            bool prevForceRecover_250 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_250 || hasCommitted;
             ctx.ActiveRuleStack.Add(250);
             try {
+                  bool savedForce_250 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 250)
             if (!panicked)
@@ -15484,12 +17241,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_250;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_250;
             }
 
+            bool prevForceRecover_251 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_251 || hasCommitted;
             ctx.ActiveRuleStack.Add(251);
             try {
+                  bool savedForce_251 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 251)
             if (!panicked)
@@ -15508,12 +17271,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_251;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_251;
             }
 
+            bool prevForceRecover_252 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_252 || hasCommitted;
             ctx.ActiveRuleStack.Add(252);
             try {
+                  bool savedForce_252 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 37), (uniqueId: 252)
             if (!panicked)
@@ -15632,12 +17401,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_252;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_252;
             }
 
+            bool prevForceRecover_253 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_253 || hasCommitted;
             ctx.ActiveRuleStack.Add(253);
             try {
+                  bool savedForce_253 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 253)
             if (!panicked)
@@ -15656,12 +17431,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_253;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_253;
             }
 
+            bool prevForceRecover_254 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_254 || hasCommitted;
             ctx.ActiveRuleStack.Add(254);
             try {
+                  bool savedForce_254 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 17), (uniqueId: 254)
             if (!panicked)
@@ -15706,8 +17487,10 @@ public enum NodeType
                     currentOffset = startOffset_17;
                 }
             }
+                  ctx.ForceRecover = savedForce_254;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_254;
             }
             var nextRes = new ParseResult
             {
@@ -15731,7 +17514,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -15747,8 +17539,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_255 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_255 || hasCommitted;
             ctx.ActiveRuleStack.Add(255);
             try {
+                  bool savedForce_255 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 255)
             if (!panicked)
@@ -15767,22 +17563,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_255;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_255;
             }
 
+            bool prevForceRecover_256 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_256 || hasCommitted;
             ctx.ActiveRuleStack.Add(256);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "AlphaToMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 38), (uniqueId: 256)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 38, 256, 5, MatchDFA_AlphaWord_31C3CD1D, "AlphaToMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"AlphaToMask\"", out var failRes_38))
                 return failRes_38;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_256;
             }
 
+            bool prevForceRecover_257 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_257 || hasCommitted;
             ctx.ActiveRuleStack.Add(257);
             try {
+                  bool savedForce_257 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 257)
             if (!panicked)
@@ -15801,18 +17608,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_257;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_257;
             }
 
+            bool prevForceRecover_258 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_258 || hasCommitted;
             ctx.ActiveRuleStack.Add(258);
             try {
+                  
                   
             // Element Rule: OneOffValue (id: 27), (uniqueId: 258)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 27, 258, ParseOneOffValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element OneOffValue", out var failRes_27))
                 return failRes_27;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_258;
             }
             var nextRes = new ParseResult
             {
@@ -15836,7 +17650,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -15852,8 +17675,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_259 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_259 || hasCommitted;
             ctx.ActiveRuleStack.Add(259);
             try {
+                  bool savedForce_259 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 259)
             if (!panicked)
@@ -15872,22 +17699,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_259;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_259;
             }
 
+            bool prevForceRecover_260 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_260 || hasCommitted;
             ctx.ActiveRuleStack.Add(260);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Stencil" (id: 58), (uniqueId: 260)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 58, 260, "Stencil", 7, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Stencil", out var failRes_58))
                 return failRes_58;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_260;
             }
 
+            bool prevForceRecover_261 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_261 || hasCommitted;
             ctx.ActiveRuleStack.Add(261);
             try {
+                  bool savedForce_261 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 261)
             if (!panicked)
@@ -15906,12 +17744,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_261;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_261;
             }
 
+            bool prevForceRecover_262 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_262 || hasCommitted;
             ctx.ActiveRuleStack.Add(262);
             try {
+                  bool savedForce_262 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 262)
             if (!panicked)
@@ -15930,22 +17774,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_262;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_262;
             }
 
+            bool prevForceRecover_263 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_263 || hasCommitted;
             ctx.ActiveRuleStack.Add(263);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 263)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 263, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_263;
             }
 
+            bool prevForceRecover_264 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_264 || hasCommitted;
             ctx.ActiveRuleStack.Add(264);
             try {
+                  bool savedForce_264 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 264)
             if (!panicked)
@@ -15964,12 +17819,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_264;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_264;
             }
 
+            bool prevForceRecover_265 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_265 || hasCommitted;
             ctx.ActiveRuleStack.Add(265);
             try {
+                  bool savedForce_265 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
               // Zero Or More Rule (id: 60), (uniqueId: 265)
               if (!panicked)
@@ -16266,12 +18127,18 @@ public enum NodeType
                       
                   }
               }
+                  ctx.ForceRecover = savedForce_265;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_265;
             }
 
+            bool prevForceRecover_266 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_266 || hasCommitted;
             ctx.ActiveRuleStack.Add(266);
             try {
+                  bool savedForce_266 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 266)
             if (!panicked)
@@ -16290,22 +18157,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_266;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_266;
             }
 
+            bool prevForceRecover_267 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_267 || hasCommitted;
             ctx.ActiveRuleStack.Add(267);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 267)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 267, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_267;
             }
 
+            bool prevForceRecover_268 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_268 || hasCommitted;
             ctx.ActiveRuleStack.Add(268);
             try {
+                  bool savedForce_268 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 268)
             if (!panicked)
@@ -16324,8 +18202,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_268;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_268;
             }
             var nextRes = new ParseResult
             {
@@ -16349,7 +18229,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -16365,8 +18254,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_269 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_269 || hasCommitted;
             ctx.ActiveRuleStack.Add(269);
             try {
+                  bool savedForce_269 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 269)
             if (!panicked)
@@ -16385,22 +18278,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_269;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_269;
             }
 
+            bool prevForceRecover_270 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_270 || hasCommitted;
             ctx.ActiveRuleStack.Add(270);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "CompBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 50), (uniqueId: 270)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 50, 270, 5, MatchDFA_AlphaWord_31C3CD1D, "CompBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"CompBack\"", out var failRes_50))
                 return failRes_50;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_270;
             }
 
+            bool prevForceRecover_271 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_271 || hasCommitted;
             ctx.ActiveRuleStack.Add(271);
             try {
+                  bool savedForce_271 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 271)
             if (!panicked)
@@ -16419,18 +18323,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_271;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_271;
             }
 
+            bool prevForceRecover_272 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_272 || hasCommitted;
             ctx.ActiveRuleStack.Add(272);
             try {
+                  
                   
             // Element Rule: CompareFunction (id: 30), (uniqueId: 272)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 30, 272, ParseCompareFunction, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element CompareFunction", out var failRes_30))
                 return failRes_30;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_272;
             }
             var nextRes = new ParseResult
             {
@@ -16454,7 +18365,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -16470,8 +18390,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_273 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_273 || hasCommitted;
             ctx.ActiveRuleStack.Add(273);
             try {
+                  bool savedForce_273 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 273)
             if (!panicked)
@@ -16490,22 +18414,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_273;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_273;
             }
 
+            bool prevForceRecover_274 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_274 || hasCommitted;
             ctx.ActiveRuleStack.Add(274);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "PassBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 51), (uniqueId: 274)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 51, 274, 5, MatchDFA_AlphaWord_31C3CD1D, "PassBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"PassBack\"", out var failRes_51))
                 return failRes_51;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_274;
             }
 
+            bool prevForceRecover_275 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_275 || hasCommitted;
             ctx.ActiveRuleStack.Add(275);
             try {
+                  bool savedForce_275 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 275)
             if (!panicked)
@@ -16524,18 +18459,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_275;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_275;
             }
 
+            bool prevForceRecover_276 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_276 || hasCommitted;
             ctx.ActiveRuleStack.Add(276);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 276)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 276, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_276;
             }
             var nextRes = new ParseResult
             {
@@ -16559,7 +18501,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -16575,8 +18526,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_277 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_277 || hasCommitted;
             ctx.ActiveRuleStack.Add(277);
             try {
+                  bool savedForce_277 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 277)
             if (!panicked)
@@ -16595,12 +18550,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_277;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_277;
             }
 
+            bool prevForceRecover_278 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_278 || hasCommitted;
             ctx.ActiveRuleStack.Add(278);
             try {
+                  bool savedForce_278 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 40), (uniqueId: 278)
             if (!panicked)
@@ -16905,12 +18866,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_278;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_278;
             }
 
+            bool prevForceRecover_279 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_279 || hasCommitted;
             ctx.ActiveRuleStack.Add(279);
             try {
+                  bool savedForce_279 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 279)
             if (!panicked)
@@ -16929,8 +18896,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_279;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_279;
             }
             var nextRes = new ParseResult
             {
@@ -16954,7 +18923,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -16970,8 +18948,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_280 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_280 || hasCommitted;
             ctx.ActiveRuleStack.Add(280);
             try {
+                  bool savedForce_280 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 280)
             if (!panicked)
@@ -16990,22 +18972,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_280;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_280;
             }
 
+            bool prevForceRecover_281 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_281 || hasCommitted;
             ctx.ActiveRuleStack.Add(281);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "FailBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 52), (uniqueId: 281)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 52, 281, 5, MatchDFA_AlphaWord_31C3CD1D, "FailBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"FailBack\"", out var failRes_52))
                 return failRes_52;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_281;
             }
 
+            bool prevForceRecover_282 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_282 || hasCommitted;
             ctx.ActiveRuleStack.Add(282);
             try {
+                  bool savedForce_282 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 282)
             if (!panicked)
@@ -17024,18 +19017,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_282;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_282;
             }
 
+            bool prevForceRecover_283 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_283 || hasCommitted;
             ctx.ActiveRuleStack.Add(283);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 283)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 283, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_283;
             }
             var nextRes = new ParseResult
             {
@@ -17059,7 +19059,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17075,8 +19084,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_284 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_284 || hasCommitted;
             ctx.ActiveRuleStack.Add(284);
             try {
+                  bool savedForce_284 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 284)
             if (!panicked)
@@ -17095,22 +19108,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_284;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_284;
             }
 
+            bool prevForceRecover_285 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_285 || hasCommitted;
             ctx.ActiveRuleStack.Add(285);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ZFailBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 53), (uniqueId: 285)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 53, 285, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFailBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZFailBack\"", out var failRes_53))
                 return failRes_53;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_285;
             }
 
+            bool prevForceRecover_286 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_286 || hasCommitted;
             ctx.ActiveRuleStack.Add(286);
             try {
+                  bool savedForce_286 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 286)
             if (!panicked)
@@ -17129,18 +19153,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_286;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_286;
             }
 
+            bool prevForceRecover_287 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_287 || hasCommitted;
             ctx.ActiveRuleStack.Add(287);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 287)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 287, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_287;
             }
             var nextRes = new ParseResult
             {
@@ -17164,7 +19195,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17180,8 +19220,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_288 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_288 || hasCommitted;
             ctx.ActiveRuleStack.Add(288);
             try {
+                  bool savedForce_288 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 288)
             if (!panicked)
@@ -17200,22 +19244,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_288;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_288;
             }
 
+            bool prevForceRecover_289 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_289 || hasCommitted;
             ctx.ActiveRuleStack.Add(289);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "CompFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 54), (uniqueId: 289)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 54, 289, 5, MatchDFA_AlphaWord_31C3CD1D, "CompFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"CompFront\"", out var failRes_54))
                 return failRes_54;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_289;
             }
 
+            bool prevForceRecover_290 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_290 || hasCommitted;
             ctx.ActiveRuleStack.Add(290);
             try {
+                  bool savedForce_290 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 290)
             if (!panicked)
@@ -17234,18 +19289,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_290;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_290;
             }
 
+            bool prevForceRecover_291 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_291 || hasCommitted;
             ctx.ActiveRuleStack.Add(291);
             try {
+                  
                   
             // Element Rule: CompareFunction (id: 30), (uniqueId: 291)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 30, 291, ParseCompareFunction, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element CompareFunction", out var failRes_30))
                 return failRes_30;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_291;
             }
             var nextRes = new ParseResult
             {
@@ -17269,7 +19331,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17285,8 +19356,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_292 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_292 || hasCommitted;
             ctx.ActiveRuleStack.Add(292);
             try {
+                  bool savedForce_292 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 292)
             if (!panicked)
@@ -17305,22 +19380,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_292;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_292;
             }
 
+            bool prevForceRecover_293 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_293 || hasCommitted;
             ctx.ActiveRuleStack.Add(293);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "PassFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 55), (uniqueId: 293)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 55, 293, 5, MatchDFA_AlphaWord_31C3CD1D, "PassFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"PassFront\"", out var failRes_55))
                 return failRes_55;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_293;
             }
 
+            bool prevForceRecover_294 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_294 || hasCommitted;
             ctx.ActiveRuleStack.Add(294);
             try {
+                  bool savedForce_294 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 294)
             if (!panicked)
@@ -17339,18 +19425,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_294;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_294;
             }
 
+            bool prevForceRecover_295 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_295 || hasCommitted;
             ctx.ActiveRuleStack.Add(295);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 295)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 295, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_295;
             }
             var nextRes = new ParseResult
             {
@@ -17374,7 +19467,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17390,8 +19492,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_296 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_296 || hasCommitted;
             ctx.ActiveRuleStack.Add(296);
             try {
+                  bool savedForce_296 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 296)
             if (!panicked)
@@ -17410,22 +19516,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_296;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_296;
             }
 
+            bool prevForceRecover_297 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_297 || hasCommitted;
             ctx.ActiveRuleStack.Add(297);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "FailFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 56), (uniqueId: 297)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 56, 297, 5, MatchDFA_AlphaWord_31C3CD1D, "FailFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"FailFront\"", out var failRes_56))
                 return failRes_56;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_297;
             }
 
+            bool prevForceRecover_298 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_298 || hasCommitted;
             ctx.ActiveRuleStack.Add(298);
             try {
+                  bool savedForce_298 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 298)
             if (!panicked)
@@ -17444,18 +19561,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_298;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_298;
             }
 
+            bool prevForceRecover_299 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_299 || hasCommitted;
             ctx.ActiveRuleStack.Add(299);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 299)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 299, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_299;
             }
             var nextRes = new ParseResult
             {
@@ -17479,7 +19603,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17495,8 +19628,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_300 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_300 || hasCommitted;
             ctx.ActiveRuleStack.Add(300);
             try {
+                  bool savedForce_300 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 300)
             if (!panicked)
@@ -17515,22 +19652,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_300;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_300;
             }
 
+            bool prevForceRecover_301 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_301 || hasCommitted;
             ctx.ActiveRuleStack.Add(301);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ZFailFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 57), (uniqueId: 301)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 57, 301, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFailFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZFailFront\"", out var failRes_57))
                 return failRes_57;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_301;
             }
 
+            bool prevForceRecover_302 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_302 || hasCommitted;
             ctx.ActiveRuleStack.Add(302);
             try {
+                  bool savedForce_302 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 302)
             if (!panicked)
@@ -17549,18 +19697,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_302;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_302;
             }
 
+            bool prevForceRecover_303 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_303 || hasCommitted;
             ctx.ActiveRuleStack.Add(303);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 303)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 303, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_303;
             }
             var nextRes = new ParseResult
             {
@@ -17584,7 +19739,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17600,8 +19764,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_304 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_304 || hasCommitted;
             ctx.ActiveRuleStack.Add(304);
             try {
+                  bool savedForce_304 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 304)
             if (!panicked)
@@ -17620,22 +19788,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_304;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_304;
             }
 
+            bool prevForceRecover_305 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_305 || hasCommitted;
             ctx.ActiveRuleStack.Add(305);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Ref" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 41), (uniqueId: 305)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 41, 305, 5, MatchDFA_AlphaWord_31C3CD1D, "Ref", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Ref\"", out var failRes_41))
                 return failRes_41;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_305;
             }
 
+            bool prevForceRecover_306 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_306 || hasCommitted;
             ctx.ActiveRuleStack.Add(306);
             try {
+                  bool savedForce_306 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 306)
             if (!panicked)
@@ -17654,18 +19833,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_306;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_306;
             }
 
+            bool prevForceRecover_307 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_307 || hasCommitted;
             ctx.ActiveRuleStack.Add(307);
             try {
+                  
                   
             // Element Rule: StencilValue (id: 42), (uniqueId: 307)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 42, 307, ParseStencilValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilValue", out var failRes_42))
                 return failRes_42;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_307;
             }
             var nextRes = new ParseResult
             {
@@ -17689,7 +19875,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17705,8 +19900,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_308 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_308 || hasCommitted;
             ctx.ActiveRuleStack.Add(308);
             try {
+                  bool savedForce_308 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 308)
             if (!panicked)
@@ -17725,12 +19924,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_308;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_308;
             }
 
+            bool prevForceRecover_309 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_309 || hasCommitted;
             ctx.ActiveRuleStack.Add(309);
             try {
+                  bool savedForce_309 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 39), (uniqueId: 309)
             if (!panicked)
@@ -17818,12 +20023,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_309;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_309;
             }
 
+            bool prevForceRecover_310 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_310 || hasCommitted;
             ctx.ActiveRuleStack.Add(310);
             try {
+                  bool savedForce_310 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 310)
             if (!panicked)
@@ -17842,8 +20053,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_310;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_310;
             }
             var nextRes = new ParseResult
             {
@@ -17867,7 +20080,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17883,8 +20105,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_311 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_311 || hasCommitted;
             ctx.ActiveRuleStack.Add(311);
             try {
+                  bool savedForce_311 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 311)
             if (!panicked)
@@ -17903,22 +20129,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_311;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_311;
             }
 
+            bool prevForceRecover_312 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_312 || hasCommitted;
             ctx.ActiveRuleStack.Add(312);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ReadMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 43), (uniqueId: 312)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 43, 312, 5, MatchDFA_AlphaWord_31C3CD1D, "ReadMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ReadMask\"", out var failRes_43))
                 return failRes_43;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_312;
             }
 
+            bool prevForceRecover_313 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_313 || hasCommitted;
             ctx.ActiveRuleStack.Add(313);
             try {
+                  bool savedForce_313 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 313)
             if (!panicked)
@@ -17937,18 +20174,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_313;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_313;
             }
 
+            bool prevForceRecover_314 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_314 || hasCommitted;
             ctx.ActiveRuleStack.Add(314);
             try {
+                  
                   
             // Element Rule: StencilValue (id: 42), (uniqueId: 314)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 42, 314, ParseStencilValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilValue", out var failRes_42))
                 return failRes_42;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_314;
             }
             var nextRes = new ParseResult
             {
@@ -17972,7 +20216,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -17988,8 +20241,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_315 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_315 || hasCommitted;
             ctx.ActiveRuleStack.Add(315);
             try {
+                  bool savedForce_315 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 315)
             if (!panicked)
@@ -18008,22 +20265,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_315;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_315;
             }
 
+            bool prevForceRecover_316 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_316 || hasCommitted;
             ctx.ActiveRuleStack.Add(316);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "WriteMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 44), (uniqueId: 316)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 44, 316, 5, MatchDFA_AlphaWord_31C3CD1D, "WriteMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"WriteMask\"", out var failRes_44))
                 return failRes_44;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_316;
             }
 
+            bool prevForceRecover_317 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_317 || hasCommitted;
             ctx.ActiveRuleStack.Add(317);
             try {
+                  bool savedForce_317 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 317)
             if (!panicked)
@@ -18042,18 +20310,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_317;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_317;
             }
 
+            bool prevForceRecover_318 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_318 || hasCommitted;
             ctx.ActiveRuleStack.Add(318);
             try {
+                  
                   
             // Element Rule: StencilValue (id: 42), (uniqueId: 318)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 42, 318, ParseStencilValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilValue", out var failRes_42))
                 return failRes_42;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_318;
             }
             var nextRes = new ParseResult
             {
@@ -18077,7 +20352,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18093,8 +20377,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_319 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_319 || hasCommitted;
             ctx.ActiveRuleStack.Add(319);
             try {
+                  bool savedForce_319 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 319)
             if (!panicked)
@@ -18113,22 +20401,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_319;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_319;
             }
 
+            bool prevForceRecover_320 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_320 || hasCommitted;
             ctx.ActiveRuleStack.Add(320);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Comp" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 45), (uniqueId: 320)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 45, 320, 5, MatchDFA_AlphaWord_31C3CD1D, "Comp", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Comp\"", out var failRes_45))
                 return failRes_45;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_320;
             }
 
+            bool prevForceRecover_321 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_321 || hasCommitted;
             ctx.ActiveRuleStack.Add(321);
             try {
+                  bool savedForce_321 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 321)
             if (!panicked)
@@ -18147,18 +20446,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_321;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_321;
             }
 
+            bool prevForceRecover_322 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_322 || hasCommitted;
             ctx.ActiveRuleStack.Add(322);
             try {
+                  
                   
             // Element Rule: CompareFunction (id: 30), (uniqueId: 322)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 30, 322, ParseCompareFunction, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element CompareFunction", out var failRes_30))
                 return failRes_30;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_322;
             }
             var nextRes = new ParseResult
             {
@@ -18182,7 +20488,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18198,8 +20513,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_323 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_323 || hasCommitted;
             ctx.ActiveRuleStack.Add(323);
             try {
+                  bool savedForce_323 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 323)
             if (!panicked)
@@ -18218,22 +20537,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_323;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_323;
             }
 
+            bool prevForceRecover_324 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_324 || hasCommitted;
             ctx.ActiveRuleStack.Add(324);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Pass" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 46), (uniqueId: 324)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 46, 324, 5, MatchDFA_AlphaWord_31C3CD1D, "Pass", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Pass\"", out var failRes_46))
                 return failRes_46;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_324;
             }
 
+            bool prevForceRecover_325 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_325 || hasCommitted;
             ctx.ActiveRuleStack.Add(325);
             try {
+                  bool savedForce_325 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 325)
             if (!panicked)
@@ -18252,18 +20582,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_325;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_325;
             }
 
+            bool prevForceRecover_326 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_326 || hasCommitted;
             ctx.ActiveRuleStack.Add(326);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 326)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 326, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_326;
             }
             var nextRes = new ParseResult
             {
@@ -18287,7 +20624,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18303,8 +20649,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_327 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_327 || hasCommitted;
             ctx.ActiveRuleStack.Add(327);
             try {
+                  bool savedForce_327 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 327)
             if (!panicked)
@@ -18323,22 +20673,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_327;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_327;
             }
 
+            bool prevForceRecover_328 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_328 || hasCommitted;
             ctx.ActiveRuleStack.Add(328);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Fail" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 48), (uniqueId: 328)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 48, 328, 5, MatchDFA_AlphaWord_31C3CD1D, "Fail", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Fail\"", out var failRes_48))
                 return failRes_48;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_328;
             }
 
+            bool prevForceRecover_329 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_329 || hasCommitted;
             ctx.ActiveRuleStack.Add(329);
             try {
+                  bool savedForce_329 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 329)
             if (!panicked)
@@ -18357,18 +20718,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_329;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_329;
             }
 
+            bool prevForceRecover_330 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_330 || hasCommitted;
             ctx.ActiveRuleStack.Add(330);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 330)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 330, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_330;
             }
             var nextRes = new ParseResult
             {
@@ -18392,7 +20760,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18408,8 +20785,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_331 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_331 || hasCommitted;
             ctx.ActiveRuleStack.Add(331);
             try {
+                  bool savedForce_331 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 331)
             if (!panicked)
@@ -18428,22 +20809,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_331;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_331;
             }
 
+            bool prevForceRecover_332 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_332 || hasCommitted;
             ctx.ActiveRuleStack.Add(332);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ZFail" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 49), (uniqueId: 332)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 49, 332, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFail", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZFail\"", out var failRes_49))
                 return failRes_49;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_332;
             }
 
+            bool prevForceRecover_333 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_333 || hasCommitted;
             ctx.ActiveRuleStack.Add(333);
             try {
+                  bool savedForce_333 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 333)
             if (!panicked)
@@ -18462,18 +20854,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_333;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_333;
             }
 
+            bool prevForceRecover_334 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_334 || hasCommitted;
             ctx.ActiveRuleStack.Add(334);
             try {
+                  
                   
             // Element Rule: StencilOpValue (id: 47), (uniqueId: 334)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 47, 334, ParseStencilOpValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element StencilOpValue", out var failRes_47))
                 return failRes_47;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_334;
             }
             var nextRes = new ParseResult
             {
@@ -18497,7 +20896,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18513,8 +20921,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_335 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_335 || hasCommitted;
             ctx.ActiveRuleStack.Add(335);
             try {
+                  bool savedForce_335 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 335)
             if (!panicked)
@@ -18533,22 +20945,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_335;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_335;
             }
 
+            bool prevForceRecover_336 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_336 || hasCommitted;
             ctx.ActiveRuleStack.Add(336);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "ColorMaterial" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 62), (uniqueId: 336)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 62, 336, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorMaterial", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ColorMaterial\"", out var failRes_62))
                 return failRes_62;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_336;
             }
 
+            bool prevForceRecover_337 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_337 || hasCommitted;
             ctx.ActiveRuleStack.Add(337);
             try {
+                  bool savedForce_337 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 337)
             if (!panicked)
@@ -18567,12 +20990,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_337;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_337;
             }
 
+            bool prevForceRecover_338 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_338 || hasCommitted;
             ctx.ActiveRuleStack.Add(338);
             try {
+                  bool savedForce_338 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 338)
             if (!panicked)
@@ -18591,12 +21020,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_338;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_338;
             }
 
+            bool prevForceRecover_339 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_339 || hasCommitted;
             ctx.ActiveRuleStack.Add(339);
             try {
+                  bool savedForce_339 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 63), (uniqueId: 339)
             if (!panicked)
@@ -18684,12 +21119,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_339;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_339;
             }
 
+            bool prevForceRecover_340 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_340 || hasCommitted;
             ctx.ActiveRuleStack.Add(340);
             try {
+                  bool savedForce_340 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 340)
             if (!panicked)
@@ -18708,8 +21149,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_340;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_340;
             }
             var nextRes = new ParseResult
             {
@@ -18733,7 +21176,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18749,8 +21201,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_341 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_341 || hasCommitted;
             ctx.ActiveRuleStack.Add(341);
             try {
+                  bool savedForce_341 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 341)
             if (!panicked)
@@ -18769,22 +21225,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_341;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_341;
             }
 
+            bool prevForceRecover_342 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_342 || hasCommitted;
             ctx.ActiveRuleStack.Add(342);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Lighting" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 64), (uniqueId: 342)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 64, 342, 5, MatchDFA_AlphaWord_31C3CD1D, "Lighting", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Lighting\"", out var failRes_64))
                 return failRes_64;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_342;
             }
 
+            bool prevForceRecover_343 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_343 || hasCommitted;
             ctx.ActiveRuleStack.Add(343);
             try {
+                  bool savedForce_343 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 343)
             if (!panicked)
@@ -18803,18 +21270,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_343;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_343;
             }
 
+            bool prevForceRecover_344 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_344 || hasCommitted;
             ctx.ActiveRuleStack.Add(344);
             try {
+                  
                   
             // Element Rule: OneOffValue (id: 27), (uniqueId: 344)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 27, 344, ParseOneOffValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element OneOffValue", out var failRes_27))
                 return failRes_27;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_344;
             }
             var nextRes = new ParseResult
             {
@@ -18838,7 +21312,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18854,8 +21337,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_345 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_345 || hasCommitted;
             ctx.ActiveRuleStack.Add(345);
             try {
+                  bool savedForce_345 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 345)
             if (!panicked)
@@ -18874,22 +21361,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_345;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_345;
             }
 
+            bool prevForceRecover_346 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_346 || hasCommitted;
             ctx.ActiveRuleStack.Add(346);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Conservative" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 65), (uniqueId: 346)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 65, 346, 5, MatchDFA_AlphaWord_31C3CD1D, "Conservative", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Conservative\"", out var failRes_65))
                 return failRes_65;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_346;
             }
 
+            bool prevForceRecover_347 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_347 || hasCommitted;
             ctx.ActiveRuleStack.Add(347);
             try {
+                  bool savedForce_347 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 347)
             if (!panicked)
@@ -18908,18 +21406,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_347;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_347;
             }
 
+            bool prevForceRecover_348 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_348 || hasCommitted;
             ctx.ActiveRuleStack.Add(348);
             try {
+                  
                   
             // Element Rule: OneOffValue (id: 27), (uniqueId: 348)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 27, 348, ParseOneOffValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element OneOffValue", out var failRes_27))
                 return failRes_27;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_348;
             }
             var nextRes = new ParseResult
             {
@@ -18943,7 +21448,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -18959,8 +21473,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_349 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_349 || hasCommitted;
             ctx.ActiveRuleStack.Add(349);
             try {
+                  bool savedForce_349 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 349)
             if (!panicked)
@@ -18979,22 +21497,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_349;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_349;
             }
 
+            bool prevForceRecover_350 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_350 || hasCommitted;
             ctx.ActiveRuleStack.Add(350);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "AlphaTest" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 66), (uniqueId: 350)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 66, 350, 5, MatchDFA_AlphaWord_31C3CD1D, "AlphaTest", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"AlphaTest\"", out var failRes_66))
                 return failRes_66;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_350;
             }
 
+            bool prevForceRecover_351 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_351 || hasCommitted;
             ctx.ActiveRuleStack.Add(351);
             try {
+                  bool savedForce_351 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 351)
             if (!panicked)
@@ -19013,12 +21542,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_351;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_351;
             }
 
+            bool prevForceRecover_352 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_352 || hasCommitted;
             ctx.ActiveRuleStack.Add(352);
             try {
+                  bool savedForce_352 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 352)
             if (!panicked)
@@ -19037,12 +21572,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_352;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_352;
             }
 
+            bool prevForceRecover_353 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_353 || hasCommitted;
             ctx.ActiveRuleStack.Add(353);
             try {
+                  bool savedForce_353 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 67), (uniqueId: 353)
             if (!panicked)
@@ -19130,12 +21671,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_353;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_353;
             }
 
+            bool prevForceRecover_354 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_354 || hasCommitted;
             ctx.ActiveRuleStack.Add(354);
             try {
+                  bool savedForce_354 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 354)
             if (!panicked)
@@ -19154,8 +21701,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_354;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_354;
             }
             var nextRes = new ParseResult
             {
@@ -19179,7 +21728,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -19195,18 +21753,27 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_355 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_355 || hasCommitted;
             ctx.ActiveRuleStack.Add(355);
             try {
+                  
                   
             // Element Rule: CompareFunction (id: 30), (uniqueId: 355)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 30, 355, ParseCompareFunction, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element CompareFunction", out var failRes_30))
                 return failRes_30;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_355;
             }
 
+            bool prevForceRecover_356 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_356 || hasCommitted;
             ctx.ActiveRuleStack.Add(356);
             try {
+                  bool savedForce_356 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 356)
             if (!panicked)
@@ -19225,12 +21792,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_356;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_356;
             }
 
+            bool prevForceRecover_357 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_357 || hasCommitted;
             ctx.ActiveRuleStack.Add(357);
             try {
+                  bool savedForce_357 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 35), (uniqueId: 357)
             if (!panicked)
@@ -19318,12 +21891,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_357;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_357;
             }
 
+            bool prevForceRecover_358 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_358 || hasCommitted;
             ctx.ActiveRuleStack.Add(358);
             try {
+                  bool savedForce_358 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 358)
             if (!panicked)
@@ -19342,8 +21921,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_358;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_358;
             }
             var nextRes = new ParseResult
             {
@@ -19367,7 +21948,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -19383,8 +21973,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_359 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_359 || hasCommitted;
             ctx.ActiveRuleStack.Add(359);
             try {
+                  bool savedForce_359 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 359)
             if (!panicked)
@@ -19403,22 +21997,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_359;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_359;
             }
 
+            bool prevForceRecover_360 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_360 || hasCommitted;
             ctx.ActiveRuleStack.Add(360);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Fog" (id: 75), (uniqueId: 360)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 75, 360, "Fog", 3, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Fog", out var failRes_75))
                 return failRes_75;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_360;
             }
 
+            bool prevForceRecover_361 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_361 || hasCommitted;
             ctx.ActiveRuleStack.Add(361);
             try {
+                  bool savedForce_361 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 361)
             if (!panicked)
@@ -19437,12 +22042,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_361;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_361;
             }
 
+            bool prevForceRecover_362 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_362 || hasCommitted;
             ctx.ActiveRuleStack.Add(362);
             try {
+                  bool savedForce_362 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 362)
             if (!panicked)
@@ -19461,22 +22072,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_362;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_362;
             }
 
+            bool prevForceRecover_363 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_363 || hasCommitted;
             ctx.ActiveRuleStack.Add(363);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 363)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 363, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_363;
             }
 
+            bool prevForceRecover_364 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_364 || hasCommitted;
             ctx.ActiveRuleStack.Add(364);
             try {
+                  bool savedForce_364 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 364)
             if (!panicked)
@@ -19495,12 +22117,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_364;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_364;
             }
 
+            bool prevForceRecover_365 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_365 || hasCommitted;
             ctx.ActiveRuleStack.Add(365);
             try {
+                  bool savedForce_365 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional List Rule (id: 76), (uniqueId: 365)
             if (!panicked)
@@ -19616,12 +22244,18 @@ public enum NodeType
                 }
                 
             }
+                  ctx.ForceRecover = savedForce_365;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_365;
             }
 
+            bool prevForceRecover_366 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_366 || hasCommitted;
             ctx.ActiveRuleStack.Add(366);
             try {
+                  bool savedForce_366 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 366)
             if (!panicked)
@@ -19640,22 +22274,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_366;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_366;
             }
 
+            bool prevForceRecover_367 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_367 || hasCommitted;
             ctx.ActiveRuleStack.Add(367);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 367)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 367, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_367;
             }
 
+            bool prevForceRecover_368 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_368 || hasCommitted;
             ctx.ActiveRuleStack.Add(368);
             try {
+                  bool savedForce_368 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 368)
             if (!panicked)
@@ -19674,8 +22319,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_368;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_368;
             }
             var nextRes = new ParseResult
             {
@@ -19699,7 +22346,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -19715,8 +22371,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_369 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_369 || hasCommitted;
             ctx.ActiveRuleStack.Add(369);
             try {
+                  bool savedForce_369 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 369)
             if (!panicked)
@@ -19735,22 +22395,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_369;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_369;
             }
 
+            bool prevForceRecover_370 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_370 || hasCommitted;
             ctx.ActiveRuleStack.Add(370);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Mode" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 70), (uniqueId: 370)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 70, 370, 5, MatchDFA_AlphaWord_31C3CD1D, "Mode", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Mode\"", out var failRes_70))
                 return failRes_70;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_370;
             }
 
+            bool prevForceRecover_371 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_371 || hasCommitted;
             ctx.ActiveRuleStack.Add(371);
             try {
+                  bool savedForce_371 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 371)
             if (!panicked)
@@ -19769,18 +22440,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_371;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_371;
             }
 
+            bool prevForceRecover_372 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_372 || hasCommitted;
             ctx.ActiveRuleStack.Add(372);
             try {
+                  
                   
             // Element Rule: FogMode (id: 71), (uniqueId: 372)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 71, 372, ParseFogMode, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element FogMode", out var failRes_71))
                 return failRes_71;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_372;
             }
             var nextRes = new ParseResult
             {
@@ -19804,7 +22482,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -19820,8 +22507,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_373 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_373 || hasCommitted;
             ctx.ActiveRuleStack.Add(373);
             try {
+                  bool savedForce_373 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 373)
             if (!panicked)
@@ -19840,12 +22531,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_373;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_373;
             }
 
+            bool prevForceRecover_374 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_374 || hasCommitted;
             ctx.ActiveRuleStack.Add(374);
             try {
+                  bool savedForce_374 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 68), (uniqueId: 374)
             if (!panicked)
@@ -20026,12 +22723,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_374;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_374;
             }
 
+            bool prevForceRecover_375 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_375 || hasCommitted;
             ctx.ActiveRuleStack.Add(375);
             try {
+                  bool savedForce_375 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 375)
             if (!panicked)
@@ -20050,8 +22753,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_375;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_375;
             }
             var nextRes = new ParseResult
             {
@@ -20075,7 +22780,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -20091,8 +22805,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_376 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_376 || hasCommitted;
             ctx.ActiveRuleStack.Add(376);
             try {
+                  bool savedForce_376 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 376)
             if (!panicked)
@@ -20111,22 +22829,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_376;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_376;
             }
 
+            bool prevForceRecover_377 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_377 || hasCommitted;
             ctx.ActiveRuleStack.Add(377);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Color" (id: 72), (uniqueId: 377)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 72, 377, "Color", 5, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Color", out var failRes_72))
                 return failRes_72;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_377;
             }
 
+            bool prevForceRecover_378 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_378 || hasCommitted;
             ctx.ActiveRuleStack.Add(378);
             try {
+                  bool savedForce_378 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 378)
             if (!panicked)
@@ -20145,18 +22874,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_378;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_378;
             }
 
+            bool prevForceRecover_379 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_379 || hasCommitted;
             ctx.ActiveRuleStack.Add(379);
             try {
+                  
                   
             // Element Rule: VectorLiteral (id: 73), (uniqueId: 379)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 73, 379, ParseVectorLiteral, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element VectorLiteral", out var failRes_73))
                 return failRes_73;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_379;
             }
             var nextRes = new ParseResult
             {
@@ -20180,7 +22916,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -20196,8 +22941,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_380 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_380 || hasCommitted;
             ctx.ActiveRuleStack.Add(380);
             try {
+                  bool savedForce_380 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 380)
             if (!panicked)
@@ -20216,22 +22965,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_380;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_380;
             }
 
+            bool prevForceRecover_381 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_381 || hasCommitted;
             ctx.ActiveRuleStack.Add(381);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Density" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 74), (uniqueId: 381)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 74, 381, 5, MatchDFA_AlphaWord_31C3CD1D, "Density", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Density\"", out var failRes_74))
                 return failRes_74;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_381;
             }
 
+            bool prevForceRecover_382 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_382 || hasCommitted;
             ctx.ActiveRuleStack.Add(382);
             try {
+                  bool savedForce_382 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 382)
             if (!panicked)
@@ -20250,12 +23010,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_382;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_382;
             }
 
+            bool prevForceRecover_383 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_383 || hasCommitted;
             ctx.ActiveRuleStack.Add(383);
             try {
+                  bool savedForce_383 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 383)
             if (!panicked)
@@ -20274,22 +23040,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_383;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_383;
             }
 
+            bool prevForceRecover_384 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_384 || hasCommitted;
             ctx.ActiveRuleStack.Add(384);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 384)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 384, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_384;
             }
 
+            bool prevForceRecover_385 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_385 || hasCommitted;
             ctx.ActiveRuleStack.Add(385);
             try {
+                  bool savedForce_385 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 385)
             if (!panicked)
@@ -20308,8 +23085,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_385;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_385;
             }
             var nextRes = new ParseResult
             {
@@ -20333,7 +23112,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -20349,8 +23137,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_386 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_386 || hasCommitted;
             ctx.ActiveRuleStack.Add(386);
             try {
+                  bool savedForce_386 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 386)
             if (!panicked)
@@ -20369,22 +23161,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_386;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_386;
             }
 
+            bool prevForceRecover_387 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_387 || hasCommitted;
             ctx.ActiveRuleStack.Add(387);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Range" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 69), (uniqueId: 387)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 69, 387, 5, MatchDFA_AlphaWord_31C3CD1D, "Range", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Range\"", out var failRes_69))
                 return failRes_69;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_387;
             }
 
+            bool prevForceRecover_388 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_388 || hasCommitted;
             ctx.ActiveRuleStack.Add(388);
             try {
+                  bool savedForce_388 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 388)
             if (!panicked)
@@ -20403,12 +23206,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_388;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_388;
             }
 
+            bool prevForceRecover_389 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_389 || hasCommitted;
             ctx.ActiveRuleStack.Add(389);
             try {
+                  bool savedForce_389 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 389)
             if (!panicked)
@@ -20427,22 +23236,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_389;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_389;
             }
 
+            bool prevForceRecover_390 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_390 || hasCommitted;
             ctx.ActiveRuleStack.Add(390);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 390)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 390, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_390;
             }
 
+            bool prevForceRecover_391 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_391 || hasCommitted;
             ctx.ActiveRuleStack.Add(391);
             try {
+                  bool savedForce_391 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 391)
             if (!panicked)
@@ -20461,12 +23281,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_391;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_391;
             }
 
+            bool prevForceRecover_392 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_392 || hasCommitted;
             ctx.ActiveRuleStack.Add(392);
             try {
+                  bool savedForce_392 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 392)
             if (!panicked)
@@ -20485,22 +23311,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_392;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_392;
             }
 
+            bool prevForceRecover_393 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_393 || hasCommitted;
             ctx.ActiveRuleStack.Add(393);
             try {
+                  
                   
             // Literal Rule: "," (id: 10), (uniqueId: 393)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 393, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_393;
             }
 
+            bool prevForceRecover_394 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_394 || hasCommitted;
             ctx.ActiveRuleStack.Add(394);
             try {
+                  bool savedForce_394 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 394)
             if (!panicked)
@@ -20519,12 +23356,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_394;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_394;
             }
 
+            bool prevForceRecover_395 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_395 || hasCommitted;
             ctx.ActiveRuleStack.Add(395);
             try {
+                  bool savedForce_395 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 395)
             if (!panicked)
@@ -20543,22 +23386,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_395;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_395;
             }
 
+            bool prevForceRecover_396 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_396 || hasCommitted;
             ctx.ActiveRuleStack.Add(396);
             try {
+                  
                   
             // Regex Rule: -?(?:[0-9]*\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+) (id: 9), (uniqueId: 396)
             if (!ParserExtensions.MatchAndAddDfa(text, this, SyntaxGreenNode.CreateTerminal, 9, 396, 6, NodeStructure.Token, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: -?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", out var failRes_9))
                 return failRes_9;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_396;
             }
 
+            bool prevForceRecover_397 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_397 || hasCommitted;
             ctx.ActiveRuleStack.Add(397);
             try {
+                  bool savedForce_397 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 397)
             if (!panicked)
@@ -20577,8 +23431,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_397;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_397;
             }
             var nextRes = new ParseResult
             {
@@ -20602,7 +23458,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -20618,8 +23483,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_398 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_398 || hasCommitted;
             ctx.ActiveRuleStack.Add(398);
             try {
+                  bool savedForce_398 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 398)
             if (!panicked)
@@ -20638,22 +23507,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_398;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_398;
             }
 
+            bool prevForceRecover_399 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_399 || hasCommitted;
             ctx.ActiveRuleStack.Add(399);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "SeparateSpecular" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 77), (uniqueId: 399)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 77, 399, 5, MatchDFA_AlphaWord_31C3CD1D, "SeparateSpecular", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"SeparateSpecular\"", out var failRes_77))
                 return failRes_77;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_399;
             }
 
+            bool prevForceRecover_400 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_400 || hasCommitted;
             ctx.ActiveRuleStack.Add(400);
             try {
+                  bool savedForce_400 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 400)
             if (!panicked)
@@ -20672,18 +23552,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_400;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_400;
             }
 
+            bool prevForceRecover_401 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_401 || hasCommitted;
             ctx.ActiveRuleStack.Add(401);
             try {
+                  
                   
             // Element Rule: OneOffValue (id: 27), (uniqueId: 401)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 27, 401, ParseOneOffValue, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element OneOffValue", out var failRes_27))
                 return failRes_27;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_401;
             }
             var nextRes = new ParseResult
             {
@@ -20707,7 +23594,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -20723,8 +23619,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_402 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_402 || hasCommitted;
             ctx.ActiveRuleStack.Add(402);
             try {
+                  bool savedForce_402 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 402)
             if (!panicked)
@@ -20743,12 +23643,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_402;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_402;
             }
 
+            bool prevForceRecover_403 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_403 || hasCommitted;
             ctx.ActiveRuleStack.Add(403);
             try {
+                  bool savedForce_403 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 86), (uniqueId: 403)
             if (!panicked)
@@ -20867,12 +23773,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_403;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_403;
             }
 
+            bool prevForceRecover_404 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_404 || hasCommitted;
             ctx.ActiveRuleStack.Add(404);
             try {
+                  bool savedForce_404 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 404)
             if (!panicked)
@@ -20891,8 +23803,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_404;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_404;
             }
             var nextRes = new ParseResult
             {
@@ -20916,7 +23830,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -20932,8 +23855,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_405 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_405 || hasCommitted;
             ctx.ActiveRuleStack.Add(405);
             try {
+                  bool savedForce_405 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 405)
             if (!panicked)
@@ -20952,12 +23879,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_405;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_405;
             }
 
+            bool prevForceRecover_406 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_406 || hasCommitted;
             ctx.ActiveRuleStack.Add(406);
             try {
+                  bool savedForce_406 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 85), (uniqueId: 406)
             if (!panicked)
@@ -21169,12 +24102,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_406;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_406;
             }
 
+            bool prevForceRecover_407 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_407 || hasCommitted;
             ctx.ActiveRuleStack.Add(407);
             try {
+                  bool savedForce_407 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 407)
             if (!panicked)
@@ -21193,8 +24132,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_407;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_407;
             }
             var nextRes = new ParseResult
             {
@@ -21218,7 +24159,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -21234,8 +24184,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_408 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_408 || hasCommitted;
             ctx.ActiveRuleStack.Add(408);
             try {
+                  bool savedForce_408 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 408)
             if (!panicked)
@@ -21254,22 +24208,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_408;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_408;
             }
 
+            bool prevForceRecover_409 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_409 || hasCommitted;
             ctx.ActiveRuleStack.Add(409);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "GrabPass" (id: 90), (uniqueId: 409)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 90, 409, "GrabPass", 8, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: GrabPass", out var failRes_90))
                 return failRes_90;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_409;
             }
 
+            bool prevForceRecover_410 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_410 || hasCommitted;
             ctx.ActiveRuleStack.Add(410);
             try {
+                  bool savedForce_410 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 410)
             if (!panicked)
@@ -21288,12 +24253,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_410;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_410;
             }
 
+            bool prevForceRecover_411 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_411 || hasCommitted;
             ctx.ActiveRuleStack.Add(411);
             try {
+                  bool savedForce_411 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 411)
             if (!panicked)
@@ -21312,22 +24283,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_411;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_411;
             }
 
+            bool prevForceRecover_412 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_412 || hasCommitted;
             ctx.ActiveRuleStack.Add(412);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 412)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 412, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_412;
             }
 
+            bool prevForceRecover_413 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_413 || hasCommitted;
             ctx.ActiveRuleStack.Add(413);
             try {
+                  bool savedForce_413 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 413)
             if (!panicked)
@@ -21346,12 +24328,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_413;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_413;
             }
 
+            bool prevForceRecover_414 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_414 || hasCommitted;
             ctx.ActiveRuleStack.Add(414);
             try {
+                  bool savedForce_414 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 91), (uniqueId: 414)
             if (!panicked)
@@ -21370,12 +24358,18 @@ public enum NodeType
                     currentOffset = startOffset_91;
                 }
             }
+                  ctx.ForceRecover = savedForce_414;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_414;
             }
 
+            bool prevForceRecover_415 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_415 || hasCommitted;
             ctx.ActiveRuleStack.Add(415);
             try {
+                  bool savedForce_415 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 415)
             if (!panicked)
@@ -21394,22 +24388,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_415;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_415;
             }
 
+            bool prevForceRecover_416 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_416 || hasCommitted;
             ctx.ActiveRuleStack.Add(416);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 416)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 416, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_416;
             }
 
+            bool prevForceRecover_417 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_417 || hasCommitted;
             ctx.ActiveRuleStack.Add(417);
             try {
+                  bool savedForce_417 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 417)
             if (!panicked)
@@ -21428,8 +24433,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_417;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_417;
             }
             var nextRes = new ParseResult
             {
@@ -21453,7 +24460,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -21469,8 +24485,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_418 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_418 || hasCommitted;
             ctx.ActiveRuleStack.Add(418);
             try {
+                  bool savedForce_418 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 418)
             if (!panicked)
@@ -21489,22 +24509,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_418;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_418;
             }
 
+            bool prevForceRecover_419 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_419 || hasCommitted;
             ctx.ActiveRuleStack.Add(419);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "UsePass" (id: 92), (uniqueId: 419)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 92, 419, "UsePass", 7, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: UsePass", out var failRes_92))
                 return failRes_92;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_419;
             }
 
+            bool prevForceRecover_420 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_420 || hasCommitted;
             ctx.ActiveRuleStack.Add(420);
             try {
+                  bool savedForce_420 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 420)
             if (!panicked)
@@ -21523,18 +24554,25 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_420;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_420;
             }
 
+            bool prevForceRecover_421 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_421 || hasCommitted;
             ctx.ActiveRuleStack.Add(421);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 421)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 421, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_421;
             }
             var nextRes = new ParseResult
             {
@@ -21558,7 +24596,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -21574,8 +24621,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_422 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_422 || hasCommitted;
             ctx.ActiveRuleStack.Add(422);
             try {
+                  bool savedForce_422 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 422)
             if (!panicked)
@@ -21594,22 +24645,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_422;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_422;
             }
 
+            bool prevForceRecover_423 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_423 || hasCommitted;
             ctx.ActiveRuleStack.Add(423);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "Category" (id: 104), (uniqueId: 423)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 104, 423, "Category", 8, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: Category", out var failRes_104))
                 return failRes_104;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_423;
             }
 
+            bool prevForceRecover_424 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_424 || hasCommitted;
             ctx.ActiveRuleStack.Add(424);
             try {
+                  bool savedForce_424 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 424)
             if (!panicked)
@@ -21628,12 +24690,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_424;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_424;
             }
 
+            bool prevForceRecover_425 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_425 || hasCommitted;
             ctx.ActiveRuleStack.Add(425);
             try {
+                  bool savedForce_425 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 425)
             if (!panicked)
@@ -21652,22 +24720,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_425;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_425;
             }
 
+            bool prevForceRecover_426 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_426 || hasCommitted;
             ctx.ActiveRuleStack.Add(426);
             try {
+                  
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 426)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 426, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_426;
             }
 
+            bool prevForceRecover_427 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_427 || hasCommitted;
             ctx.ActiveRuleStack.Add(427);
             try {
+                  bool savedForce_427 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 427)
             if (!panicked)
@@ -21686,12 +24765,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_427;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_427;
             }
 
+            bool prevForceRecover_428 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_428 || hasCommitted;
             ctx.ActiveRuleStack.Add(428);
             try {
+                  bool savedForce_428 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 105), (uniqueId: 428)
             if (!panicked)
@@ -21710,12 +24795,18 @@ public enum NodeType
                     currentOffset = startOffset_105;
                 }
             }
+                  ctx.ForceRecover = savedForce_428;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_428;
             }
 
+            bool prevForceRecover_429 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_429 || hasCommitted;
             ctx.ActiveRuleStack.Add(429);
             try {
+                  bool savedForce_429 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 106), (uniqueId: 429)
             if (!panicked)
@@ -21734,12 +24825,18 @@ public enum NodeType
                     currentOffset = startOffset_106;
                 }
             }
+                  ctx.ForceRecover = savedForce_429;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_429;
             }
 
+            bool prevForceRecover_430 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_430 || hasCommitted;
             ctx.ActiveRuleStack.Add(430);
             try {
+                  bool savedForce_430 = ctx.ForceRecover;
+            int forceIteration_430 = 0;
                   
               // One Or More Rule (id: 107), (uniqueId: 430)
               if (!panicked)
@@ -21749,6 +24846,7 @@ public enum NodeType
                   var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
+                      ctx.ForceRecover = forceIteration_430++ == 0 && savedForce_430;
                       int beforeIterOffset = currentOffset;
                       int loopErrors_107 = ctx.RecoveredErrors.Count;
                       bool matched_472 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 107, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_472, out int newOffset_472);
@@ -21775,12 +24873,18 @@ public enum NodeType
                         return failRes;
                   }
               }
+                  ctx.ForceRecover = savedForce_430;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_430;
             }
 
+            bool prevForceRecover_431 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_431 || hasCommitted;
             ctx.ActiveRuleStack.Add(431);
             try {
+                  bool savedForce_431 = ctx.ForceRecover;
+            int forceIteration_431 = 0;
                   
               // One Or More Rule (id: 108), (uniqueId: 431)
               if (!panicked)
@@ -21790,6 +24894,7 @@ public enum NodeType
                   var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
+                      ctx.ForceRecover = forceIteration_431++ == 0 && savedForce_431;
                       bool matchedBranch = false;
                       GreenNode matchedNode = null;
                       int branchNewOffset = currentOffset;
@@ -21921,12 +25026,18 @@ public enum NodeType
                         return failRes;
                   }
               }
+                  ctx.ForceRecover = savedForce_431;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_431;
             }
 
+            bool prevForceRecover_432 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_432 || hasCommitted;
             ctx.ActiveRuleStack.Add(432);
             try {
+                  bool savedForce_432 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 432)
             if (!panicked)
@@ -21945,22 +25056,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_432;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_432;
             }
 
+            bool prevForceRecover_433 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_433 || hasCommitted;
             ctx.ActiveRuleStack.Add(433);
             try {
+                  
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 433)
             if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 433, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_433;
             }
 
+            bool prevForceRecover_434 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_434 || hasCommitted;
             ctx.ActiveRuleStack.Add(434);
             try {
+                  bool savedForce_434 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 434)
             if (!panicked)
@@ -21979,8 +25101,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_434;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_434;
             }
             var nextRes = new ParseResult
             {
@@ -22004,7 +25128,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -22020,8 +25153,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_435 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_435 || hasCommitted;
             ctx.ActiveRuleStack.Add(435);
             try {
+                  bool savedForce_435 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 435)
             if (!panicked)
@@ -22040,22 +25177,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_435;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_435;
             }
 
+            bool prevForceRecover_436 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_436 || hasCommitted;
             ctx.ActiveRuleStack.Add(436);
             try {
+                  
                   
             // CaseInsensitiveLiteralMatch Rule: "Fallback" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 109), (uniqueId: 436)
             if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 109, 436, 5, MatchDFA_AlphaWord_31C3CD1D, "Fallback", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Fallback\"", out var failRes_109))
                 return failRes_109;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_436;
             }
 
+            bool prevForceRecover_437 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_437 || hasCommitted;
             ctx.ActiveRuleStack.Add(437);
             try {
+                  bool savedForce_437 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 437)
             if (!panicked)
@@ -22074,12 +25222,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_437;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_437;
             }
 
+            bool prevForceRecover_438 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_438 || hasCommitted;
             ctx.ActiveRuleStack.Add(438);
             try {
+                  bool savedForce_438 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 438)
             if (!panicked)
@@ -22098,12 +25252,18 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_438;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_438;
             }
 
+            bool prevForceRecover_439 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_439 || hasCommitted;
             ctx.ActiveRuleStack.Add(439);
             try {
+                  bool savedForce_439 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Choice Rule (id: 110), (uniqueId: 439)
             if (!panicked)
@@ -22191,12 +25351,18 @@ public enum NodeType
                         return failRes;
                 }
             }
+                  ctx.ForceRecover = savedForce_439;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_439;
             }
 
+            bool prevForceRecover_440 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_440 || hasCommitted;
             ctx.ActiveRuleStack.Add(440);
             try {
+                  bool savedForce_440 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 440)
             if (!panicked)
@@ -22215,8 +25381,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_440;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_440;
             }
             var nextRes = new ParseResult
             {
@@ -22240,7 +25408,16 @@ public enum NodeType
                 {
                     if (cached.RecoveredErrors != null)
                     {
-                        ctx.RecoveredErrors.AddRange(cached.RecoveredErrors);
+                        // Mirror the TS engine: the cached errors were already added
+                        // to ctx by the original parse, so re-adding them blindly
+                        // duplicates every recovered error on a memo hit.
+                        foreach (var err in cached.RecoveredErrors)
+                        {
+                            if (!ctx.RecoveredErrors.Any(e => e.Offset == err.Offset && e.Message == err.Message))
+                            {
+                                ctx.RecoveredErrors.Add(err);
+                            }
+                        }
                     }
                     return cached;
                 }
@@ -22256,8 +25433,12 @@ public enum NodeType
             int lastStructuralOffset = offset;
             int lastStructuralResultsCount = 0;
 
+            bool prevForceRecover_441 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_441 || hasCommitted;
             ctx.ActiveRuleStack.Add(441);
             try {
+                  bool savedForce_441 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 441)
             if (!panicked)
@@ -22276,22 +25457,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_441;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_441;
             }
 
+            bool prevForceRecover_442 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_442 || hasCommitted;
             ctx.ActiveRuleStack.Add(442);
             try {
+                  
                   
             // Case-Insensitive Literal Rule: "CustomEditor" (id: 111), (uniqueId: 442)
             if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, 111, 442, "CustomEditor", 12, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected match for pattern: CustomEditor", out var failRes_111))
                 return failRes_111;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_442;
             }
 
+            bool prevForceRecover_443 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_443 || hasCommitted;
             ctx.ActiveRuleStack.Add(443);
             try {
+                  bool savedForce_443 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 443)
             if (!panicked)
@@ -22310,12 +25502,18 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_443;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_443;
             }
 
+            bool prevForceRecover_444 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_444 || hasCommitted;
             ctx.ActiveRuleStack.Add(444);
             try {
+                  bool savedForce_444 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 6), (uniqueId: 444)
             if (!panicked)
@@ -22334,22 +25532,33 @@ public enum NodeType
                     currentOffset = startOffset_6;
                 }
             }
+                  ctx.ForceRecover = savedForce_444;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_444;
             }
 
+            bool prevForceRecover_445 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_445 || hasCommitted;
             ctx.ActiveRuleStack.Add(445);
             try {
+                  
                   
             // Element Rule: string (id: 81), (uniqueId: 445)
             if (!ParserExtensions.ParseAndAddElement(text, this, SyntaxGreenNode.CreateTerminal, 81, 445, ParseString, memo, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected sub-element string", out var failRes_81))
                 return failRes_81;
+                  
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_445;
             }
 
+            bool prevForceRecover_446 = ctx.ForceRecover;
+            ctx.ForceRecover = prevForceRecover_446 || hasCommitted;
             ctx.ActiveRuleStack.Add(446);
             try {
+                  bool savedForce_446 = ctx.ForceRecover;
+            ctx.ForceRecover = false;
                   
             // Optional Rule (id: 8), (uniqueId: 446)
             if (!panicked)
@@ -22368,8 +25577,10 @@ public enum NodeType
                     currentOffset = startOffset_8;
                 }
             }
+                  ctx.ForceRecover = savedForce_446;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
+                ctx.ForceRecover = prevForceRecover_446;
             }
             var nextRes = new ParseResult
             {

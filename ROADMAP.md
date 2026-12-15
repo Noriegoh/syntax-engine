@@ -16,12 +16,18 @@ conformance gates new targets.
 
 ## Phase 0 - Make the C# target real (highest priority)
 
-- [ ] Fix generated C# compilation (see blockers below).
-- [ ] Add a real compile check for generated C# to `run_node_test_v2.js`
-      (the script currently only verifies DFA method declarations).
-- [ ] Build a cross-language conformance harness: parse the same grammar and
-      inputs with the TS engine and the generated C# parser, then compare
-      tree shape, offsets and error message text.
+- [x] Fix generated C# compilation - all 8 blocker groups below are resolved;
+      the generated project builds with 0 errors / 0 warnings.
+- [x] Add a real compile check for generated C# to `run_node_test_v2.js`:
+      after generating, it builds the `conformance` project (which compiles
+      `generated.cs`) and fails if the build fails.
+- [x] Build a cross-language conformance harness: `conformance/` (C# dump +
+      self-check) driven by `conformance_csharp.ts`
+      (`npm run test:conformance`). It parses `conformance/inputs/*.txt` with
+      both engines and compares the final offset, error presence, recovered
+      offsets and the terminal stream; the full normalized tree is compared
+      strictly for clean parses. Message text is reported as info only (see
+      "Recovery payload parity" in DESIGN-NOTES).
 - [x] Fix known C#/TS tree divergence: a leading-trivia whitespace span was
       consumed (counted in the parent width) but not emitted as a child node in
       the C# tree. Fixed by folding the speculation wrapper's lead/trail trivia
@@ -35,7 +41,15 @@ conformance gates new targets.
         dispatch to an unrelated element parser and could never serve as a sync
         point.
       - Inputs a, b and c now produce token streams identical to the TS engine.
-- [ ] Add C# runtime tests (incremental edits, error recovery, memo modes).
+- [x] Add C# runtime tests (incremental edits, error recovery, memo modes):
+      the conformance program's `--selfcheck` runs a deterministic edit script
+      over valid, invalid-token and unbalanced inputs in every memo mode
+      (`None`, `PackratMemo`, `Convergence`, `Both` - now ported to the C#
+      `IncrementalParser`) and requires each incremental result to equal a
+      fresh parse (tree, offset, recovered errors and messages).
+      Known allowances, both from the documented C# recovery-resume
+      approximation: C# may recover twice at one offset, and the error-node
+      tree may differ on error inputs.
 
 ### C# compile blockers (grouped by cause)
 

@@ -12,8 +12,10 @@ context loss. Pairs with `AGENTS.md` (engine invariants) and
 | `src/lib/codegen-core.ts` | Target-neutral codegen: element collection, `ICodeGenerator`/`BaseCodeGenerator`, NFA construction, DFA minimization, DFA transition compilation, regex ids, `sanitize`/`escapeString`. |
 | `src/lib/codegen-cs.ts` | C# emitter (~2.2k lines): DFA methods, strongly-typed node classes, `CSharpCodeGenerator`, `generateFullCSharp`, `generateModularCSharp`, the `ParseRule` switch, `RuleExpectations` table, green cache, options. |
 | `src/lib/csharp-core.txt` | Hand-written C# runtime template (~2.2k lines), imported as raw text and spliced into the output: `GreenNode` + cache, `SpatialCSTIndex`, `ParserContext`/`ParserOptions`, `IncrementalParser` (with the convergence check), `CSTQuery`, `RedNode`, `ParserExtensions` (speculation helpers, `MatchLiteral`, trivia). |
-| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx` and verifies every called DFA method is declared. |
+| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx`, verifies every called DFA method is declared, then compiles the `conformance` project as a real build check. |
 | `generated.cs` | Build artifact. Never hand-edit or commit manual changes. |
+| `conformance/` | C# side of the conformance harness: `Program.cs` (`--dump <file>` normalized parse JSON, `--selfcheck <dir>` incremental-vs-fresh across memo modes), inputs under `conformance/inputs/`. |
+| `conformance_csharp.ts` | Node driver (`npm run test:conformance`): builds the C# project, compares TS vs C# per input, then runs the C# self-check. |
 | `benchmarks/csharp/` | Runtime benchmarks (full parse, incremental edits, error-heavy input, option toggles). |
 
 ## Pipeline
@@ -61,7 +63,13 @@ must be checked for the mirror of that change.
 7. **Incremental result == fresh parse.** `fuzz_incremental.ts` compares tree
    shape, offsets and error text for every memo mode. The C# convergence check
    mirrors the TS one: deepest candidate only, and the candidate must fully
-   contain the edited span.
+   contain the edited span. `conformance/ --selfcheck` enforces the same
+   invariant in C# for every memo mode.
+8. **Cross-language: same terminals, same offsets.** `npm run test:conformance`
+   requires identical terminal streams, final offsets and recovered offsets
+   between TS and C#, and identical normalized trees for clean parses.
+   Zero-width error markers and duplicate recovered entries are normalized
+   away (C# recovery resume approximation, DESIGN-NOTES "Recovery resume").
 
 ## Bug log (root cause -> fix)
 
@@ -117,7 +125,8 @@ approximate and methodology-dependent.
 
 ```powershell
 npx tsc --noEmit                  # type check
-npm run test:fuzz                # incremental == fresh parse
-node run_node_test_v2.js         # regenerate generated.cs, verify DFAs
+npm run test:fuzz                # incremental == fresh parse (TS)
+node run_node_test_v2.js         # regenerate generated.cs, verify DFAs, compile C#
+npm run test:conformance         # TS vs C# per input + C# self-check across memo modes
 dotnet run -c Release --project benchmarks/csharp
 ```

@@ -58,9 +58,13 @@ editors and AI agents.
 
 - `src/lib/csharp-core.txt` (runtime) and `src/lib/codegen-cs.ts` (emitter)
   mirror the TypeScript engine. Semantic changes to `spatial-index.ts` or
-  `syntax-element.ts` (convergence loop, `ReplaceInGreenTree`, node caching)
-  must be synced there too. `CODEGEN-GUIDE.md` records the codegen
-  architecture, invariants, bug log and performance history.
+  `syntax-element.ts` (convergence loop, `ReplaceInGreenTree`, node caching,
+  recovery propagation) must be synced there too. `CODEGEN-GUIDE.md` records
+  the codegen architecture, invariants, bug log and performance history.
+- `ParserContext.ForceRecover` (C#) mirrors TS `forceRecover`: it propagates
+  into child elements once an ancestor committed, and is reset by
+  choice/optional/trivia/loops (oneOrMore keeps it for the first iteration).
+  Generated code sets it per rule in `codegen-cs.ts`; keep the two in step.
 - `generated.cs` is a build artifact of `run_node_test_v2.js`; don't hand-edit
   or commit manual changes to it.
 - The generated C# now compiles with 0 errors / 0 warnings and produces token
@@ -71,8 +75,13 @@ editors and AI agents.
 ## Checking your work
 
 - `npx tsc --noEmit` - type check.
-- `node run_node_test_v2.js` - regenerates the C# output and verifies every
-  called DFA method is declared.
+- `npm run test:fuzz` - incremental results must equal fresh parses (TS).
+- `node run_node_test_v2.js` - regenerates the C# output, verifies every
+  called DFA method is declared, and compiles the generated C#.
+- `npm run test:conformance` - parses the same inputs with TS and C# and
+  requires matching terminal streams, offsets and recovered offsets; then
+  runs the C# self-check (incremental vs fresh in every memo mode).
+  Known allowances are documented in `CODEGEN-GUIDE.md`.
 - The default shader grammar (`src/components/default-grammar.txt`) is the
   best stress input: parse it, edit it, and diff incremental results against a
   fresh parse.
