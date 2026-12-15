@@ -30,6 +30,13 @@ editors and AI agents.
   differ, because error recovery accumulates context-dependent expected paths
   that a re-parsed subtree does not see. Treat shape/offset as the invariant,
   message text as best-effort.
+- **Error messages embedded in the tree must be canonical.** `error_node` text
+  is built only from the failed rule's own patterns and its static next
+  siblings - never from accumulated exploration state, and never with absolute
+  offsets (shared nodes are shifted across edits but their text cannot be).
+  The generated C# mirrors this through the `RuleExpectations` table emitted in
+  `codegen-cs.ts`; when changing message wording or expected-rule
+  descriptions, update the TS runtime and the C# emitter together.
 
 ## C# runtime mirror
 

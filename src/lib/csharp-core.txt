@@ -466,12 +466,15 @@ namespace __NAMESPACE_NAME__
 
             int recoveredOffset = -1;
             int recoveredRuleId = -1;
-            List<int> candidateUniqueIds = new List<int> { uniqueId };
-            if (parser.RuleNextSiblings.TryGetValue(uniqueId, out var sibs) && sibs != null)
+            // Sibling arrays never contain the rule itself, so no dedupe is needed
+            // for the initial fill; later stack-derived additions do overlap.
+            parser.RuleNextSiblings.TryGetValue(uniqueId, out var sibs);
+            List<int> candidateUniqueIds = new List<int>((sibs?.Length ?? 0) + 1) { uniqueId };
+            if (sibs != null)
             {
                 foreach (int sibId in sibs)
                 {
-                    if (!candidateUniqueIds.Contains(sibId)) candidateUniqueIds.Add(sibId);
+                    candidateUniqueIds.Add(sibId);
                 }
             }
             if (shouldRecover && ctx != null && ctx.ActiveRuleStack != null)
@@ -493,20 +496,28 @@ namespace __NAMESPACE_NAME__
                 }
             }
 
-            List<int> candidateRuleIds = new List<int>();
+            // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+            List<int> candidateRuleIds = new List<int>(candidateUniqueIds.Count);
             foreach (int uid in candidateUniqueIds)
             {
-                int rid = parser.RuleIdMapping.TryGetValue(uid, out var mappedId) ? mappedId : uid;
-                if (!candidateRuleIds.Contains(rid))
-                {
-                    candidateRuleIds.Add(rid);
-                }
+                candidateRuleIds.Add(parser.RuleIdMapping.TryGetValue(uid, out var mappedId) ? mappedId : uid);
             }
 
             List<ExpectedRule> expectedRules = new List<ExpectedRule>();
-            foreach (int candId in candidateRuleIds)
+            var expectedSeen = new HashSet<string>();
+            foreach (int uid in candidateUniqueIds)
             {
-                expectedRules.Add(new ExpectedRule { RuleId = candId, Description = "Rule " + candId });
+                if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
+                {
+                    foreach (var t in templates)
+                    {
+                        string key = $"{t.RuleId}|{t.Description}|{t.ElementName}";
+                        if (expectedSeen.Add(key))
+                        {
+                            expectedRules.Add(new ExpectedRule { RuleId = t.RuleId, Description = t.Description, ElementName = t.ElementName });
+                        }
+                    }
+                }
             }
 
             if (shouldRecover && candidateRuleIds.Count > 0)
@@ -538,12 +549,69 @@ namespace __NAMESPACE_NAME__
             if (recoveredOffset != -1)
             {
                 int len = recoveredOffset - failStartOffset;
-                string skipped = text.GetText(failStartOffset, len).ToString();
-                string snippet = skipped.Length > 25 ? skipped.Substring(0, 22) + "..." : skipped;
+
+                // Refine only from the failed rule and its statically known next siblings.
+                // Accumulated expected-path state depends on exploration history, which
+                // would make the message differ between parses of the same text.
+                parser.RuleNextSiblings.TryGetValue(uniqueId, out var msgSibs);
+                var msgRuleIds = new List<int>((msgSibs?.Length ?? 0) + 1) { uniqueId };
+                if (msgSibs != null)
+                {
+                    msgRuleIds.AddRange(msgSibs);
+                }
+                var msgDescriptions = new List<string>(msgRuleIds.Count);
+                foreach (int uid in msgRuleIds)
+                {
+                    if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
+                    {
+                        foreach (var t in templates)
+                        {
+                            if (!string.IsNullOrEmpty(t.Description) && !msgDescriptions.Contains(t.Description))
+                            {
+                                msgDescriptions.Add(t.Description);
+                            }
+                        }
+                    }
+                }
+
+                string elementName = "parser";
+                if (parser.RuleExpectations.TryGetValue(uniqueId, out var ownTemplates) && ownTemplates != null && ownTemplates.Length > 0 && !string.IsNullOrEmpty(ownTemplates[0].ElementName))
+                {
+                    elementName = ownTemplates[0].ElementName;
+                }
+
+                string unexpected;
+                if (recoveredOffset > failStartOffset)
+                {
+                    unexpected = text.GetText(failStartOffset, len).ToString().Trim();
+                }
+                else
+                {
+                    // Look ahead only as far as the next token instead of materializing
+                    // the whole remaining document.
+                    int scan = failStartOffset;
+                    while (scan < text.Length && char.IsWhiteSpace(text[scan])) scan++;
+                    int tokenStart = scan;
+                    while (scan < text.Length && !char.IsWhiteSpace(text[scan])) scan++;
+                    unexpected = scan > tokenStart ? text.GetText(tokenStart, scan - tokenStart).ToString() : "EOF";
+                }
+
+                string refinedErrorMsg = errorMsg;
+                if (msgDescriptions.Count > 1)
+                {
+                    refinedErrorMsg = $"Expected one of: {string.Join(", ", msgDescriptions)}, got '{unexpected}'";
+                }
+                else if (msgDescriptions.Count == 1)
+                {
+                    string expectedDesc = msgDescriptions[0];
+                    string prefix = expectedDesc.ToLowerInvariant().StartsWith("expected") ? "" : "Expected ";
+                    refinedErrorMsg = $"{prefix}{expectedDesc}, got '{unexpected}'";
+                }
+
                 // No absolute offsets in the node text: shared nodes are shifted on later
                 // edits but their embedded message cannot be, so offsets would go stale.
                 // The error node's position/width and the ParseError fields encode them.
-                string msg = $"Syntax Error in parser: {errorMsg}. Skipped \\\"{snippet}\\\" to sync.";
+                string msg = $"Syntax Error in {elementName}: {refinedErrorMsg}";
                 if (ctx != null)
                 {
                     ctx.RecoveredErrors.Add(new ParseError { Message = msg, Offset = failStartOffset, RecoveredOffset = recoveredOffset, ExpectedRules = expectedRules });
@@ -645,7 +713,13 @@ namespace __NAMESPACE_NAME__
     public class ExpectedRule
     {
         public int RuleId { get; set; }
-        public string RuleType { get; set; }
+        public string Description { get; set; }
+        public string ElementName { get; set; }
+    }
+
+    public class ExpectedRuleTemplate
+    {
+        public int RuleId { get; set; }
         public string Description { get; set; }
         public string ElementName { get; set; }
     }
@@ -1029,6 +1103,7 @@ namespace __NAMESPACE_NAME__
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
+        Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations { get; }
         
         ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
         ParseResult ParseRule(int ruleId, ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);

@@ -2337,7 +2337,8 @@ export class SyntaxElement {
               // following rules only. Accumulated expected-path state depends on
               // exploration history (memo hits, subtree re-parses), so using it
               // here makes the message differ between incremental and fresh parses.
-              const expectedForMsg = [rule, ...(rule.nextSiblingRules || [])];
+              // Trivia siblings are excluded to match the generated C# next-sibling table.
+              const expectedForMsg = [rule, ...(rule.nextSiblingRules || []).filter(r => r.type !== 'leadingTrivia' && r.type !== 'trailingTrivia')];
               const uniqueDescriptions = Array.from(new Set(
                 expectedForMsg.flatMap(r => SyntaxElement.describeRulePatterns(r)).filter(Boolean)
               )) as string[];

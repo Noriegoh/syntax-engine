@@ -1,4 +1,4 @@
-import { SyntaxElement, unwrapToken, NamedRegExp } from './syntax-element';
+﻿import { SyntaxElement, unwrapToken, NamedRegExp } from './syntax-element';
 import csharpCoreTemplate from './csharp-core.txt?raw';
 import { 
   sanitize, 
@@ -920,6 +920,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
   const nextSiblingsMap = new Map<number, Set<number>>();
   const loopRulesSet = new Set<number>();
   const ruleIdMappingEntries: string[] = [];
+  const ruleExpectationEntries: string[] = [];
 
   elements.forEach(el => {
     el.rules.forEach((rule, idx) => {
@@ -942,6 +943,21 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
       if (isLoop) {
         loopRulesSet.add(uId);
       }
+
+      // 3. Expected rule descriptions, mirroring recordRulesExpectations in the TS engine
+      const descriptions: string[] = [];
+      if (rule.type === 'choice' && Array.isArray(rule.value)) {
+        for (const pat of rule.value) descriptions.push(SyntaxElement.getPatternDescription(pat));
+      } else if (rule.type === 'separatedBy' && rule.value) {
+        if (rule.value.item) descriptions.push(SyntaxElement.getPatternDescription(rule.value.item));
+        if (rule.value.separator) descriptions.push(SyntaxElement.getPatternDescription(rule.value.separator));
+      } else if (rule.value !== undefined && rule.value !== null) {
+        descriptions.push(SyntaxElement.getPatternDescription(rule.value));
+      }
+      const templates = descriptions.map(d =>
+        `new ExpectedRuleTemplate { RuleId = ${rule.id}, Description = "${escapeString(d)}", ElementName = "${escapeString(el.name)}" }`
+      );
+      ruleExpectationEntries.push(`            { ${uId}, new ExpectedRuleTemplate[] { ${templates.join(", ")} } }`);
     });
   });
 
@@ -953,6 +969,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
   const ruleIsLoopList = Array.from(loopRulesSet).map(uId => `            ${uId}`).join(",\n");
 
   const ruleIdMapping = ruleIdMappingEntries.join(",\n");
+  const ruleExpectationsMapping = ruleExpectationEntries.join(",\n");
 
   function getRecoveryErrorExpr(rule: any, defaultMsgExpr: string): string {
     if (rule.customErrorMessage) {
@@ -1200,12 +1217,12 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
           const charLit = esc === "\\\\" ? "\\\\" : esc.replace(/'/g, "\\'");
           return `
             ${getRuleComment(rule)}
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, '${charLit}', "${esc}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected literal \\"${esc}\\""`)}, out var failRes_${ruleId}))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, '${charLit}', "${esc}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected literal: ${esc}"`)}, out var failRes_${ruleId}))
                 return failRes_${ruleId};`;
         } else {
           return `
             ${getRuleComment(rule)}
-            if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, "${esc}", ${rule.value.length}, false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected literal \\"${esc}\\""`)}, out var failRes_${ruleId}))
+            if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, "${esc}", ${rule.value.length}, false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected literal: ${esc}"`)}, out var failRes_${ruleId}))
                 return failRes_${ruleId};`;
         }
       }
@@ -1215,7 +1232,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
         const dfaId = getDfaId(rule.value.pattern);
         return `
             ${getRuleComment(rule)}
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, ${dfaId}, ${dfaMethodName}, "${targetLiteral}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected strict literal \\"${targetLiteral}\\""`)}, out var failRes_${ruleId}))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, ${dfaId}, ${dfaMethodName}, "${targetLiteral}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected strict literal: \\"${targetLiteral}\\""`)}, out var failRes_${ruleId}))
                 return failRes_${ruleId};`;
       }
       if (rule.type === 'caseInsensitiveLiteralMatch') {
@@ -1224,7 +1241,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
         const dfaId = getDfaId(rule.value.pattern);
         return `
             ${getRuleComment(rule)}
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, ${dfaId}, ${dfaMethodName}, "${targetLiteral}", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected case-insensitive strict literal \\"${targetLiteral}\\""`)}, out var failRes_${ruleId}))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, ${dfaId}, ${dfaMethodName}, "${targetLiteral}", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected case-insensitive strict literal : \\"${targetLiteral}\\""`)}, out var failRes_${ruleId}))
                 return failRes_${ruleId};`;
       }
       if (rule.type === 'caseInsensitiveLiteral') {
@@ -1233,12 +1250,12 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
           const charLit = esc === "\\\\" ? "\\\\" : esc.replace(/'/g, "\\'");
           return `
             ${getRuleComment(rule)}
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, '${charLit}', "${esc}", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected case-insensitive literal \\"${esc}\\""`)}, out var failRes_${ruleId}))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, '${charLit}', "${esc}", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected case-insensitive literal: ${esc}"`)}, out var failRes_${ruleId}))
                 return failRes_${ruleId};`;
         } else {
           return `
             ${getRuleComment(rule)}
-            if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, "${esc}", ${rule.value.source.length}, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected case-insensitive literal \\"${esc}\\""`)}, out var failRes_${ruleId}))
+            if (!ParserExtensions.MatchAndAddLiteral(text, this, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${uniqueId}, "${esc}", ${rule.value.source.length}, true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, ${getRecoveryErrorExpr(rule, `"Expected case-insensitive literal: ${esc}"`)}, out var failRes_${ruleId}))
                 return failRes_${ruleId};`;
         }
       }
@@ -1541,6 +1558,10 @@ ${choiceChecks.join("\n")}
       }
       if (rule.type === 'oneOrMore') {
         const isArray = Array.isArray(rule.value);
+        const loopExpected = isArray
+          ? (rule.value as any[]).map((p: any) => SyntaxElement.getPatternDescription(p)).join(" or ")
+          : SyntaxElement.getPatternDescription(rule.value);
+        const loopRecoverMsg = `"${escapeString(`Expected at least one occurrence of ${loopExpected}`)}"`;
         if (isArray) {
           const patterns = rule.value as any[];
           const escErrorsVar = `loopErrors_${ruleId}`;
@@ -1604,7 +1625,7 @@ ${choiceChecks.join("\n")}
                   }
                   else
                   {
-                      ${getTryRecoverExpr(rule, `"Expected at least one occurrence in loop"`)}
+                      ${getTryRecoverExpr(rule, loopRecoverMsg)}
                   }
               }`;
         } else {
@@ -1646,7 +1667,7 @@ ${choiceChecks.join("\n")}
                   }
                   else
                   {
-                      ${getTryRecoverExpr(rule, `"Expected at least one occurrence in loop"`)}
+                      ${getTryRecoverExpr(rule, loopRecoverMsg)}
                   }
               }`;
         }
@@ -1855,6 +1876,10 @@ ${choiceChecks.join("\n")}
       }
       if (rule.type === 'separatedBy') {
         const { item, separator } = rule.value;
+        const sepExpected = Array.isArray(item)
+          ? item.map((p: any) => SyntaxElement.getPatternDescription(p)).join(" or ")
+          : SyntaxElement.getPatternDescription(item);
+        const sepRecoverMsg = `"${escapeString(`Expected first item (${sepExpected}) in separated list`)}"`;
         const sIdItem1 = nextSpecId();
         const sIdItem2 = nextSpecId();
         const sIdSep = nextSpecId();
@@ -1929,7 +1954,7 @@ ${choiceChecks.join("\n")}
                 else
                 {
                     ${getRemoveErrorsExpr(`${escErrorsVar}_first`)}
-                    ${getTryRecoverExpr(rule, `"Expected first item in separated list"`)}
+                    ${getTryRecoverExpr(rule, sepRecoverMsg)}
                 }
             }`;
       }
@@ -1946,7 +1971,7 @@ ${choiceChecks.join("\n")}
                 }
                 else
                 {
-                    ${getTryRecoverExpr(rule, `"Expected EOF end of string"`)}
+                    ${getTryRecoverExpr(rule, `"Expected EOF"`)}
                 }
             }`;
       }
@@ -2234,9 +2259,15 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
         };
 
+        private static readonly Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations = new Dictionary<int, ExpectedRuleTemplate[]>
+        {
+${ruleExpectationsMapping}
+        };
+
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
+        Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
 
         public static NodeType GetNodeType(GreenNode node)
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
