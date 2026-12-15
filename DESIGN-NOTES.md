@@ -199,6 +199,13 @@ restoring the space now matches a fresh parse, while continued typing after an
 error keeps the prefix. Location: `spatial-index.ts`
 `IncrementalParser.parse`, and the C# mirror in `csharp-core.txt`.
 
+Discarding only the failed tail (entries at/after the failure offset) was
+tested and does **not** work: recovery caches successful-looking entries that
+end before the failure point, so a position-based discard leaves them behind
+and the next parse still fails. A sound refinement would tag entries added
+during a parse and roll them back on failure (a memo transaction); that is a
+bigger design and is not implemented.
+
 ## Convergence candidate selection
 
 **Context.** The convergence check re-parses invalidated nodes after an edit.
