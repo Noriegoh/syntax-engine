@@ -490,7 +490,10 @@ export class IncrementalParser {
     // --- INCREMENTAL PARSE BY CONVERGENCE ---
     // Only perform convergence check in Convergence or Both modes
     const performConvergenceCheck = this.options.mode === IncrementalMode.Convergence || this.options.mode === IncrementalMode.Both;
-    if (performConvergenceCheck && this.lastResult && this.lastResult.ast) {
+    // Only converge from a complete previous parse: a partial/error tree has no
+    // trustworthy suffix to keep.
+    const lastParseComplete = !!this.lastResult && this.lastResult.newOffset === this.lastText.length;
+    if (performConvergenceCheck && lastParseComplete && this.lastResult && this.lastResult.ast) {
       // Span of the changed text. A patch is only sound when the re-parsed node
       // fully contains it: otherwise the untouched suffix starts inside (or right
       // at) changed text and its old tree cannot be trusted.
@@ -514,8 +517,14 @@ export class IncrementalParser {
       let candidate: { element: SyntaxElement; start: number; end: number } | null = null;
       if (this.options.mode === IncrementalMode.Both) {
         const candidates = this.memo.lastDiscardedNodes.filter(node => {
+          // Zero-width nodes are ambiguous targets, and trivia is not a
+          // semantic unit: a trivia candidate can "converge" to empty without
+          // re-checking the token boundary it was attached to (e.g. removing
+          // the space in "ZWrite On" made "ZWriteOn" parse cleanly).
+          if (node.start === node.end) return false;
           const el = getElementById(node.ruleId);
           if (!el) return false;
+          if (el.name === 'LeadingTriva' || el.name === 'TrailingTriva') return false;
           return node.start <= editStart && node.end >= editEnd;
         });
 
@@ -591,10 +600,18 @@ export class IncrementalParser {
     ctx.maxError = null;
 
     const res = root.parse(newText, 0, this.memo, ctx);
-    
+
     this.lastText = newText;
     this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };
     this.lastContext = ctx;
+
+    // A failed parse leaves partial/failure entries in the persistent memo.
+    // They survive edits that do not overlap them, so a later edit (e.g.
+    // undoing the mistake) keeps failing against stale results. Drop the memo
+    // and let the next parse rebuild it.
+    if (!res || res.error || !res.ast || res.newOffset < newText.length) {
+      this.memo.clear();
+    }
 
     const finalResult = this.lastResult.ast ? ({ ...this.lastResult, ast: new RedNode(this.lastResult.ast, null, 0) } as any) : this.lastResult;
 

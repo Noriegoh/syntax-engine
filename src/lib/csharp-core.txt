@@ -1196,11 +1196,15 @@ namespace __NAMESPACE_NAME__
             int delta = insertedLength - removedLength;
 
             // --- CONVERGENCE CHECK START ---
-            if (_lastResult != null && _lastResult.Node != null)
+            // Only converge from a complete previous parse: a partial/error tree
+            // has no trustworthy suffix to keep.
+            if (_lastResult != null && _lastResult.Node != null && _lastResult.NewOffset == _lastText.Length)
             {
                 var candidates = new List<CSTNode>();
                 foreach (var node in _memo.LastDiscardedNodes)
                 {
+                    // Zero-width nodes are ambiguous targets.
+                    if (node.Start == node.End) continue;
                     // The node must fully contain the edited span: a node ending at
                     // the edit offset could converge while the untouched suffix
                     // starts in changed text.
@@ -1220,7 +1224,12 @@ namespace __NAMESPACE_NAME__
                     var candidateNode = candidates[0];
                     var candidateCtx = new ParserContext();
                     var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
-                    if (result != null && result.Success && result.Error == null)
+                    // Trivia is not a semantic unit: patching it can change a token
+                    // boundary without re-checking it (removing the space in
+                    // "ZWrite On" made "ZWriteOn" parse cleanly).
+                    bool isTrivia = result?.Node != null &&
+                        (result.Node.TypeObject?.ToString() == "LeadingTriva" || result.Node.TypeObject?.ToString() == "TrailingTriva");
+                    if (result != null && result.Success && result.Error == null && !isTrivia)
                     {
                         if (result.NewOffset == candidateNode.End + delta)
                         {
@@ -1268,6 +1277,13 @@ namespace __NAMESPACE_NAME__
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
             _lastResult = nextRes;
+            // A failed parse leaves partial/failure entries in the persistent memo.
+            // They survive edits that do not overlap them, so a later edit (e.g.
+            // undoing the mistake) keeps failing against stale results.
+            if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.Length)
+            {
+                _memo.Clear();
+            }
             return _lastResult;
         }
         public ParseResult Parse(IParserRunner parser)

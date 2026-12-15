@@ -19,7 +19,12 @@ editors and AI agents.
 - **Zero-width nodes are ambiguous replacement targets.** `LeadingTriva` and
   `TrailingTriva` can both be zero-width at the same offset, so
   `findTreeCandidate` skips zero-width nodes and lets the enclosing element be
-  re-parsed.
+  re-parsed. Trivia candidates are skipped too: patching trivia can change a
+  token boundary without re-checking it (removing the space in `ZWrite On`
+  made `ZWriteOn` parse cleanly).
+- **Convergence requires a complete previous parse, and a failed parse clears
+  the memo.** Failure entries cached outside the next edit would otherwise
+  poison it (undoing a mistake kept failing).
 - **Only the deepest convergence candidate is worth re-parsing.** Trying
   ancestor candidates re-parses the same failing region with the same failure;
   each attempt costs roughly a full parse (measured: 1,864 re-parses / 711ms

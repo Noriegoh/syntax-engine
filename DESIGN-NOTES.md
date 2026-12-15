@@ -176,6 +176,24 @@ candidate filters and `findTreeCandidate`.
 **Also required.** The re-parsed node must end at `candidateEnd + delta`, and
 only the deepest candidate is attempted (see below).
 
+**Trivia and zero-width candidates are excluded.** A `TrailingTriva` candidate
+can shrink to zero width and "converge" without re-checking the token boundary
+it was attached to. Real case: removing the space in `ZWrite On` made
+`ZWriteOn` parse cleanly even though a full parse rejects it (`ZWrite` is
+followed by an identifier char). Trivia is not a semantic unit; skip it and
+let a real element (or the full parse) decide. Zero-width candidates are
+ambiguous targets for the same reason.
+
+**Convergence only starts from a complete parse.** The previous result must
+have consumed all of its text (`newOffset == lastText.length`); a partial or
+error tree has no trustworthy suffix to keep.
+
+**A failed parse clears the memo.** Failure entries cached at offsets outside
+the next edit survive it, so undoing the mistake kept failing against stale
+results. After a failed/partial full parse the persistent memo is dropped and
+rebuilt next time. Location: `spatial-index.ts` `IncrementalParser.parse`, and
+the C# mirror in `csharp-core.txt`.
+
 ## Convergence candidate selection
 
 **Context.** The convergence check re-parses invalidated nodes after an edit.

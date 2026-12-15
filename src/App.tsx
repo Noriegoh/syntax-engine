@@ -951,6 +951,9 @@ export default function App() {
       incrementalParserRef.current = new IncrementalParser(new ParserOptions(incrementalMode));
     } else {
       incrementalParserRef.current.options.mode = incrementalMode;
+      // Memo semantics differ per mode (Convergence clears it, None bypasses
+      // it), so a memo carried across a mode switch is out of sync.
+      incrementalParserRef.current.clear();
     }
   }, [incrementalMode]);
 
