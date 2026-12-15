@@ -82,10 +82,16 @@ tests to guard regressions.
 
 - [x] Benchmark suite (parse, incremental edit, error-heavy input):
       `benchmarks/csharp` (`dotnet run -c Release --project benchmarks/csharp`).
-- [ ] Profile hot paths (`GreenNode` cache, memo lookups, recovery scan).
-      No dotnet-trace/counters available - use targeted micro-benchmarks.
-- [ ] Optimize allocations in the recovery/backtracking paths (baseline:
-      ~250 KB per small parse, ~5.7 MB for 60 passes).
+- [x] Profile hot paths with `dotnet-trace` (installed as a global tool;
+      `dotnet-trace report <trace> topN` on a `dotnet-sampled-thread-time`
+      collection).
+- [x] First optimization pass: thread-local green node cache (was a global
+      lock - 31% of samples), nullable `ParseResult.RecoveredErrors` (no eager
+      list per element parse), lazily built recovery payloads, list-based
+      dedupe instead of a per-call HashSet. Full parse ~35-50% faster,
+      incremental edits ~50-60% faster, allocations down ~35%.
+- [ ] Next: pre-size `ParserContext.DfaCache` and loop result lists; revisit
+      `ApplyEdit` (full memo shift per edit).
 
 ## Phase 3 - CLI tooling
 

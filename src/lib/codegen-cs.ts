@@ -2058,7 +2058,7 @@ ${ruleBlocks}
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -2181,40 +2181,44 @@ ${factoryCases}
             }
         }
 
-        private static readonly Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>> _greenNodeCache = new Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>>();
-        private static readonly object _cacheLock = new object();
-        private static int _addedSincePrune = 0;
+        // Thread-local: parsing is typically per-thread and the lock on a shared
+        // cache dominated the profile. Sharing across threads only saves memory.
+        [ThreadStatic] private static Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>> _greenNodeCache;
+        [ThreadStatic] private static int _addedSincePrune;
 
         public static SyntaxGreenNode Create(NodeType type, NodeStructure structure, object value, int ruleId, int width)
         {
             GreenNodeKey<NodeType> key = new GreenNodeKey<NodeType>(type, structure, width, value);
             
-            lock (_cacheLock)
+            var cache = _greenNodeCache;
+            if (cache == null)
             {
-                if (_greenNodeCache.TryGetValue(key, out var weakRef))
-                {
-                    if (weakRef.TryGetTarget(out var cachedNode))
-                    {
-                        return cachedNode;
-                    }
-                }
-                var newNode = new SyntaxGreenNode(type, structure, value, ruleId, width);
-                _greenNodeCache[key] = new WeakReference<SyntaxGreenNode>(newNode);
-                
-                _addedSincePrune++;
-                if (_addedSincePrune > 5000)
-                {
-                    PruneCache();
-                    _addedSincePrune = 0;
-                }
-                return newNode;
+                cache = new Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>>();
+                _greenNodeCache = cache;
             }
+            if (cache.TryGetValue(key, out var weakRef))
+            {
+                if (weakRef.TryGetTarget(out var cachedNode))
+                {
+                    return cachedNode;
+                }
+            }
+            var newNode = new SyntaxGreenNode(type, structure, value, ruleId, width);
+            cache[key] = new WeakReference<SyntaxGreenNode>(newNode);
+            
+            _addedSincePrune++;
+            if (_addedSincePrune > 5000)
+            {
+                PruneCache(cache);
+                _addedSincePrune = 0;
+            }
+            return newNode;
         }
 
-        private static void PruneCache()
+        private static void PruneCache(Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>> cache)
         {
             var deadKeys = new List<GreenNodeKey<NodeType>>();
-            foreach (var kvp in _greenNodeCache)
+            foreach (var kvp in cache)
             {
                 if (!kvp.Value.TryGetTarget(out _))
                 {
@@ -2223,7 +2227,7 @@ ${factoryCases}
             }
             foreach (var k in deadKeys)
             {
-                _greenNodeCache.Remove(k);
+                cache.Remove(k);
             }
         }
 

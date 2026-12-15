@@ -503,23 +503,6 @@ namespace __NAMESPACE_NAME__
                 candidateRuleIds.Add(parser.RuleIdMapping.TryGetValue(uid, out var mappedId) ? mappedId : uid);
             }
 
-            List<ExpectedRule> expectedRules = new List<ExpectedRule>();
-            var expectedSeen = new HashSet<string>();
-            foreach (int uid in candidateUniqueIds)
-            {
-                if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
-                {
-                    foreach (var t in templates)
-                    {
-                        string key = $"{t.RuleId}|{t.Description}|{t.ElementName}";
-                        if (expectedSeen.Add(key))
-                        {
-                            expectedRules.Add(new ExpectedRule { RuleId = t.RuleId, Description = t.Description, ElementName = t.ElementName });
-                        }
-                    }
-                }
-            }
-
             if (shouldRecover && candidateRuleIds.Count > 0)
             {
                 var recoveryMemo = new SpatialCSTIndex();
@@ -614,6 +597,24 @@ namespace __NAMESPACE_NAME__
                 string msg = $"Syntax Error in {elementName}: {refinedErrorMsg}";
                 if (ctx != null)
                 {
+                    // Payload only: build it lazily so failed recovery scans pay nothing.
+                    var expectedRules = new List<ExpectedRule>();
+                    var expectedSeen = new List<string>();
+                    foreach (int uid in candidateUniqueIds)
+                    {
+                        if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
+                        {
+                            foreach (var t in templates)
+                            {
+                                string key = $"{t.RuleId}|{t.Description}|{t.ElementName}";
+                                if (!expectedSeen.Contains(key))
+                                {
+                                    expectedSeen.Add(key);
+                                    expectedRules.Add(new ExpectedRule { RuleId = t.RuleId, Description = t.Description, ElementName = t.ElementName });
+                                }
+                            }
+                        }
+                    }
                     ctx.RecoveredErrors.Add(new ParseError { Message = msg, Offset = failStartOffset, RecoveredOffset = recoveredOffset, ExpectedRules = expectedRules });
                 }
                 var errNode = createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset);
@@ -741,7 +742,9 @@ namespace __NAMESPACE_NAME__
         public int NewOffset { get; set; }
         public string Error { get; set; }
         public int RuleId { get; set; }
-        public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
+        // Null when the element parse produced no recovered errors: this is
+        // created for every element parse, so an eager empty list is pure garbage.
+        public List<ParseError> RecoveredErrors { get; set; }
         public int DependencyLimit { get; set; }
         private RedNode _redNodeCache = null;
         public RedNode Root
