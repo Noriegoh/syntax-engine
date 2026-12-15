@@ -27,7 +27,8 @@ conformance gates new targets.
       the C# tree. Fixed by folding the speculation wrapper's lead/trail trivia
       nodes into the returned node (zero-width trivia are skipped).
 - [ ] C# runtime conformance gaps found by the token-stream harness:
-      - `GrabPass` block fails to parse (input stops at the block start).
+      - `Category` block fails to parse in context (its inner loop stops at
+        the nested `SubShader` even though that parses when probed directly).
       - Invalid-token input does not recover: root returns no node, while the
         TS engine recovers and produces an error node.
 - [ ] Add C# runtime tests (incremental edits, error recovery, memo modes).

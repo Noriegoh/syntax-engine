@@ -1328,7 +1328,6 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
                 if (!choiceMatched_${ruleId})
                 {
                     ${spec.code.trim()}
-                    ${getRemoveErrorsExpr(baseErrorsVar)}
                     if (${spec.matchedName})
                     {
                         int branchErrorsCount_${sId} = ctx.RecoveredErrors.Count - ${baseErrorsVar};
@@ -1349,6 +1348,10 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
                             }
                             ${getRemoveErrorsExpr(baseErrorsVar, `branchErrorsCount_${sId}`)}
                         }
+                    }
+                    else
+                    {
+                        ${getRemoveErrorsExpr(baseErrorsVar)}
                     }
                 }`);
         });

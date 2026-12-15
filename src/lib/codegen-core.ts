@@ -302,31 +302,45 @@ function buildNFA(patternStr: string, flags: string = ""): NState {
       return { entry, exit };
     }
     if (node.type === 'Repetition') {
-      const body = toNFA(node.expression);
       const quant = node.quantifier || {};
-      const value = quant.value;
-      
+      // regexp-tree uses `kind` ('*', '+', '?', 'Range'); older shapes used `value`.
+      const kind = quant.kind ?? quant.value;
+
+      let from: number;
+      let to: number | undefined;
+      if (kind === '*') { from = 0; to = undefined; }
+      else if (kind === '+') { from = 1; to = undefined; }
+      else if (kind === '?') { from = 0; to = 1; }
+      else { from = quant.from ?? 0; to = quant.to; }
+
       const entry = createState();
       const exit = createState();
-      
-      if (value === '*') {
-        entry.epsilonTransitions.push(body.entry);
-        entry.epsilonTransitions.push(exit);
+
+      // Concatenate `from` required copies.
+      let cursor = entry;
+      for (let i = 0; i < from; i++) {
+        const body = toNFA(node.expression);
+        cursor.epsilonTransitions.push(body.entry);
+        cursor = body.exit;
+      }
+
+      if (to === undefined) {
+        // Unbounded: a star over one more copy.
+        const body = toNFA(node.expression);
+        cursor.epsilonTransitions.push(body.entry);
+        cursor.epsilonTransitions.push(exit);
         body.exit.epsilonTransitions.push(body.entry);
-        body.exit.epsilonTransitions.push(exit);
-      } else if (value === '+') {
-        entry.epsilonTransitions.push(body.entry);
-        body.exit.epsilonTransitions.push(body.entry);
-        body.exit.epsilonTransitions.push(exit);
-      } else if (value === '?') {
-        entry.epsilonTransitions.push(body.entry);
-        entry.epsilonTransitions.push(exit);
         body.exit.epsilonTransitions.push(exit);
       } else {
-        entry.epsilonTransitions.push(body.entry);
-        entry.epsilonTransitions.push(exit);
-        body.exit.epsilonTransitions.push(body.entry);
-        body.exit.epsilonTransitions.push(exit);
+        // Bounded: chain the remaining copies as optionals, each skippable to the exit.
+        for (let i = from; i < to; i++) {
+          const body = toNFA(node.expression);
+          cursor.epsilonTransitions.push(body.entry);
+          cursor.epsilonTransitions.push(exit);
+          body.exit.epsilonTransitions.push(exit);
+          cursor = body.exit;
+        }
+        cursor.epsilonTransitions.push(exit);
       }
       return { entry, exit };
     }
