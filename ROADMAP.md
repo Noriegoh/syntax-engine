@@ -22,6 +22,14 @@ conformance gates new targets.
 - [ ] Build a cross-language conformance harness: parse the same grammar and
       inputs with the TS engine and the generated C# parser, then compare
       tree shape, offsets and error message text.
+- [x] Fix known C#/TS tree divergence: a leading-trivia whitespace span was
+      consumed (counted in the parent width) but not emitted as a child node in
+      the C# tree. Fixed by folding the speculation wrapper's lead/trail trivia
+      nodes into the returned node (zero-width trivia are skipped).
+- [ ] C# runtime conformance gaps found by the token-stream harness:
+      - `GrabPass` block fails to parse (input stops at the block start).
+      - Invalid-token input does not recover: root returns no node, while the
+        TS engine recovers and produces an error node.
 - [ ] Add C# runtime tests (incremental edits, error recovery, memo modes).
 
 ### C# compile blockers (grouped by cause)

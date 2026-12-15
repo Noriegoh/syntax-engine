@@ -573,6 +573,7 @@ export interface CompiledDFATransitionConfig {
     targetId: number;
     ranges: { start: number; end: number }[];
     isFallback: boolean;
+    excluded: { start: number; end: number }[];
   }[];
 }
 
@@ -618,9 +619,25 @@ export function compileDFATransitions(regex: RegExp): {
       return aWidth - bWidth;
     });
 
+    // Complement of every transition range in this state: characters that must
+    // NOT be accepted by the fallback transition.
+    const covered: { start: number; end: number }[] = [];
+    for (const ranges of targetGroups.values()) covered.push(...ranges);
+    covered.sort((a, b) => a.start - b.start);
+    const excluded: { start: number; end: number }[] = [];
+    let cursor = 0;
+    for (const r of covered) {
+      if (r.start > cursor) excluded.push({ start: cursor, end: r.start - 1 });
+      cursor = Math.max(cursor, r.end + 1);
+    }
+    if (cursor <= 0x10FFFF) excluded.push({ start: cursor, end: 0x10FFFF });
+
     const targets = sortedTargets.map(([targetId, ranges], j) => {
-      const isFallback = (j === sortedTargets.length - 1 && ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0) > 30000);
-      return { targetId, ranges, isFallback };
+      // A fallback transition matches any char, so only use it when the excluded
+      // set is small enough to guard cheaply (or empty).
+      const width = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0);
+      const isFallback = j === sortedTargets.length - 1 && width > 30000 && excluded.length <= 16;
+      return { targetId, ranges, isFallback, excluded };
     });
 
     transitions.push({

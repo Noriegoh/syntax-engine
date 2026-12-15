@@ -86,19 +86,29 @@ export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleI
     const acceptingStatesCases = acceptingCases;
     
     const transitionCasesList: string[] = [];
+    // `c` is a char (16-bit), so code points above the BMP can never match.
+    const charRangeExpr = (r: { start: number; end: number }): string | null => {
+      if (r.start > 0xFFFF) return null;
+      const end = Math.min(r.end, 0xFFFF);
+      return r.start === end
+        ? `c == ${formatChar(r.start)}`
+        : `(c >= ${formatChar(r.start)} && c <= ${formatChar(end)})`;
+    };
     for (const trans of transitions) {
       const conditions: string[] = [];
       for (const t of trans.targets) {
         if (t.isFallback) {
-          conditions.push(`                    state = ${t.targetId}; break; // Fallback transition`);
+          const exclStr = t.excluded.map(charRangeExpr).filter(Boolean).join(' || ');
+          if (exclStr.length > 0) {
+            // Guarded fallback: still cheap, but never accepts excluded chars.
+            const ifKeyword = conditions.length === 0 ? 'if' : 'else if';
+            conditions.push(`                    ${ifKeyword} (!(${exclStr})) { state = ${t.targetId}; break; } // Guarded fallback`);
+          } else {
+            conditions.push(`                    else { state = ${t.targetId}; break; } // Fallback transition`);
+          }
         } else {
-          const rangeExprs = t.ranges.map(r => {
-            if (r.start === r.end) {
-              return `c == ${formatChar(r.start)}`;
-            } else {
-              return `(c >= ${formatChar(r.start)} && c <= ${formatChar(r.end)})`;
-            }
-          });
+          const rangeExprs = t.ranges.map(charRangeExpr).filter(Boolean);
+          if (rangeExprs.length === 0) continue;
           const condStr = rangeExprs.join(' || ');
           const ifKeyword = conditions.length === 0 ? 'if' : 'else if';
           conditions.push(`                    ${ifKeyword} (${condStr}) { state = ${t.targetId}; break; }`);
@@ -222,13 +232,14 @@ function compileSpeculativeMatch(
     const innerSpec = compileSpeculativeMatch(innerPattern, ruleId, innerSpecId, childElements, dfaMethodName, getOrCreateDfaMethod, getDfaId);
 
     let leadCode = "";
+    let leadSpec: any = null;
     if (SyntaxElement.defaultLeadingTrivia) {
       const leadId = nextSpecId();
       let leadDfaName;
       if (SyntaxElement.defaultLeadingTrivia instanceof RegExp) {
          leadDfaName = getOrCreateDfaMethod ? getOrCreateDfaMethod(SyntaxElement.defaultLeadingTrivia, 'Spec', ruleId) : undefined;
       }
-      const leadSpec = compileSpeculativeMatch(SyntaxElement.defaultLeadingTrivia, ruleId, leadId, childElements, leadDfaName, getOrCreateDfaMethod, getDfaId);
+      leadSpec = compileSpeculativeMatch(SyntaxElement.defaultLeadingTrivia, ruleId, leadId, childElements, leadDfaName, getOrCreateDfaMethod, getDfaId);
       leadCode = `
         ${leadSpec.code.trim()}
         if (${leadSpec.matchedName}) {
@@ -238,13 +249,14 @@ function compileSpeculativeMatch(
     }
 
     let trailCode = "";
+    let trailSpec: any = null;
     if (SyntaxElement.defaultTrailingTrivia) {
       const trailId = nextSpecId();
       let trailDfaName;
       if (SyntaxElement.defaultTrailingTrivia instanceof RegExp) {
          trailDfaName = getOrCreateDfaMethod ? getOrCreateDfaMethod(SyntaxElement.defaultTrailingTrivia, 'Spec', ruleId) : undefined;
       }
-      const trailSpec = compileSpeculativeMatch(SyntaxElement.defaultTrailingTrivia, ruleId, trailId, childElements, trailDfaName, getOrCreateDfaMethod, getDfaId);
+      trailSpec = compileSpeculativeMatch(SyntaxElement.defaultTrailingTrivia, ruleId, trailId, childElements, trailDfaName, getOrCreateDfaMethod, getDfaId);
       trailCode = `
         ${trailSpec.code.trim()}
         if (${trailSpec.matchedName}) {
@@ -254,6 +266,27 @@ function compileSpeculativeMatch(
     }
 
     let astCode = `GreenNode ${astVar} = ${innerSpec.parsedNodeName};`;
+    let astReassign = "";
+    if ((leadSpec || trailSpec) && innerPattern instanceof SyntaxElement) {
+      // The lead/trail trivia were consumed by this wrapper, so their nodes must be
+      // kept in the tree; dropping them leaves a parent width larger than its children.
+      // Zero-width trivia are skipped - the direct parse path does not record them either.
+      const elName = sanitize(innerPattern.name);
+      const parts: string[] = [];
+      const conditions: string[] = [];
+      if (leadSpec) {
+        const cond = `(${leadSpec.matchedName} && ${leadSpec.parsedNodeName} != null && ${leadSpec.parsedNodeName}.Width > 0)`;
+        conditions.push(cond);
+        parts.push(`(${cond} ? ${leadSpec.parsedNodeName} : null)`);
+      }
+      parts.push(innerSpec.parsedNodeName);
+      if (trailSpec) {
+        const cond = `(${trailSpec.matchedName} && ${trailSpec.parsedNodeName} != null && ${trailSpec.parsedNodeName}.Width > 0)`;
+        conditions.push(cond);
+        parts.push(`(${cond} ? ${trailSpec.parsedNodeName} : null)`);
+      }
+      astReassign = `if (${conditions.join(" || ")}) { ${astVar} = SyntaxGreenNode.Create(NodeType.${elName}, NodeStructure.Node, new List<GreenNode> { ${parts.join(", ")} }, ${ruleId}, ${offsetVar} - startOffset_${varId}); }`;
+    }
     code = `
       int startOffset_${varId} = currentOffset;
       ${leadCode}
@@ -266,6 +299,7 @@ function compileSpeculativeMatch(
           currentOffset = ${offsetVar};
           ${trailCode}
           ${offsetVar} = currentOffset;
+          ${astReassign}
           currentOffset = startOffset_${varId};
       } else {
           currentOffset = startOffset_${varId};
@@ -279,35 +313,35 @@ function compileSpeculativeMatch(
     if (isSimpleCaseInsensitiveRegex(pattern)) {
       const esc = escapeString(pattern.source);
       code = `
-                        bool ${mVar} = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, "${esc}", ${pattern.source.length}, true, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
+                        bool ${mVar} = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, "${esc}", ${pattern.source.length}, true, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
     } else {
       const fnName = dfaMethodName || (getOrCreateDfaMethod ? getOrCreateDfaMethod(pattern, 'Spec', ruleId) : `MatchDFA_Spec_${ruleId}`);
       const dfaId = getDfaId ? getDfaId(pattern) : 0;
       code = `
-                        bool ${mVar} = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${dfaId}, ${fnName}, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
+                        bool ${mVar} = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${dfaId}, ${fnName}, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
     }
   } else if (pattern != null && typeof pattern === 'object' && 'literal' in pattern && 'pattern' in pattern) {
     const fnName = dfaMethodName || (getOrCreateDfaMethod ? getOrCreateDfaMethod(pattern.pattern, 'Spec', ruleId) : `MatchDFA_Spec_${ruleId}`);
     const targetLiteral = escapeString(pattern.literal);
     const dfaId = getDfaId ? getDfaId(pattern.pattern) : 0;
     code = `
-                        bool ${mVar} = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${dfaId}, ${fnName}, "${targetLiteral}", false, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
+                        bool ${mVar} = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, ${dfaId}, ${fnName}, "${targetLiteral}", false, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
   } else if (typeof pattern === 'string') {
     const esc = escapeString(pattern);
     if (pattern.length === 1) {
       const charLit = esc === "\\\\" ? "\\\\" : esc.replace(/'/g, "\\'");
       code = `
-                        bool ${mVar} = SpeculativeMatchCharacter(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, '${charLit}', "${esc}", false, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
+                        bool ${mVar} = ParserExtensions.SpeculativeMatchCharacter(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, '${charLit}', "${esc}", false, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
     } else {
       code = `
-                        bool ${mVar} = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, "${esc}", ${pattern.length}, false, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
+                        bool ${mVar} = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, "${esc}", ${pattern.length}, false, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
     }
   } else {
     // SyntaxElement
     const cname = sanitize(pattern.name);
     childElements.add(cname);
     code = `
-                        bool ${mVar} = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, Parse${cname}, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
+                        bool ${mVar} = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, ${ruleId}, Parse${cname}, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode ${astVar}, out int ${offsetVar});`;
   }
   return { code, matchedName: mVar, parsedNodeName: astVar, newOffsetName: offsetVar, maxDepName: "localMaxOffset" };
 }
@@ -555,10 +589,9 @@ function generateNodeVisitorAndRewriter(visibleElements: SyntaxElement[], rootNa
 
   return `    public class SyntaxVisitor
     {
-        public virtual void Visit(SyntaxRedNode node)
+        public virtual void Visit(RedNode node)
         {
-            if (node == null) return;
-            node.Accept(this);
+            if (node is SyntaxRedNode syntaxNode) syntaxNode.Accept(this);
         }
 
         public virtual void VisitDefault(SyntaxRedNode node)
@@ -574,10 +607,10 @@ ${visitorMethods.join("\n\n")}
 
     public class SyntaxRewriter
     {
-        public virtual SyntaxRedNode Visit(SyntaxRedNode node)
+        public virtual SyntaxRedNode Visit(RedNode node)
         {
-            if (node == null) return null;
-            return node.Accept(this);
+            if (node is SyntaxRedNode syntaxNode) return syntaxNode.Accept(this);
+            return null;
         }
 
         public virtual SyntaxRedNode VisitDefault(SyntaxRedNode node)
@@ -612,8 +645,8 @@ ${visitorMethods.join("\n\n")}
             if (anyChanged)
             {
                 int totalWidth = newChildren.Sum(c => c?.Width ?? 0);
-                var newGreen = SyntaxGreenNode.Create(${rootName}.GetNodeType(${'node'}), node.Structure, newChildren, node.RuleId, totalWidth);
-                return SyntaxRedNode.CreateRedNode(newGreen, null, 0);
+                var newGreen = SyntaxGreenNode.Create(${rootName}Parser.GetNodeType(node.Green), node.Green.Structure, newChildren, node.RuleId, totalWidth);
+                return (SyntaxRedNode)newGreen.CreateRedNode(null, 0);
             }
             return node;
         }
@@ -775,7 +808,7 @@ ${enumsCode}${visibleElements.map(el => {
 
     return `    public class ${elName}Node : SyntaxRedNode
     {
-        public ${elName}Node(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ${elName}Node(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
 ${propertiesStr}${enumHelper}
@@ -816,14 +849,16 @@ export class CSharpCodeGenerator extends BaseCodeGenerator {
       .trim()
       .replace(/\s*\}\s*$/, ''); // remove namespace ending bracket
 
-    return `${coreCode}
+    // C# requires every using before any namespace member, so emit one
+    // deduplicated block at the top instead of a second block between namespaces.
+    const coreUsings = coreCode.match(/^using .+;$/gm) || [];
+    const extraUsings = ['using System.Text.RegularExpressions;', 'using SyntaxEngine.Core;'];
+    const allUsings = Array.from(new Set([...coreUsings, ...extraUsings]));
+    const coreWithoutUsings = coreCode.replace(/^using .+;\s*$/gm, '');
 
-using System;
-using System.Collections.Generic;
-using System.Text.RegularExpressions;
-using System.Linq;
-using System.Runtime.CompilerServices;
-using SyntaxEngine.Core;
+    return `${allUsings.join("\n")}
+
+${coreWithoutUsings}
 
 namespace ${this.namespaceName}
 {
@@ -1733,7 +1768,7 @@ ${choiceChecks.join("\n")}
         } else if (typeof SyntaxElement.defaultLeadingTrivia === 'string') {
           const escTrivia = escapeString(SyntaxElement.defaultLeadingTrivia);
           triviaSkipCode = `
-                if (ctx.MatchLiteral(text, scanOffset_${ruleId}, ${escTrivia}, ${SyntaxElement.defaultLeadingTrivia.length})) scanOffset_${ruleId} += ${SyntaxElement.defaultLeadingTrivia.length};`;
+                if (ParserExtensions.MatchLiteral(text, scanOffset_${ruleId}, ${escTrivia}, ${SyntaxElement.defaultLeadingTrivia.length})) scanOffset_${ruleId} += ${SyntaxElement.defaultLeadingTrivia.length};`;
         }
 
         return `
@@ -1844,7 +1879,7 @@ ${choiceChecks.join("\n")}
           const escTrivia = escapeString(SyntaxElement.defaultLeadingTrivia);
           triviaSkipCode = `
                 const string litTrivia_${ruleId} = "${escTrivia}";
-                if (ctx.MatchLiteral(text, scanOffset_${ruleId}, litTrivia_${ruleId}, ${SyntaxElement.defaultLeadingTrivia.length}))
+                if (ParserExtensions.MatchLiteral(text, scanOffset_${ruleId}, litTrivia_${ruleId}, ${SyntaxElement.defaultLeadingTrivia.length}))
                 {
                     scanOffset_${ruleId} += ${SyntaxElement.defaultLeadingTrivia.length};
                 }`;
@@ -2040,10 +2075,10 @@ ${ruleBlocks}
       ruleCasesList.push(`                case ${rule.id}: return Parse${sanitize(rule.value.name)}(text, offset, memo, ctx);`);
     } else if (rule.type === 'literal') {
       const lit = escapeString(rule.value);
-      ruleCasesList.push(`                case ${rule.id}: if (ctx.MatchLiteral(text, offset, "${lit}", ${rule.value.length}, false)) return new ParseResult { Success = true, NewOffset = offset + ${rule.value.length} }; return null;`);
+      ruleCasesList.push(`                case ${rule.id}: if (ParserExtensions.MatchLiteral(text, offset, "${lit}", ${rule.value.length}, false)) return new ParseResult { Success = true, NewOffset = offset + ${rule.value.length} }; return null;`);
     } else if (rule.type === 'caseInsensitiveLiteral') {
       const lit = escapeString(rule.value.source);
-      ruleCasesList.push(`                case ${rule.id}: if (ctx.MatchLiteral(text, offset, "${lit}", ${rule.value.source.length}, true)) return new ParseResult { Success = true, NewOffset = offset + ${rule.value.source.length} }; return null;`);
+      ruleCasesList.push(`                case ${rule.id}: if (ParserExtensions.MatchLiteral(text, offset, "${lit}", ${rule.value.source.length}, true)) return new ParseResult { Success = true, NewOffset = offset + ${rule.value.source.length} }; return null;`);
     } else if (rule.type === 'regex') {
       const dfaMethodName = getOrCreateDfaMethod(rule.value, 'Rule', rule.id);
       ruleCasesList.push(`                case ${rule.id}: if (${dfaMethodName}(text, offset, out string mval_${rule.id})) return new ParseResult { Success = true, NewOffset = offset + mval_${rule.id}.Length }; return null;`);
@@ -2071,33 +2106,39 @@ namespace ${namespaceName}
 
     public abstract class SyntaxRedNode : RedNode
     {
-      public SyntaxRedNode(GreenNode green, SyntaxRedNode parent, int offset)
+      public SyntaxRedNode(GreenNode green, RedNode parent, int offset)
         : base (green, parent, offset) {  }
       
       public abstract void Accept(SyntaxVisitor visitor);
       public abstract SyntaxRedNode Accept(SyntaxRewriter rewriter);
     }
 
+    public class GenericSyntaxRedNode : SyntaxRedNode
+    {
+        public GenericSyntaxRedNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset) { }
+
+        public override void Accept(SyntaxVisitor visitor) => visitor.VisitDefault(this);
+        public override SyntaxRedNode Accept(SyntaxRewriter rewriter) => rewriter.VisitDefault(this);
+    }
+
     public class SyntaxGreenNode : GreenNode<NodeType>
     {
         public SyntaxGreenNode(NodeType type, NodeStructure structure, object value, int ruleId, int width)
-            : base(value, ruleId, width)
+            : base(value, ruleId, width, type, structure)
         {
-            _type = type;
-            _structure = structure;
         }
 
         public override GreenNode CreateWith(NodeStructure structure, object value, int width)
         {
-            return Create(_type, structure, value, RuleId, width);
+            return Create(Type, structure, value, RuleId, width);
         }
 
         public override RedNode CreateRedNode(RedNode parent, int offset)
         {
-            switch (_type)
+            switch (Type)
             {
 ${factoryCases}
-                default: return new SyntaxRedNode(this, parent, offset);
+                default: return new GenericSyntaxRedNode(this, parent, offset);
             }
         }
 
@@ -2273,7 +2314,7 @@ ${ruleExpectationsMapping}
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
 
         public static NodeType GetNodeType(RedNode node)
-          => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
+          => node?.Green is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
 
 ${combinedRegexes.join("\n")}
         public ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
