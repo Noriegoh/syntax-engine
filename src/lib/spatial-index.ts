@@ -245,15 +245,16 @@ function getElementByName(name: string): SyntaxElement | undefined {
 }
 
 /**
- * Walks the parse tree along the path containing `targetOffset` and returns the
- * deepest node that maps to a registered SyntaxElement, so it can be re-parsed.
+ * Walks the parse tree along the path containing the edited span and returns the
+ * deepest node that maps to a registered SyntaxElement and fully contains that
+ * span, so it can be re-parsed.
  */
-function findTreeCandidate(root: GreenNode, targetOffset: number): { element: SyntaxElement; start: number; end: number } | null {
+function findTreeCandidate(root: GreenNode, editStart: number, editEnd: number): { element: SyntaxElement; start: number; end: number } | null {
   const path: { node: GreenNode; start: number }[] = [];
   let current: GreenNode | null = root;
   let currentOffset = 0;
 
-  while (current && targetOffset >= currentOffset && targetOffset <= currentOffset + current.width) {
+  while (current && editStart >= currentOffset && editStart <= currentOffset + current.width) {
     path.push({ node: current, start: currentOffset });
     let next: GreenNode | null = null;
     let nextOffset = currentOffset;
@@ -262,7 +263,7 @@ function findTreeCandidate(root: GreenNode, targetOffset: number): { element: Sy
       let childOffset = currentOffset;
       for (const child of value) {
         if (child instanceof GreenNode) {
-          if (targetOffset >= childOffset && targetOffset <= childOffset + child.width) {
+          if (editStart >= childOffset && editStart <= childOffset + child.width) {
             next = child;
             nextOffset = childOffset;
             break;
@@ -282,6 +283,9 @@ function findTreeCandidate(root: GreenNode, targetOffset: number): { element: Sy
     // Zero-width nodes (e.g. trivia) are ambiguous targets for replacement, so
     // require a non-empty span and let the enclosing element be re-parsed instead.
     if (node.width <= 0) continue;
+    // The node must fully contain the edited span, or the untouched suffix
+    // would start inside changed text.
+    if (start > editStart || start + node.width < editEnd) continue;
     // GreenNode's cache key omits ruleId, so node.ruleId may belong to a structurally
     // identical node created earlier; the node type is the element's stable name.
     const element = getElementByName(node.type);
@@ -487,14 +491,20 @@ export class IncrementalParser {
     // Only perform convergence check in Convergence or Both modes
     const performConvergenceCheck = this.options.mode === IncrementalMode.Convergence || this.options.mode === IncrementalMode.Both;
     if (performConvergenceCheck && this.lastResult && this.lastResult.ast) {
-      let editOffset = 0;
+      // Span of the changed text. A patch is only sound when the re-parsed node
+      // fully contains it: otherwise the untouched suffix starts inside (or right
+      // at) changed text and its old tree cannot be trusted.
+      let editStart = 0;
+      let editEnd = 0;
       let delta = 0;
       if (edits && edits.length > 0) {
-        editOffset = edits[0].editOffset;
+        editStart = Math.min(...edits.map(e => e.editOffset));
+        editEnd = Math.max(...edits.map(e => e.editOffset + e.removedLength));
         delta = edits.reduce((acc, e) => acc + e.insertedText.length - e.removedLength, 0);
       } else {
         const diff = findDiff(this.lastText, newText);
-        editOffset = diff.editOffset;
+        editStart = diff.editOffset;
+        editEnd = diff.editOffset + diff.removedLength;
         delta = diff.insertedText.length - diff.removedLength;
       }
 
@@ -506,7 +516,7 @@ export class IncrementalParser {
         const candidates = this.memo.lastDiscardedNodes.filter(node => {
           const el = getElementById(node.ruleId);
           if (!el) return false;
-          return node.start <= editOffset && node.dependencyLimit >= editOffset;
+          return node.start <= editStart && node.end >= editEnd;
         });
 
         // Sort candidates: deepest first (smallest width)
@@ -521,7 +531,7 @@ export class IncrementalParser {
         }
       } else {
         const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
-        candidate = findTreeCandidate(oldRoot, editOffset);
+        candidate = findTreeCandidate(oldRoot, editStart, editEnd);
       }
 
       if (candidate) {

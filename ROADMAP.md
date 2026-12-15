@@ -60,9 +60,10 @@ conformance gates new targets.
 
 ## Phase 1 - Engine correctness and robustness
 
-- [ ] Automate the incremental invariant: after random edits, incremental
+- [x] Automate the incremental invariant: after random edits, incremental
       results must equal a fresh parse (shape, offsets, error text).
-- [ ] Fuzz harness over the default grammar (random edit scripts).
+      `fuzz_incremental.ts` (`npm run test:fuzz`) checks all three memo modes.
+- [x] Fuzz harness over the default grammar (random edit scripts).
 - [ ] Finish error-recovery parity between TS and C# payloads.
 - [ ] Document invariants as they are discovered (see `AGENTS.md`).
 

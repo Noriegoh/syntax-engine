@@ -2066,10 +2066,9 @@ ${ruleBlocks}
   }).join("\n\n");
   const combinedRegexes = Array.from(new Set([...regexFields, ...speculativeRegexes]));
 
-  const ELEMENT_CASE_BASE = 1000000;
   const ruleCasesList = elements.map(el => {
     const elName = sanitize(el.name);
-    return `                case ${ELEMENT_CASE_BASE + el.id}: return Parse${elName}(text, offset, memo, ctx);`;
+    return `                case RuleIdSpace.ElementCaseBase + ${el.id}: return Parse${elName}(text, offset, memo, ctx);`;
   });
   const seenRuleCaseIds = new Set<number>();
   for (const rule of rules) {
@@ -2349,9 +2348,6 @@ ${ruleExpectationsMapping}
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
         Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
-
-        public const int ElementCaseBase = ${ELEMENT_CASE_BASE};
-        int IParserRunner.ElementCaseBase => ElementCaseBase;
 
         public static NodeType GetNodeType(GreenNode node)
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;

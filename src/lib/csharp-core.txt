@@ -1101,15 +1101,18 @@ namespace __NAMESPACE_NAME__
         public bool IsRecoveringSkip { get; set; } = false;
         public Dictionary<long, string> DfaCache { get; } = new Dictionary<long, string>();
     }
+    // Element rules are keyed in their own space in the ParseRule switch so
+    // element ids never collide with rule ids (they are independent counters).
+    public static class RuleIdSpace
+    {
+        public const int ElementCaseBase = 1000000;
+    }
     public interface IParserRunner
     {
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
         Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations { get; }
-        // Element rules are keyed in their own space in the ParseRule switch so
-        // element ids never collide with rule ids.
-        int ElementCaseBase { get; }
         
         ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
         ParseResult ParseRule(int ruleId, ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
@@ -1180,7 +1183,7 @@ namespace __NAMESPACE_NAME__
                     // failure, which costs more than the fallback full parse below.
                     var candidateNode = candidates[0];
                     var candidateCtx = new ParserContext();
-                    var result = parser.ParseRule(parser.ElementCaseBase + candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
+                    var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
                     if (result != null && result.Success && result.Error == null)
                     {
                         if (result.NewOffset == candidateNode.End + delta)

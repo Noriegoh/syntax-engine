@@ -41,11 +41,12 @@ mean either an element or a rule - one of them silently lost its case, and a
 `}` EndScope rule dispatched to `ParseUsePass`, making it useless as a sync
 point.
 
-**Chosen.** Keys for element cases are offset by `ElementCaseBase` (1,000,000)
-in both the emitter and the convergence call site; rule cases keep raw ids.
+**Chosen.** Keys for element cases are offset by
+`RuleIdSpace.ElementCaseBase` (a constant in `csharp-core.txt`, 1,000,000) in
+both the emitter and the convergence call site; rule cases keep raw ids.
 Rule cases are deduplicated by id with a separate set. Location:
-`codegen-cs.ts` (`ruleCasesList`), `csharp-core.txt`
-(`IParserRunner.ElementCaseBase`, convergence check).
+`codegen-cs.ts` (`ruleCasesList`), `csharp-core.txt` (`RuleIdSpace`,
+convergence check).
 
 **Alternative.** Two separate switches (one for elements, one for rules) - more
 generated code, but no magic constant. If the id range ever approaches the
@@ -134,6 +135,22 @@ parses, because nodes are memoized and shifted across edits.
      C# mirrors through the `RuleExpectations` table.
 3. *Replay recorded expectations on memo hits.* Faithful but needs expectation
    data stored per memo entry - much more memory and complexity.
+
+## Convergence patch soundness
+
+**Context.** After an edit, the convergence check re-parses one invalidated node
+and, if it ends at the expected offset, splices it into the old tree and trusts
+the untouched suffix.
+
+**Invariant.** The candidate must fully contain the edited span
+(`start <= editStart && end >= editEnd`). A node that merely *ends at* the edit
+offset can re-parse to the same width while the suffix now starts in changed
+text - the patch then silently drops characters. The fuzz harness
+(`fuzz_incremental.ts`) found exactly this case. Location: `spatial-index.ts`
+candidate filters and `findTreeCandidate`.
+
+**Also required.** The re-parsed node must end at `candidateEnd + delta`, and
+only the deepest candidate is attempted (see below).
 
 ## Convergence candidate selection
 
