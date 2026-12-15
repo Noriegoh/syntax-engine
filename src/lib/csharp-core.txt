@@ -525,11 +525,13 @@ namespace __NAMESPACE_NAME__
                 }
                 candidateCtx.IsRecoveringSkip = true;
 
+                int maxScanDep = failStartOffset;
                 for (int i = failStartOffset; i <= text.Length; i++)
                 {
                     foreach (int candId in candidateRuleIds)
                     {
                         var res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
+                        if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
                         if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.Length))
                         {
                             recoveredOffset = i;
@@ -539,6 +541,7 @@ namespace __NAMESPACE_NAME__
                     }
                     if (recoveredOffset != -1) break;
                 }
+                localMaxOffset = Math.Max(localMaxOffset, recoveredOffset != -1 ? maxScanDep : text.Length);
             }
 
             if (recoveredOffset != -1)
@@ -1034,6 +1037,32 @@ namespace __NAMESPACE_NAME__
             TotalNodes = 0;
             LastDiscardedNodes.Clear();
         }
+        public void EvictTainted()
+        {
+            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
+            int nextTotalNodes = 0;
+            foreach (var kvp in NodesByOffset)
+            {
+                foreach (var ruleKvp in kvp.Value)
+                {
+                    var node = ruleKvp.Value;
+                    var res = node.Result;
+                    if (res == null || !res.Success || res.Error != null || (res.RecoveredErrors != null && res.RecoveredErrors.Count > 0))
+                    {
+                        continue;
+                    }
+                    if (!nextNodesByOffset.TryGetValue(kvp.Key, out var rMap))
+                    {
+                        rMap = new Dictionary<int, CSTNode>();
+                        nextNodesByOffset[kvp.Key] = rMap;
+                    }
+                    rMap[ruleKvp.Key] = node;
+                    nextTotalNodes++;
+                }
+            }
+            NodesByOffset = nextNodesByOffset;
+            TotalNodes = nextTotalNodes;
+        }
         public void ApplyEdit(int editOffset, int removedLength, int delta)
         {
             var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
@@ -1192,23 +1221,36 @@ namespace __NAMESPACE_NAME__
                 var res = parser.Parse(newText, 0, _memo, context);
                 _lastText = newText;
                 _lastResult = res;
+                if (res == null || !res.Success || res.Error != null || res.Node == null || res.NewOffset < newText.Length || (res.RecoveredErrors != null && res.RecoveredErrors.Count > 0))
+                {
+                    _failedParseEnd = res?.NewOffset ?? 0;
+                }
+                else
+                {
+                    _failedParseEnd = -1;
+                }
                 return _lastResult;
             }
             
             // Capture completeness before ApplyEdit updates _lastText.
-            bool lastParseComplete = _lastResult != null && _lastResult.NewOffset == _lastText.Length;
-
-            // Entries in the failed tail were explored against broken text and
-            // survive edits that do not overlap them. An edit at or before the
-            // failure point can repair that tail, so drop the memo then; an edit
-            // after it cannot affect the failure, so the prefix stays cached.
-            if (_failedParseEnd >= 0 && editOffset <= _failedParseEnd)
-            {
-                _memo.Clear();
-            }
+            bool lastParseComplete = _lastResult != null &&
+                _lastResult.Success &&
+                _lastResult.Error == null &&
+                (_lastResult.RecoveredErrors == null || _lastResult.RecoveredErrors.Count == 0) &&
+                _lastResult.NewOffset == _lastText.Length;
 
             ApplyEdit(editOffset, removedLength, insertedLength, newText);
             int delta = insertedLength - removedLength;
+
+            // Entries in the failed tail (or produced via recovery/failure) can under-report
+            // DependencyLimit or encode context-dependent truncation, and survive edits that
+            // do not overlap them. An edit at or before the failure point can repair that
+            // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+            // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+            if (_failedParseEnd >= 0 && editOffset <= _failedParseEnd)
+            {
+                _memo.EvictTainted();
+            }
 
             // --- CONVERGENCE CHECK START ---
             // Only converge from a complete previous parse: a partial/error tree
@@ -1243,7 +1285,7 @@ namespace __NAMESPACE_NAME__
                     // nothing without re-checking the token boundary it was
                     // attached to (removing the space in "ZWrite On" made
                     // "ZWriteOn" parse cleanly).
-                    if (result != null && result.Success && result.Error == null && result.NewOffset > candidateNode.Start)
+                    if (result != null && result.Success && result.Error == null && (result.RecoveredErrors == null || result.RecoveredErrors.Count == 0) && result.NewOffset > candidateNode.Start)
                     {
                         if (result.NewOffset == candidateNode.End + delta)
                         {
@@ -1294,7 +1336,7 @@ namespace __NAMESPACE_NAME__
             _lastResult = nextRes;
             // Remember where the parse stopped: an edit at or before this point
             // drops the memo (see above), an edit after it keeps the prefix.
-            if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.Length)
+            if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.Length || (nextRes.RecoveredErrors != null && nextRes.RecoveredErrors.Count > 0))
             {
                 _failedParseEnd = nextRes?.NewOffset ?? 0;
             }

@@ -2,6 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using SyntaxEngine.Core;
+
+
+
+
+
 namespace SyntaxEngine.Core
 {
     public interface ITextDocument
@@ -153,17 +160,20 @@ namespace SyntaxEngine.Core
             if (panicked) return true;
 
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -203,17 +213,20 @@ namespace SyntaxEngine.Core
             if (panicked) return true;
 
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -333,17 +346,20 @@ namespace SyntaxEngine.Core
             out int newOffset)
         {
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -375,17 +391,20 @@ namespace SyntaxEngine.Core
             out int newOffset)
         {
             long cacheKey = ((long)currentOffset << 32) | (uint)dfaId;
-            if (!ctx.DfaCache.TryGetValue(cacheKey, out var mval))
+            bool useDfaCache = ctx.Options.EnableDfaCache;
+            string mval;
+            if (useDfaCache && ctx.DfaCache.TryGetValue(cacheKey, out mval))
             {
-                if (matcher(text, currentOffset, out mval))
-                {
-                    ctx.DfaCache[cacheKey] = mval;
-                }
-                else
-                {
-                    mval = null;
-                    ctx.DfaCache[cacheKey] = null;
-                }
+                // cached
+            }
+            else if (matcher(text, currentOffset, out mval))
+            {
+                if (useDfaCache) ctx.DfaCache[cacheKey] = mval;
+            }
+            else
+            {
+                mval = null;
+                if (useDfaCache) ctx.DfaCache[cacheKey] = null;
             }
 
             if (mval != null)
@@ -449,7 +468,7 @@ namespace SyntaxEngine.Core
         )
         {
             failResult = null;
-            if (ctx != null && ctx.IsRecoveringSkip)
+            if (ctx != null && (ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery))
             {
                 failResult = new ParseResult
                 {
@@ -466,12 +485,15 @@ namespace SyntaxEngine.Core
 
             int recoveredOffset = -1;
             int recoveredRuleId = -1;
-            List<int> candidateUniqueIds = new List<int> { uniqueId };
-            if (parser.RuleNextSiblings.TryGetValue(uniqueId, out var sibs) && sibs != null)
+            // Sibling arrays never contain the rule itself, so no dedupe is needed
+            // for the initial fill; later stack-derived additions do overlap.
+            parser.RuleNextSiblings.TryGetValue(uniqueId, out var sibs);
+            List<int> candidateUniqueIds = new List<int>((sibs?.Length ?? 0) + 1) { uniqueId };
+            if (sibs != null)
             {
                 foreach (int sibId in sibs)
                 {
-                    if (!candidateUniqueIds.Contains(sibId)) candidateUniqueIds.Add(sibId);
+                    candidateUniqueIds.Add(sibId);
                 }
             }
             if (shouldRecover && ctx != null && ctx.ActiveRuleStack != null)
@@ -493,20 +515,11 @@ namespace SyntaxEngine.Core
                 }
             }
 
-            List<int> candidateRuleIds = new List<int>();
+            // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+            List<int> candidateRuleIds = new List<int>(candidateUniqueIds.Count);
             foreach (int uid in candidateUniqueIds)
             {
-                int rid = parser.RuleIdMapping.TryGetValue(uid, out var mappedId) ? mappedId : uid;
-                if (!candidateRuleIds.Contains(rid))
-                {
-                    candidateRuleIds.Add(rid);
-                }
-            }
-
-            List<ExpectedRule> expectedRules = new List<ExpectedRule>();
-            foreach (int candId in candidateRuleIds)
-            {
-                expectedRules.Add(new ExpectedRule { RuleId = candId, Description = "Rule " + candId });
+                candidateRuleIds.Add(parser.RuleIdMapping.TryGetValue(uid, out var mappedId) ? mappedId : uid);
             }
 
             if (shouldRecover && candidateRuleIds.Count > 0)
@@ -519,11 +532,13 @@ namespace SyntaxEngine.Core
                 }
                 candidateCtx.IsRecoveringSkip = true;
 
+                int maxScanDep = failStartOffset;
                 for (int i = failStartOffset; i <= text.Length; i++)
                 {
                     foreach (int candId in candidateRuleIds)
                     {
                         var res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
+                        if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
                         if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.Length))
                         {
                             recoveredOffset = i;
@@ -533,16 +548,99 @@ namespace SyntaxEngine.Core
                     }
                     if (recoveredOffset != -1) break;
                 }
+                localMaxOffset = Math.Max(localMaxOffset, recoveredOffset != -1 ? maxScanDep : text.Length);
             }
 
             if (recoveredOffset != -1)
             {
                 int len = recoveredOffset - failStartOffset;
-                string skipped = text.GetText(failStartOffset, len).ToString();
-                string snippet = skipped.Length > 25 ? skipped.Substring(0, 22) + "..." : skipped;
-                string msg = $"Syntax Error in parser: {errorMsg} at offset {failStartOffset}. Skipped \\\"{snippet}\\\" to sync.";
+
+                // Refine only from the failed rule and its statically known next siblings.
+                // Accumulated expected-path state depends on exploration history, which
+                // would make the message differ between parses of the same text.
+                parser.RuleNextSiblings.TryGetValue(uniqueId, out var msgSibs);
+                var msgRuleIds = new List<int>((msgSibs?.Length ?? 0) + 1) { uniqueId };
+                if (msgSibs != null)
+                {
+                    msgRuleIds.AddRange(msgSibs);
+                }
+                var msgDescriptions = new List<string>(msgRuleIds.Count);
+                foreach (int uid in msgRuleIds)
+                {
+                    if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
+                    {
+                        foreach (var t in templates)
+                        {
+                            if (!string.IsNullOrEmpty(t.Description) && !msgDescriptions.Contains(t.Description))
+                            {
+                                msgDescriptions.Add(t.Description);
+                            }
+                        }
+                    }
+                }
+
+                string elementName = "parser";
+                if (parser.RuleExpectations.TryGetValue(uniqueId, out var ownTemplates) && ownTemplates != null && ownTemplates.Length > 0 && !string.IsNullOrEmpty(ownTemplates[0].ElementName))
+                {
+                    elementName = ownTemplates[0].ElementName;
+                }
+
+                string unexpected;
+                if (recoveredOffset > failStartOffset)
+                {
+                    unexpected = text.GetText(failStartOffset, len).ToString().Trim();
+                }
+                else
+                {
+                    // Look ahead only as far as the next token instead of materializing
+                    // the whole remaining document.
+                    int scan = failStartOffset;
+                    while (scan < text.Length && char.IsWhiteSpace(text[scan])) scan++;
+                    int tokenStart = scan;
+                    while (scan < text.Length && !char.IsWhiteSpace(text[scan])) scan++;
+                    unexpected = scan > tokenStart ? text.GetText(tokenStart, scan - tokenStart).ToString() : "EOF";
+                }
+
+                string refinedErrorMsg = errorMsg;
+                if (msgDescriptions.Count > 1)
+                {
+                    refinedErrorMsg = $"Expected one of: {string.Join(", ", msgDescriptions)}, got '{unexpected}'";
+                }
+                else if (msgDescriptions.Count == 1)
+                {
+                    string expectedDesc = msgDescriptions[0];
+                    string prefix = expectedDesc.ToLowerInvariant().StartsWith("expected") ? "" : "Expected ";
+                    refinedErrorMsg = $"{prefix}{expectedDesc}, got '{unexpected}'";
+                }
+
+                // No absolute offsets in the node text: shared nodes are shifted on later
+                // edits but their embedded message cannot be, so offsets would go stale.
+                // The error node's position/width and the ParseError fields encode them.
+                string msg = $"Syntax Error in {elementName}: {refinedErrorMsg}";
                 if (ctx != null)
                 {
+                    // Payload only: build it lazily so failed recovery scans pay nothing.
+                    List<ExpectedRule> expectedRules = null;
+                    if (ctx.Options.PopulateExpectedRules)
+                    {
+                        expectedRules = new List<ExpectedRule>();
+                        var expectedSeen = new List<string>();
+                        foreach (int uid in candidateUniqueIds)
+                        {
+                            if (parser.RuleExpectations.TryGetValue(uid, out var templates) && templates != null)
+                            {
+                                foreach (var t in templates)
+                                {
+                                    string key = $"{t.RuleId}|{t.Description}|{t.ElementName}";
+                                    if (!expectedSeen.Contains(key))
+                                    {
+                                        expectedSeen.Add(key);
+                                        expectedRules.Add(new ExpectedRule { RuleId = t.RuleId, Description = t.Description, ElementName = t.ElementName });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ctx.RecoveredErrors.Add(new ParseError { Message = msg, Offset = failStartOffset, RecoveredOffset = recoveredOffset, ExpectedRules = expectedRules });
                 }
                 var errNode = createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset);
@@ -561,7 +659,10 @@ namespace SyntaxEngine.Core
                 }
                 
                 currentOffsetRef = recoveredOffset;
-                panicked = true;
+                // Continue with the remaining rules of the element at the recovered
+                // offset instead of skipping them. The rule sequence is finite, so
+                // this always terminates.
+                panicked = false;
                 return true;
             }
 
@@ -642,7 +743,13 @@ namespace SyntaxEngine.Core
     public class ExpectedRule
     {
         public int RuleId { get; set; }
-        public string RuleType { get; set; }
+        public string Description { get; set; }
+        public string ElementName { get; set; }
+    }
+
+    public class ExpectedRuleTemplate
+    {
+        public int RuleId { get; set; }
         public string Description { get; set; }
         public string ElementName { get; set; }
     }
@@ -661,7 +768,9 @@ namespace SyntaxEngine.Core
         public int NewOffset { get; set; }
         public string Error { get; set; }
         public int RuleId { get; set; }
-        public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
+        // Null when the element parse produced no recovered errors: this is
+        // created for every element parse, so an eager empty list is pure garbage.
+        public List<ParseError> RecoveredErrors { get; set; }
         public int DependencyLimit { get; set; }
         private RedNode _redNodeCache = null;
         public RedNode Root
@@ -935,6 +1044,32 @@ namespace SyntaxEngine.Core
             TotalNodes = 0;
             LastDiscardedNodes.Clear();
         }
+        public void EvictTainted()
+        {
+            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
+            int nextTotalNodes = 0;
+            foreach (var kvp in NodesByOffset)
+            {
+                foreach (var ruleKvp in kvp.Value)
+                {
+                    var node = ruleKvp.Value;
+                    var res = node.Result;
+                    if (res == null || !res.Success || res.Error != null || (res.RecoveredErrors != null && res.RecoveredErrors.Count > 0))
+                    {
+                        continue;
+                    }
+                    if (!nextNodesByOffset.TryGetValue(kvp.Key, out var rMap))
+                    {
+                        rMap = new Dictionary<int, CSTNode>();
+                        nextNodesByOffset[kvp.Key] = rMap;
+                    }
+                    rMap[ruleKvp.Key] = node;
+                    nextTotalNodes++;
+                }
+            }
+            NodesByOffset = nextNodesByOffset;
+            TotalNodes = nextTotalNodes;
+        }
         public void ApplyEdit(int editOffset, int removedLength, int delta)
         {
             var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
@@ -1013,19 +1148,36 @@ namespace SyntaxEngine.Core
             LastDiscardedNodes = discarded;
         }
     }
+    public class ParserOptions
+    {
+        /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
+        public bool EnableRecovery { get; set; } = true;
+        /// <summary>Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).</summary>
+        public bool PopulateExpectedRules { get; set; } = true;
+        /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
+        public bool EnableDfaCache { get; set; } = true;
+    }
     public class ParserContext
     {
+        public ParserOptions Options { get; set; } = new ParserOptions();
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
         public bool IsRecoveringSkip { get; set; } = false;
         public Dictionary<long, string> DfaCache { get; } = new Dictionary<long, string>();
     }
+    // Element rules are keyed in their own space in the ParseRule switch so
+    // element ids never collide with rule ids (they are independent counters).
+    public static class RuleIdSpace
+    {
+        public const int ElementCaseBase = 1000000;
+    }
     public interface IParserRunner
     {
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
+        Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations { get; }
         
         ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
         ParseResult ParseRule(int ruleId, ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
@@ -1037,6 +1189,8 @@ namespace SyntaxEngine.Core
         private ITextDocument _lastText = null;
         private SpatialCSTIndex _memo = new SpatialCSTIndex();
         private ParseResult _lastResult = null;
+        // Offset where the last parse stopped failing, or -1 after a clean parse.
+        private int _failedParseEnd = -1;
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
         public void Clear()
@@ -1044,6 +1198,7 @@ namespace SyntaxEngine.Core
             _lastText = null;
             _memo.Clear();
             _lastResult = null;
+            _failedParseEnd = -1;
         }
         public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
         {
@@ -1057,6 +1212,10 @@ namespace SyntaxEngine.Core
         public ParseResult Parse(IParserRunner parser, string newText)
         {
             var newTextStr = new StringTextDocument(newText);
+            if (_lastText == null)
+            {
+                return Parse(parser, newTextStr, 0, 0, 0);
+            }
             var diff = StringTextDocument.FindDiff(_lastText, newTextStr);
             return Parse(parser, newTextStr, diff.editOffset, diff.removedLength, diff.insertedLength);
         }
@@ -1069,19 +1228,51 @@ namespace SyntaxEngine.Core
                 var res = parser.Parse(newText, 0, _memo, context);
                 _lastText = newText;
                 _lastResult = res;
+                if (res == null || !res.Success || res.Error != null || res.Node == null || res.NewOffset < newText.Length || (res.RecoveredErrors != null && res.RecoveredErrors.Count > 0))
+                {
+                    _failedParseEnd = res?.NewOffset ?? 0;
+                }
+                else
+                {
+                    _failedParseEnd = -1;
+                }
                 return _lastResult;
             }
             
+            // Capture completeness before ApplyEdit updates _lastText.
+            bool lastParseComplete = _lastResult != null &&
+                _lastResult.Success &&
+                _lastResult.Error == null &&
+                (_lastResult.RecoveredErrors == null || _lastResult.RecoveredErrors.Count == 0) &&
+                _lastResult.NewOffset == _lastText.Length;
+
             ApplyEdit(editOffset, removedLength, insertedLength, newText);
             int delta = insertedLength - removedLength;
 
+            // Entries in the failed tail (or produced via recovery/failure) can under-report
+            // DependencyLimit or encode context-dependent truncation, and survive edits that
+            // do not overlap them. An edit at or before the failure point can repair that
+            // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+            // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+            if (_failedParseEnd >= 0 && editOffset <= _failedParseEnd)
+            {
+                _memo.EvictTainted();
+            }
+
             // --- CONVERGENCE CHECK START ---
-            if (_lastResult != null && _lastResult.Node != null)
+            // Only converge from a complete previous parse: a partial/error tree
+            // has no trustworthy suffix to keep.
+            if (_lastResult != null && _lastResult.Node != null && lastParseComplete)
             {
                 var candidates = new List<CSTNode>();
                 foreach (var node in _memo.LastDiscardedNodes)
                 {
-                    if (node.Start <= editOffset && node.DependencyLimit >= editOffset)
+                    // Zero-width nodes are ambiguous targets.
+                    if (node.Start == node.End) continue;
+                    // The node must fully contain the edited span: a node ending at
+                    // the edit offset could converge while the untouched suffix
+                    // starts in changed text.
+                    if (node.Start <= editOffset && node.End >= editOffset + removedLength)
                     {
                         candidates.Add(node);
                     }
@@ -1091,47 +1282,53 @@ namespace SyntaxEngine.Core
                 {
                     candidates.Sort((a, b) => (a.End - a.Start).CompareTo(b.End - b.Start));
 
-                    foreach (var candidateNode in candidates)
+                    // Only the deepest (smallest) candidate is worth re-parsing: if it does not
+                    // converge, every larger candidate re-parses the same region with the same
+                    // failure, which costs more than the fallback full parse below.
+                    var candidateNode = candidates[0];
+                    var candidateCtx = new ParserContext();
+                    var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
+                    // A zero-width result is rejected: it can shrink trivia to
+                    // nothing without re-checking the token boundary it was
+                    // attached to (removing the space in "ZWrite On" made
+                    // "ZWriteOn" parse cleanly).
+                    if (result != null && result.Success && result.Error == null && (result.RecoveredErrors == null || result.RecoveredErrors.Count == 0) && result.NewOffset > candidateNode.Start)
                     {
-                        var candidateCtx = new ParserContext();
-                        var result = parser.ParseRule(candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
-                        if (result != null && result.Success && result.Error == null)
+                        if (result.NewOffset == candidateNode.End + delta)
                         {
-                            if (result.NewOffset == candidateNode.End + delta)
+                            var oldRoot = _lastResult.Node;
+                            var replacedRoot = ReplaceInGreenTree(
+                                oldRoot,
+                                0,
+                                candidateNode.Start,
+                                candidateNode.End - candidateNode.Start,
+                                result.Node?.TypeObject,
+                                result.Node,
+                                out bool matched,
+                                out int widthDelta
+                            );
+
+                            if (matched && replacedRoot != null)
                             {
-                                var oldRoot = _lastResult.Node;
-                                var replacedRoot = ReplaceInGreenTree(
-                                    oldRoot,
-                                    0,
-                                    candidateNode.Start,
-                                    candidateNode.RuleId,
-                                    candidateNode.End - candidateNode.Start,
-                                    result.Node,
-                                    out bool matched,
-                                    out int widthDelta
-                                );
-
-                                if (matched && replacedRoot != null)
+                                var finalResult = new ParseResult
                                 {
-                                    var finalResult = new ParseResult
+                                    Success = _lastResult.Success,
+                                    NewOffset = _lastResult.NewOffset + delta,
+                                    DependencyLimit = _lastResult.DependencyLimit + delta,
+                                    Error = _lastResult.Error,
+                                    RuleId = _lastResult.RuleId,
+                                    Node = replacedRoot,
+                                    RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
                                     {
-                                        Success = _lastResult.Success,
-                                        NewOffset = _lastResult.NewOffset + delta,
-                                        DependencyLimit = _lastResult.DependencyLimit + delta,
-                                        Error = _lastResult.Error,
-                                        RuleId = _lastResult.RuleId,
-                                        Node = replacedRoot,
-                                        RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
-                                        {
-                                            Message = err.Message,
-                                            Offset = err.Offset + delta
-                                        }).ToList() ?? new List<ParseError>()
-                                    };
+                                        Message = err.Message,
+                                        Offset = err.Offset + delta
+                                    }).ToList() ?? new List<ParseError>()
+                                };
 
-                                    _lastText = newText;
-                                    _lastResult = finalResult;
-                                    return finalResult;
-                                }
+                                _lastText = newText;
+                                _lastResult = finalResult;
+                                _failedParseEnd = -1;
+                                return finalResult;
                             }
                         }
                     }
@@ -1144,6 +1341,16 @@ namespace SyntaxEngine.Core
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
             _lastResult = nextRes;
+            // Remember where the parse stopped: an edit at or before this point
+            // drops the memo (see above), an edit after it keeps the prefix.
+            if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.Length || (nextRes.RecoveredErrors != null && nextRes.RecoveredErrors.Count > 0))
+            {
+                _failedParseEnd = nextRes?.NewOffset ?? 0;
+            }
+            else
+            {
+                _failedParseEnd = -1;
+            }
             return _lastResult;
         }
         public ParseResult Parse(IParserRunner parser)
@@ -1161,8 +1368,8 @@ namespace SyntaxEngine.Core
             GreenNode node,
             int currentOffset,
             int targetStart,
-            int targetRuleId,
             int targetWidth,
+            object candidateType,
             GreenNode replacement,
             out bool matched,
             out int widthDelta
@@ -1174,9 +1381,13 @@ namespace SyntaxEngine.Core
                 widthDelta = 0;
                 return null;
             }
+            // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+            // structurally identical node created earlier; the node type is the stable identity.
             bool isMatch = currentOffset == targetStart &&
                            node.Width == targetWidth &&
-                           node.RuleId == targetRuleId;
+                           candidateType != null &&
+                           node.TypeObject != null &&
+                           node.TypeObject.Equals(candidateType);
 
             if (isMatch)
             {
@@ -1205,7 +1416,7 @@ namespace SyntaxEngine.Core
                 {
                     if (childNode != null)
                     {
-                        var resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetRuleId, targetWidth, replacement, out bool m, out int d);
+                        var resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement, out bool m, out int d);
                         if (resNode != null)
                         {
                             newChildren.Add(resNode);
@@ -1232,7 +1443,7 @@ namespace SyntaxEngine.Core
             }
             else if (value is GreenNode childNode)
             {
-                var resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetRuleId, targetWidth, replacement, out bool m, out int d);
+                var resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetWidth, candidateType, replacement, out bool m, out int d);
                 if (m)
                 {
                     matched = true;
@@ -2195,13 +2406,6 @@ namespace SyntaxEngine.Core
 }
 
 
-using System;
-using System.Collections.Generic;
-using System.Text.RegularExpressions;
-using System.Linq;
-using System.Runtime.CompilerServices;
-using SyntaxEngine.Core;
-
 namespace SyntaxEngine
 {
     #region Specific Grammar Parser and Red Nodes
@@ -2284,30 +2488,36 @@ public enum NodeType
 
     public abstract class SyntaxRedNode : RedNode
     {
-      public SyntaxRedNode(GreenNode green, SyntaxRedNode parent, int offset)
+      public SyntaxRedNode(GreenNode green, RedNode parent, int offset)
         : base (green, parent, offset) {  }
       
       public abstract void Accept(SyntaxVisitor visitor);
       public abstract SyntaxRedNode Accept(SyntaxRewriter rewriter);
     }
 
+    public class GenericSyntaxRedNode : SyntaxRedNode
+    {
+        public GenericSyntaxRedNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset) { }
+
+        public override void Accept(SyntaxVisitor visitor) => visitor.VisitDefault(this);
+        public override SyntaxRedNode Accept(SyntaxRewriter rewriter) => rewriter.VisitDefault(this);
+    }
+
     public class SyntaxGreenNode : GreenNode<NodeType>
     {
         public SyntaxGreenNode(NodeType type, NodeStructure structure, object value, int ruleId, int width)
-            : base(value, ruleId, width)
+            : base(value, ruleId, width, type, structure)
         {
-            _type = type;
-            _structure = structure;
         }
 
         public override GreenNode CreateWith(NodeStructure structure, object value, int width)
         {
-            return Create(_type, structure, value, RuleId, width);
+            return Create(Type, structure, value, RuleId, width);
         }
 
         public override RedNode CreateRedNode(RedNode parent, int offset)
         {
-            switch (_type)
+            switch (Type)
             {
                 case NodeType.ShaderBody: return new ShaderBodyNode(this, parent, offset);
                 case NodeType.LeadingTriva: return new LeadingTrivaNode(this, parent, offset);
@@ -2381,44 +2591,48 @@ public enum NodeType
                 case NodeType.CategoryBlock: return new CategoryBlockNode(this, parent, offset);
                 case NodeType.FallbackDecl: return new FallbackDeclNode(this, parent, offset);
                 case NodeType.CustomEditorDecl: return new CustomEditorDeclNode(this, parent, offset);
-                default: return new SyntaxRedNode(this, parent, offset);
+                default: return new GenericSyntaxRedNode(this, parent, offset);
             }
         }
 
-        private static readonly Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>> _greenNodeCache = new Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>>();
-        private static readonly object _cacheLock = new object();
-        private static int _addedSincePrune = 0;
+        // Thread-local: parsing is typically per-thread and the lock on a shared
+        // cache dominated the profile. Sharing across threads only saves memory.
+        [ThreadStatic] private static Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>> _greenNodeCache;
+        [ThreadStatic] private static int _addedSincePrune;
 
         public static SyntaxGreenNode Create(NodeType type, NodeStructure structure, object value, int ruleId, int width)
         {
             GreenNodeKey<NodeType> key = new GreenNodeKey<NodeType>(type, structure, width, value);
             
-            lock (_cacheLock)
+            var cache = _greenNodeCache;
+            if (cache == null)
             {
-                if (_greenNodeCache.TryGetValue(key, out var weakRef))
-                {
-                    if (weakRef.TryGetTarget(out var cachedNode))
-                    {
-                        return cachedNode;
-                    }
-                }
-                var newNode = new SyntaxGreenNode(type, structure, value, ruleId, width);
-                _greenNodeCache[key] = new WeakReference<SyntaxGreenNode>(newNode);
-                
-                _addedSincePrune++;
-                if (_addedSincePrune > 5000)
-                {
-                    PruneCache();
-                    _addedSincePrune = 0;
-                }
-                return newNode;
+                cache = new Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>>();
+                _greenNodeCache = cache;
             }
+            if (cache.TryGetValue(key, out var weakRef))
+            {
+                if (weakRef.TryGetTarget(out var cachedNode))
+                {
+                    return cachedNode;
+                }
+            }
+            var newNode = new SyntaxGreenNode(type, structure, value, ruleId, width);
+            cache[key] = new WeakReference<SyntaxGreenNode>(newNode);
+            
+            _addedSincePrune++;
+            if (_addedSincePrune > 5000)
+            {
+                PruneCache(cache);
+                _addedSincePrune = 0;
+            }
+            return newNode;
         }
 
-        private static void PruneCache()
+        private static void PruneCache(Dictionary<GreenNodeKey<NodeType>, WeakReference<SyntaxGreenNode>> cache)
         {
             var deadKeys = new List<GreenNodeKey<NodeType>>();
-            foreach (var kvp in _greenNodeCache)
+            foreach (var kvp in cache)
             {
                 if (!kvp.Value.TryGetTarget(out _))
                 {
@@ -2427,7 +2641,7 @@ public enum NodeType
             }
             foreach (var k in deadKeys)
             {
-                _greenNodeCache.Remove(k);
+                cache.Remove(k);
             }
         }
 
@@ -3338,15 +3552,466 @@ public enum NodeType
             431
         };
 
+        private static readonly Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations = new Dictionary<int, ExpectedRuleTemplate[]>
+        {
+            { 1, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 2, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 112, Description = "Shader", ElementName = "ShaderBody" } } },
+            { 3, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 4, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 5, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "ShaderBody" } } },
+            { 6, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 7, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 8, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "ShaderBody" } } },
+            { 9, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 10, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 113, Description = "PropertiesBlock", ElementName = "ShaderBody" } } },
+            { 11, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 114, Description = "\"[object Object],[object Object]\"", ElementName = "ShaderBody" } } },
+            { 12, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 115, Description = "\"[object Object],[object Object]\"", ElementName = "ShaderBody" } } },
+            { 13, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 14, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "ShaderBody" } } },
+            { 15, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 16, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 1, Description = "\"/\\s+/,/\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\//\"", ElementName = "LeadingTriva" } } },
+            { 17, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 2, Description = "\"/[ \\t]+/,/\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\//\"", ElementName = "TrailingTriva" } } },
+            { 18, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 3, Description = "\\r?\\n", ElementName = "TrailingTriva" } } },
+            { 19, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 4, Description = "\"\"\"", ElementName = "string" } } },
+            { 20, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 5, Description = "([^\"\\\\]|\\\\.)*", ElementName = "string" } } },
+            { 21, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 4, Description = "\"\"\"", ElementName = "string" } } },
+            { 22, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
+            { 23, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 102, Description = "Properties", ElementName = "PropertiesBlock" } } },
+            { 24, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
+            { 25, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
+            { 26, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "PropertiesBlock" } } },
+            { 27, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
+            { 28, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 103, Description = "Property", ElementName = "PropertiesBlock" } } },
+            { 29, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
+            { 30, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "PropertiesBlock" } } },
+            { 31, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
+            { 32, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 99, Description = "Attribute", ElementName = "Property" } } },
+            { 33, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 34, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "Property" } } },
+            { 35, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 36, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 37, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "Property" } } },
+            { 38, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 39, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "Property" } } },
+            { 40, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 41, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "Property" } } },
+            { 42, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 43, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 44, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 100, Description = "RangeType", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "CubeArray", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "2DArray", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Color", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "3D", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "2D", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Cube", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Integer", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Int", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Float", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Vector", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Any", ElementName = "Property" } } },
+            { 45, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 46, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 47, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "Property" } } },
+            { 48, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 49, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 50, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 82, Description = "\"=\"", ElementName = "Property" } } },
+            { 51, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 52, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 53, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 101, Description = "VectorLiteral", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 101, Description = "TextureDefault", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 101, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "Property" } } },
+            { 54, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 55, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
+            { 56, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 12, Description = "\"[\"", ElementName = "Attribute" } } },
+            { 57, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
+            { 58, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
+            { 59, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "Attribute" } } },
+            { 60, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
+            { 61, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 96, Description = "AttributeArgs", ElementName = "Attribute" } } },
+            { 62, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
+            { 63, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 14, Description = "\"]\"", ElementName = "Attribute" } } },
+            { 64, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
+            { 65, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AttributeArgs" } } },
+            { 66, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "AttributeArgs" } } },
+            { 67, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AttributeArgs" } } },
+            { 68, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 95, Description = "string", ElementName = "AttributeArgs" }, new ExpectedRuleTemplate { RuleId = 95, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "AttributeArgs" } } },
+            { 69, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AttributeArgs" } } },
+            { 70, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "AttributeArgs" } } },
+            { 71, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AttributeArgs" } } },
+            { 72, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 73, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 97, Description = "Range", ElementName = "RangeType" } } },
+            { 74, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 75, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 76, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "RangeType" } } },
+            { 77, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 78, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 79, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "RangeType" } } },
+            { 80, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 81, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 82, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "RangeType" } } },
+            { 83, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 84, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 85, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "RangeType" } } },
+            { 86, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 87, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 88, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "RangeType" } } },
+            { 89, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 90, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 91, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "VectorLiteral" } } },
+            { 92, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 93, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 94, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 95, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 96, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 97, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
+            { 98, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 99, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 100, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 101, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 102, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 103, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
+            { 104, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 105, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 106, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 107, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 108, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 109, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
+            { 110, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 111, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 112, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 113, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 114, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 115, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "VectorLiteral" } } },
+            { 116, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 117, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "TextureDefault" } } },
+            { 118, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TextureDefault" } } },
+            { 119, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "TextureDefault" } } },
+            { 120, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TextureDefault" } } },
+            { 121, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 98, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "TextureDefault" } } },
+            { 122, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TextureDefault" } } },
+            { 123, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "TextureDefault" } } },
+            { 124, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TextureDefault" } } },
+            { 125, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
+            { 126, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 93, Description = "SubShader", ElementName = "SubShaderBlock" } } },
+            { 127, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
+            { 128, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
+            { 129, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "SubShaderBlock" } } },
+            { 130, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
+            { 131, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 94, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "SubShaderBlock" } } },
+            { 132, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
+            { 133, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "SubShaderBlock" } } },
+            { 134, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
+            { 135, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
+            { 136, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 88, Description = "Pass", ElementName = "PassBlock" } } },
+            { 137, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
+            { 138, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
+            { 139, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "PassBlock" } } },
+            { 140, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
+            { 141, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 89, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "PassBlock" } } },
+            { 142, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
+            { 143, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "PassBlock" } } },
+            { 144, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
+            { 145, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
+            { 146, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 83, Description = "Tags", ElementName = "TagsBlock" } } },
+            { 147, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
+            { 148, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
+            { 149, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "TagsBlock" } } },
+            { 150, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
+            { 151, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 84, Description = "TagEntry", ElementName = "TagsBlock" } } },
+            { 152, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
+            { 153, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "TagsBlock" } } },
+            { 154, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
+            { 155, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "TagEntry" } } },
+            { 156, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagEntry" } } },
+            { 157, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 82, Description = "\"=\"", ElementName = "TagEntry" } } },
+            { 158, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagEntry" } } },
+            { 159, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "TagEntry" } } },
+            { 160, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "NameDecl" } } },
+            { 161, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 87, Description = "Name", ElementName = "NameDecl" } } },
+            { 162, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "NameDecl" } } },
+            { 163, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "NameDecl" } } },
+            { 164, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "LODDecl" } } },
+            { 165, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 79, Description = "\"[object Object]\"", ElementName = "LODDecl" } } },
+            { 166, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "LODDecl" } } },
+            { 167, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "LODDecl" } } },
+            { 168, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 80, Description = "-?[0-9]+", ElementName = "LODDecl" } } },
+            { 169, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "LODDecl" } } },
+            { 170, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 116, Description = "SubShader", ElementName = "RenderState" } } },
+            { 171, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 78, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "RenderState" } } },
+            { 172, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendCommand" } } },
+            { 173, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 16, Description = "\"[object Object]\"", ElementName = "BlendCommand" } } },
+            { 174, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendCommand" } } },
+            { 175, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendCommand" } } },
+            { 176, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 20, Description = "\"/Off/i\"", ElementName = "BlendCommand" }, new ExpectedRuleTemplate { RuleId = 20, Description = "BlendArgs", ElementName = "BlendCommand" } } },
+            { 177, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendCommand" } } },
+            { 178, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 17, Description = "-?[0-9]+", ElementName = "BlendArgs" } } },
+            { 179, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendArgs" } } },
+            { 180, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendArgs" } } },
+            { 181, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 19, Description = "BlendAlpha", ElementName = "BlendArgs" } } },
+            { 182, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendFactor" } } },
+            { 183, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 15, Description = "PropertyReference", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusSrcColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusSrcAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusDstColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusDstAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/SrcAlphaSaturate/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/SrcColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/SrcAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/DstColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/DstAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/One/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/Zero/i\"", ElementName = "BlendFactor" } } },
+            { 184, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendFactor" } } },
+            { 185, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
+            { 186, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 12, Description = "\"[\"", ElementName = "PropertyReference" } } },
+            { 187, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
+            { 188, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
+            { 189, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "PropertyReference" } } },
+            { 190, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
+            { 191, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
+            { 192, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 14, Description = "\"]\"", ElementName = "PropertyReference" } } },
+            { 193, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
+            { 194, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendAlpha" } } },
+            { 195, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "BlendAlpha" } } },
+            { 196, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendAlpha" } } },
+            { 197, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendAlpha" } } },
+            { 198, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendAlpha" } } },
+            { 199, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOpCommand" } } },
+            { 200, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 22, Description = "\"[object Object]\"", ElementName = "BlendOpCommand" } } },
+            { 201, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOpCommand" } } },
+            { 202, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 17, Description = "-?[0-9]+", ElementName = "BlendOpCommand" } } },
+            { 203, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 23, Description = "BlendOperation", ElementName = "BlendOpCommand" } } },
+            { 204, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 24, Description = "BlendOpAlpha", ElementName = "BlendOpCommand" } } },
+            { 205, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOperation" } } },
+            { 206, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalAndReverse/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalAndInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalOrReverse/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalOrInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalCopyInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalClear/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalSet/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalCopy/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalNoop/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalInvert/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalAnd/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalNand/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalOr/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalNor/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalXor/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalEquiv/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Multiply/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Screen/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Overlay/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Darken/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Lighten/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/ColorDodge/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/ColorBurn/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HardLight/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/SoftLight/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Difference/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Exclusion/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLHue/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLSaturation/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLColor/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLLuminosity/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/RevSub/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Add/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Sub/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Min/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Max/i\"", ElementName = "BlendOperation" } } },
+            { 207, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOperation" } } },
+            { 208, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOpAlpha" } } },
+            { 209, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "BlendOpAlpha" } } },
+            { 210, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOpAlpha" } } },
+            { 211, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 23, Description = "BlendOperation", ElementName = "BlendOpAlpha" } } },
+            { 212, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ZWriteCommand" } } },
+            { 213, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 26, Description = "\"[object Object]\"", ElementName = "ZWriteCommand" } } },
+            { 214, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ZWriteCommand" } } },
+            { 215, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "ZWriteCommand" } } },
+            { 216, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OneOffValue" } } },
+            { 217, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 25, Description = "PropertyReference", ElementName = "OneOffValue" }, new ExpectedRuleTemplate { RuleId = 25, Description = "\"/On/i\"", ElementName = "OneOffValue" }, new ExpectedRuleTemplate { RuleId = 25, Description = "\"/Off/i\"", ElementName = "OneOffValue" } } },
+            { 218, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OneOffValue" } } },
+            { 219, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ZTestCommand" } } },
+            { 220, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 29, Description = "\"[object Object]\"", ElementName = "ZTestCommand" } } },
+            { 221, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ZTestCommand" } } },
+            { 222, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "ZTestCommand" } } },
+            { 223, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CompareFunction" } } },
+            { 224, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 28, Description = "PropertyReference", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/LEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/GEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Less/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Greater/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Equal/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/NotEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Always/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Never/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Off/i\"", ElementName = "CompareFunction" } } },
+            { 225, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CompareFunction" } } },
+            { 226, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ZClipCommand" } } },
+            { 227, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 31, Description = "\"[object Object]\"", ElementName = "ZClipCommand" } } },
+            { 228, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ZClipCommand" } } },
+            { 229, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "ZClipCommand" } } },
+            { 230, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CullCommand" } } },
+            { 231, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 32, Description = "\"[object Object]\"", ElementName = "CullCommand" } } },
+            { 232, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CullCommand" } } },
+            { 233, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CullCommand" } } },
+            { 234, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 33, Description = "PropertyReference", ElementName = "CullCommand" }, new ExpectedRuleTemplate { RuleId = 33, Description = "\"/Back/i\"", ElementName = "CullCommand" }, new ExpectedRuleTemplate { RuleId = 33, Description = "\"/Front/i\"", ElementName = "CullCommand" }, new ExpectedRuleTemplate { RuleId = 33, Description = "\"/Off/i\"", ElementName = "CullCommand" } } },
+            { 235, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CullCommand" } } },
+            { 236, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 237, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 34, Description = "\"[object Object]\"", ElementName = "OffsetCommand" } } },
+            { 238, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 239, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 240, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 35, Description = "PropertyReference", ElementName = "OffsetCommand" }, new ExpectedRuleTemplate { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "OffsetCommand" } } },
+            { 241, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 242, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 243, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "OffsetCommand" } } },
+            { 244, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 245, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 246, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 35, Description = "PropertyReference", ElementName = "OffsetCommand" }, new ExpectedRuleTemplate { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "OffsetCommand" } } },
+            { 247, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 248, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaskCommand" } } },
+            { 249, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 36, Description = "\"[object Object]\"", ElementName = "ColorMaskCommand" } } },
+            { 250, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaskCommand" } } },
+            { 251, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaskCommand" } } },
+            { 252, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 37, Description = "PropertyReference", ElementName = "ColorMaskCommand" }, new ExpectedRuleTemplate { RuleId = 37, Description = "-?[0-9]+", ElementName = "ColorMaskCommand" }, new ExpectedRuleTemplate { RuleId = 37, Description = "[RGBA]+", ElementName = "ColorMaskCommand" } } },
+            { 253, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaskCommand" } } },
+            { 254, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 17, Description = "-?[0-9]+", ElementName = "ColorMaskCommand" } } },
+            { 255, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaToMaskCommand" } } },
+            { 256, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 38, Description = "\"[object Object]\"", ElementName = "AlphaToMaskCommand" } } },
+            { 257, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaToMaskCommand" } } },
+            { 258, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "AlphaToMaskCommand" } } },
+            { 259, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
+            { 260, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 58, Description = "Stencil", ElementName = "StencilBlock" } } },
+            { 261, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
+            { 262, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
+            { 263, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "StencilBlock" } } },
+            { 264, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
+            { 265, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 60, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "StencilBlock" } } },
+            { 266, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
+            { 267, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "StencilBlock" } } },
+            { 268, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
+            { 269, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilCompBack" } } },
+            { 270, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 50, Description = "\"[object Object]\"", ElementName = "StencilCompBack" } } },
+            { 271, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilCompBack" } } },
+            { 272, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "StencilCompBack" } } },
+            { 273, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPassBack" } } },
+            { 274, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 51, Description = "\"[object Object]\"", ElementName = "StencilPassBack" } } },
+            { 275, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPassBack" } } },
+            { 276, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPassBack" } } },
+            { 277, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilOpValue" } } },
+            { 278, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 40, Description = "PropertyReference", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Keep/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Zero/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Replace/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/IncrSat/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/DecrSat/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Invert/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/IncrWrap/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/DecrWrap/i\"", ElementName = "StencilOpValue" } } },
+            { 279, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilOpValue" } } },
+            { 280, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFailBack" } } },
+            { 281, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 52, Description = "\"[object Object]\"", ElementName = "StencilFailBack" } } },
+            { 282, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFailBack" } } },
+            { 283, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFailBack" } } },
+            { 284, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFailBack" } } },
+            { 285, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 53, Description = "\"[object Object]\"", ElementName = "StencilZFailBack" } } },
+            { 286, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFailBack" } } },
+            { 287, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFailBack" } } },
+            { 288, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilCompFront" } } },
+            { 289, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 54, Description = "\"[object Object]\"", ElementName = "StencilCompFront" } } },
+            { 290, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilCompFront" } } },
+            { 291, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "StencilCompFront" } } },
+            { 292, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPassFront" } } },
+            { 293, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 55, Description = "\"[object Object]\"", ElementName = "StencilPassFront" } } },
+            { 294, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPassFront" } } },
+            { 295, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPassFront" } } },
+            { 296, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFailFront" } } },
+            { 297, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 56, Description = "\"[object Object]\"", ElementName = "StencilFailFront" } } },
+            { 298, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFailFront" } } },
+            { 299, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFailFront" } } },
+            { 300, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFailFront" } } },
+            { 301, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 57, Description = "\"[object Object]\"", ElementName = "StencilZFailFront" } } },
+            { 302, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFailFront" } } },
+            { 303, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFailFront" } } },
+            { 304, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilRef" } } },
+            { 305, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 41, Description = "\"[object Object]\"", ElementName = "StencilRef" } } },
+            { 306, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilRef" } } },
+            { 307, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 42, Description = "StencilValue", ElementName = "StencilRef" } } },
+            { 308, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilValue" } } },
+            { 309, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 39, Description = "PropertyReference", ElementName = "StencilValue" }, new ExpectedRuleTemplate { RuleId = 39, Description = "-?[0-9]+", ElementName = "StencilValue" } } },
+            { 310, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilValue" } } },
+            { 311, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilReadMask" } } },
+            { 312, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 43, Description = "\"[object Object]\"", ElementName = "StencilReadMask" } } },
+            { 313, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilReadMask" } } },
+            { 314, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 42, Description = "StencilValue", ElementName = "StencilReadMask" } } },
+            { 315, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilWriteMask" } } },
+            { 316, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 44, Description = "\"[object Object]\"", ElementName = "StencilWriteMask" } } },
+            { 317, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilWriteMask" } } },
+            { 318, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 42, Description = "StencilValue", ElementName = "StencilWriteMask" } } },
+            { 319, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilComp" } } },
+            { 320, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 45, Description = "\"[object Object]\"", ElementName = "StencilComp" } } },
+            { 321, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilComp" } } },
+            { 322, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "StencilComp" } } },
+            { 323, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPass" } } },
+            { 324, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 46, Description = "\"[object Object]\"", ElementName = "StencilPass" } } },
+            { 325, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPass" } } },
+            { 326, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPass" } } },
+            { 327, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFail" } } },
+            { 328, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 48, Description = "\"[object Object]\"", ElementName = "StencilFail" } } },
+            { 329, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFail" } } },
+            { 330, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFail" } } },
+            { 331, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFail" } } },
+            { 332, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 49, Description = "\"[object Object]\"", ElementName = "StencilZFail" } } },
+            { 333, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFail" } } },
+            { 334, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFail" } } },
+            { 335, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 336, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 62, Description = "\"[object Object]\"", ElementName = "ColorMaterialCommand" } } },
+            { 337, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 338, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 339, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 63, Description = "\"/AmbientAndDiffuse/i\"", ElementName = "ColorMaterialCommand" }, new ExpectedRuleTemplate { RuleId = 63, Description = "\"/Emission/i\"", ElementName = "ColorMaterialCommand" } } },
+            { 340, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 341, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "LightingCommand" } } },
+            { 342, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 64, Description = "\"[object Object]\"", ElementName = "LightingCommand" } } },
+            { 343, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "LightingCommand" } } },
+            { 344, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "LightingCommand" } } },
+            { 345, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ConservativeCommand" } } },
+            { 346, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 65, Description = "\"[object Object]\"", ElementName = "ConservativeCommand" } } },
+            { 347, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ConservativeCommand" } } },
+            { 348, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "ConservativeCommand" } } },
+            { 349, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestCommand" } } },
+            { 350, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 66, Description = "\"[object Object]\"", ElementName = "AlphaTestCommand" } } },
+            { 351, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestCommand" } } },
+            { 352, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestCommand" } } },
+            { 353, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 67, Description = "\"/Off/i\"", ElementName = "AlphaTestCommand" }, new ExpectedRuleTemplate { RuleId = 67, Description = "AlphaTestMode", ElementName = "AlphaTestCommand" } } },
+            { 354, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestCommand" } } },
+            { 355, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "AlphaTestMode" } } },
+            { 356, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestMode" } } },
+            { 357, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 35, Description = "PropertyReference", ElementName = "AlphaTestMode" }, new ExpectedRuleTemplate { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "AlphaTestMode" } } },
+            { 358, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestMode" } } },
+            { 359, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
+            { 360, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 75, Description = "Fog", ElementName = "FogBlock" } } },
+            { 361, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
+            { 362, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
+            { 363, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "FogBlock" } } },
+            { 364, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
+            { 365, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 76, Description = "\"[object Object],[object Object],[object Object],[object Object]\"", ElementName = "FogBlock" } } },
+            { 366, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
+            { 367, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "FogBlock" } } },
+            { 368, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
+            { 369, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateMode" } } },
+            { 370, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 70, Description = "\"[object Object]\"", ElementName = "FogStateMode" } } },
+            { 371, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateMode" } } },
+            { 372, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 71, Description = "FogMode", ElementName = "FogStateMode" } } },
+            { 373, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogMode" } } },
+            { 374, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Off/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Global/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Linear/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Exp2/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Exp/i\"", ElementName = "FogMode" } } },
+            { 375, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogMode" } } },
+            { 376, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateColor" } } },
+            { 377, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 72, Description = "Color", ElementName = "FogStateColor" } } },
+            { 378, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateColor" } } },
+            { 379, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 73, Description = "VectorLiteral", ElementName = "FogStateColor" } } },
+            { 380, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateDensity" } } },
+            { 381, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 74, Description = "\"[object Object]\"", ElementName = "FogStateDensity" } } },
+            { 382, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateDensity" } } },
+            { 383, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateDensity" } } },
+            { 384, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateDensity" } } },
+            { 385, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateDensity" } } },
+            { 386, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 387, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 69, Description = "\"[object Object]\"", ElementName = "FogStateRange" } } },
+            { 388, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 389, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 390, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateRange" } } },
+            { 391, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 392, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 393, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "FogStateRange" } } },
+            { 394, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 395, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 396, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateRange" } } },
+            { 397, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 398, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SeparateSpecularCommand" } } },
+            { 399, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 77, Description = "\"[object Object]\"", ElementName = "SeparateSpecularCommand" } } },
+            { 400, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SeparateSpecularCommand" } } },
+            { 401, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "SeparateSpecularCommand" } } },
+            { 402, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "include_block" } } },
+            { 403, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 86, Description = "CGINCLUDE[\\s\\S]*?ENDCG", ElementName = "include_block" }, new ExpectedRuleTemplate { RuleId = 86, Description = "HLSLINCLUDE[\\s\\S]*?ENDHLSL", ElementName = "include_block" }, new ExpectedRuleTemplate { RuleId = 86, Description = "GLSLINCLUDE[\\s\\S]*?ENDGLSL", ElementName = "include_block" } } },
+            { 404, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "include_block" } } },
+            { 405, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "program_block" } } },
+            { 406, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 85, Description = "CGPROGRAM[\\s\\S]*?ENDCG", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "HLSLPROGRAM[\\s\\S]*?ENDHLSL", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "GLSLPROGRAM[\\s\\S]*?ENDGLSL", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "CGINCLUDE[\\s\\S]*?ENDCG", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "HLSLINCLUDE[\\s\\S]*?ENDHLSL", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "GLSLINCLUDE[\\s\\S]*?ENDGLSL", ElementName = "program_block" } } },
+            { 407, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "program_block" } } },
+            { 408, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
+            { 409, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 90, Description = "GrabPass", ElementName = "GrabPass" } } },
+            { 410, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
+            { 411, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
+            { 412, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "GrabPass" } } },
+            { 413, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
+            { 414, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 91, Description = "string", ElementName = "GrabPass" } } },
+            { 415, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
+            { 416, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "GrabPass" } } },
+            { 417, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
+            { 418, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "UsePass" } } },
+            { 419, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 92, Description = "UsePass", ElementName = "UsePass" } } },
+            { 420, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "UsePass" } } },
+            { 421, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "UsePass" } } },
+            { 422, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
+            { 423, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 104, Description = "Category", ElementName = "CategoryBlock" } } },
+            { 424, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
+            { 425, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
+            { 426, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "CategoryBlock" } } },
+            { 427, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
+            { 428, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 105, Description = "TagsBlock", ElementName = "CategoryBlock" } } },
+            { 429, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 106, Description = "LODDecl", ElementName = "CategoryBlock" } } },
+            { 430, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 107, Description = "RenderState", ElementName = "CategoryBlock" } } },
+            { 431, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 108, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "CategoryBlock" } } },
+            { 432, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
+            { 433, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "CategoryBlock" } } },
+            { 434, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
+            { 435, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FallbackDecl" } } },
+            { 436, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 109, Description = "\"[object Object]\"", ElementName = "FallbackDecl" } } },
+            { 437, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FallbackDecl" } } },
+            { 438, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FallbackDecl" } } },
+            { 439, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 110, Description = "string", ElementName = "FallbackDecl" }, new ExpectedRuleTemplate { RuleId = 110, Description = "\"/Off/i\"", ElementName = "FallbackDecl" } } },
+            { 440, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FallbackDecl" } } },
+            { 441, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CustomEditorDecl" } } },
+            { 442, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 111, Description = "CustomEditor", ElementName = "CustomEditorDecl" } } },
+            { 443, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } },
+            { 444, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CustomEditorDecl" } } },
+            { 445, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "CustomEditorDecl" } } },
+            { 446, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } }
+        };
+
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
+        Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
 
         public static NodeType GetNodeType(GreenNode node)
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
 
         public static NodeType GetNodeType(RedNode node)
-          => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
+          => node?.Green is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
 
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3372,10 +4037,12 @@ public enum NodeType
                 {
             case 0:
                     if (c == '\\') { state = 1; break; }
-                    state = 0; break; // Fallback transition
+                    else if (!(c == '"')) { state = 0; break; } // Guarded fallback
+                    else goto end_match;
 
             case 1:
-                    state = 0; break; // Fallback transition
+                    if (!(c == '\n' || c == '\r')) { state = 0; break; } // Guarded fallback
+                    else goto end_match;
 
                     default:goto end_match;
                 }
@@ -3458,35 +4125,50 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 0: finalMatchLength = i; break;
-                case 1: finalMatchLength = i; break;
-                case 2: finalMatchLength = i; break;
-                case 3: finalMatchLength = i; break;
+                case 5: finalMatchLength = i; break;
+                case 6: finalMatchLength = i; break;
+                case 7: finalMatchLength = i; break;
                 }
                 char c = span[i];
                 switch (state)
                 {
             case 0:
-                    if (c == '-') { state = 0; break; }
-                    else if (c == '.') { state = 1; break; }
-                    else if (c == 'E' || c == 'e') { state = 3; break; }
-                    else if ((c >= '0' && c <= '9')) { state = 2; break; }
+                    if (c == '-') { state = 1; break; }
+                    else if (c == '.') { state = 2; break; }
+                    else if ((c >= '0' && c <= '9')) { state = 5; break; }
                     else goto end_match;
 
             case 1:
-                    if (c == 'E' || c == 'e') { state = 3; break; }
-                    else if ((c >= '0' && c <= '9')) { state = 1; break; }
+                    if (c == '.') { state = 2; break; }
+                    else if ((c >= '0' && c <= '9')) { state = 5; break; }
                     else goto end_match;
 
             case 2:
-                    if (c == '.') { state = 1; break; }
-                    else if (c == 'E' || c == 'e') { state = 3; break; }
-                    else if ((c >= '0' && c <= '9')) { state = 2; break; }
+                    if ((c >= '0' && c <= '9')) { state = 6; break; }
                     else goto end_match;
 
             case 3:
-                    if (c == '+' || c == '-' || c == 'E' || c == 'e') { state = 3; break; }
-                    else if ((c >= '0' && c <= '9')) { state = 1; break; }
+                    if ((c >= '0' && c <= '9')) { state = 7; break; }
+                    else goto end_match;
+
+            case 4:
+                    if (c == '+' || c == '-') { state = 3; break; }
+                    else if ((c >= '0' && c <= '9')) { state = 7; break; }
+                    else goto end_match;
+
+            case 5:
+                    if (c == '.') { state = 2; break; }
+                    else if (c == 'E' || c == 'e') { state = 4; break; }
+                    else if ((c >= '0' && c <= '9')) { state = 5; break; }
+                    else goto end_match;
+
+            case 6:
+                    if (c == 'E' || c == 'e') { state = 4; break; }
+                    else if ((c >= '0' && c <= '9')) { state = 6; break; }
+                    else goto end_match;
+
+            case 7:
+                    if ((c >= '0' && c <= '9')) { state = 7; break; }
                     else goto end_match;
 
                     default:goto end_match;
@@ -3495,10 +4177,9 @@ public enum NodeType
             }
             switch (state)
             {
-                case 0: finalMatchLength = i; break;
-                case 1: finalMatchLength = i; break;
-                case 2: finalMatchLength = i; break;
-                case 3: finalMatchLength = i; break;
+                case 5: finalMatchLength = i; break;
+                case 6: finalMatchLength = i; break;
+                case 7: finalMatchLength = i; break;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -3526,19 +4207,22 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 0: finalMatchLength = i; break;
-                case 1: finalMatchLength = i; break;
+                case 2: finalMatchLength = i; break;
                 }
                 char c = span[i];
                 switch (state)
                 {
             case 0:
-                    if (c == '-') { state = 0; break; }
-                    else if ((c >= '0' && c <= '9')) { state = 1; break; }
+                    if (c == '-') { state = 1; break; }
+                    else if ((c >= '0' && c <= '9')) { state = 2; break; }
                     else goto end_match;
 
             case 1:
-                    if ((c >= '0' && c <= '9')) { state = 1; break; }
+                    if ((c >= '0' && c <= '9')) { state = 2; break; }
+                    else goto end_match;
+
+            case 2:
+                    if ((c >= '0' && c <= '9')) { state = 2; break; }
                     else goto end_match;
 
                     default:goto end_match;
@@ -3547,8 +4231,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 0: finalMatchLength = i; break;
-                case 1: finalMatchLength = i; break;
+                case 2: finalMatchLength = i; break;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -3576,13 +4259,17 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 0: finalMatchLength = i; break;
+                case 1: finalMatchLength = i; break;
                 }
                 char c = span[i];
                 switch (state)
                 {
             case 0:
-                    if ((c >= '\t' && c <= '\r') || c == ' ') { state = 0; break; }
+                    if ((c >= '\t' && c <= '\r') || c == ' ') { state = 1; break; }
+                    else goto end_match;
+
+            case 1:
+                    if ((c >= '\t' && c <= '\r') || c == ' ') { state = 1; break; }
                     else goto end_match;
 
                     default:goto end_match;
@@ -3591,7 +4278,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 0: finalMatchLength = i; break;
+                case 1: finalMatchLength = i; break;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -3636,19 +4323,20 @@ public enum NodeType
 
             case 2:
                     if (c == '*') { state = 3; break; }
-                    state = 2; break; // Fallback transition
+                    else { state = 2; break; } // Fallback transition
 
             case 3:
                     if (c == '*') { state = 3; break; }
                     else if (c == '/') { state = 5; break; }
-                    state = 2; break; // Fallback transition
+                    else { state = 2; break; } // Fallback transition
 
             case 4:
-                    state = 4; break; // Fallback transition
+                    if (!(c == '\n' || c == '\r')) { state = 4; break; } // Guarded fallback
+                    else goto end_match;
 
             case 5:
                     if (c == '*') { state = 3; break; }
-                    state = 2; break; // Fallback transition
+                    else { state = 2; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -3685,13 +4373,17 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 0: finalMatchLength = i; break;
+                case 1: finalMatchLength = i; break;
                 }
                 char c = span[i];
                 switch (state)
                 {
             case 0:
-                    if (c == '\t' || c == ' ') { state = 0; break; }
+                    if (c == '\t' || c == ' ') { state = 1; break; }
+                    else goto end_match;
+
+            case 1:
+                    if (c == '\t' || c == ' ') { state = 1; break; }
                     else goto end_match;
 
                     default:goto end_match;
@@ -3700,7 +4392,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 0: finalMatchLength = i; break;
+                case 1: finalMatchLength = i; break;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -3728,17 +4420,21 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 1: finalMatchLength = i; break;
+                case 2: finalMatchLength = i; break;
                 }
                 char c = span[i];
                 switch (state)
                 {
             case 0:
-                    if (c == '\n') { state = 1; break; }
-                    else if (c == '\r') { state = 0; break; }
+                    if (c == '\n') { state = 2; break; }
+                    else if (c == '\r') { state = 1; break; }
                     else goto end_match;
 
             case 1:
+                    if (c == '\n') { state = 2; break; }
+                    else goto end_match;
+
+            case 2:
                     goto end_match;
 
                     default:goto end_match;
@@ -3747,7 +4443,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 1: finalMatchLength = i; break;
+                case 2: finalMatchLength = i; break;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -3775,13 +4471,17 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 0: finalMatchLength = i; break;
+                case 1: finalMatchLength = i; break;
                 }
                 char c = span[i];
                 switch (state)
                 {
             case 0:
-                    if ((c >= 'A' && c <= 'B') || c == 'G' || c == 'R' || (c >= 'a' && c <= 'b') || c == 'g' || c == 'r') { state = 0; break; }
+                    if ((c >= 'A' && c <= 'B') || c == 'G' || c == 'R' || (c >= 'a' && c <= 'b') || c == 'g' || c == 'r') { state = 1; break; }
+                    else goto end_match;
+
+            case 1:
+                    if ((c >= 'A' && c <= 'B') || c == 'G' || c == 'R' || (c >= 'a' && c <= 'b') || c == 'g' || c == 'r') { state = 1; break; }
                     else goto end_match;
 
                     default:goto end_match;
@@ -3790,7 +4490,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 0: finalMatchLength = i; break;
+                case 1: finalMatchLength = i; break;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -3861,31 +4561,31 @@ public enum NodeType
 
             case 9:
                     if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 10:
                     if (c == 'E') { state = 10; break; }
                     else if (c == 'N') { state = 11; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 11:
                     if (c == 'D') { state = 12; break; }
                     else if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 12:
                     if (c == 'C') { state = 13; break; }
                     else if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 13:
                     if (c == 'E') { state = 10; break; }
                     else if (c == 'G') { state = 14; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 14:
                     if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -3972,41 +4672,41 @@ public enum NodeType
 
             case 11:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 12:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'N') { state = 13; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 13:
                     if (c == 'D') { state = 14; break; }
                     else if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 14:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'H') { state = 15; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 15:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 16; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 16:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'S') { state = 17; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 17:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 18; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 18:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -4093,41 +4793,41 @@ public enum NodeType
 
             case 11:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 12:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'N') { state = 13; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 13:
                     if (c == 'D') { state = 14; break; }
                     else if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 14:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'G') { state = 15; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 15:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 16; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 16:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'S') { state = 17; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 17:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 18; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 18:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -4206,31 +4906,31 @@ public enum NodeType
 
             case 9:
                     if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 10:
                     if (c == 'E') { state = 10; break; }
                     else if (c == 'N') { state = 11; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 11:
                     if (c == 'D') { state = 12; break; }
                     else if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 12:
                     if (c == 'C') { state = 13; break; }
                     else if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 13:
                     if (c == 'E') { state = 10; break; }
                     else if (c == 'G') { state = 14; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
             case 14:
                     if (c == 'E') { state = 10; break; }
-                    state = 9; break; // Fallback transition
+                    else { state = 9; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -4317,41 +5017,41 @@ public enum NodeType
 
             case 11:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 12:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'N') { state = 13; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 13:
                     if (c == 'D') { state = 14; break; }
                     else if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 14:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'H') { state = 15; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 15:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 16; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 16:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'S') { state = 17; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 17:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 18; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 18:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -4438,41 +5138,41 @@ public enum NodeType
 
             case 11:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 12:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'N') { state = 13; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 13:
                     if (c == 'D') { state = 14; break; }
                     else if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 14:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'G') { state = 15; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 15:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 16; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 16:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'S') { state = 17; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 17:
                     if (c == 'E') { state = 12; break; }
                     else if (c == 'L') { state = 18; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
             case 18:
                     if (c == 'E') { state = 12; break; }
-                    state = 11; break; // Fallback transition
+                    else { state = 11; break; } // Fallback transition
 
                     default:goto end_match;
                 }
@@ -4497,102 +5197,299 @@ public enum NodeType
         {
             switch (ruleId)
             {
-                case 72: return ParseShaderBody(text, offset, memo, ctx);
-                case 1: return ParseLeadingTriva(text, offset, memo, ctx);
-                case 2: return ParseTrailingTriva(text, offset, memo, ctx);
-                case 3: return ParseString(text, offset, memo, ctx);
-                case 68: return ParsePropertiesBlock(text, offset, memo, ctx);
-                case 67: return ParseProperty(text, offset, memo, ctx);
-                case 63: return ParseAttribute(text, offset, memo, ctx);
-                case 64: return ParseAttributeArgs(text, offset, memo, ctx);
-                case 65: return ParseRangeType(text, offset, memo, ctx);
-                case 4: return ParseVectorLiteral(text, offset, memo, ctx);
-                case 66: return ParseTextureDefault(text, offset, memo, ctx);
-                case 62: return ParseSubShaderBlock(text, offset, memo, ctx);
-                case 59: return ParsePassBlock(text, offset, memo, ctx);
-                case 55: return ParseTagsBlock(text, offset, memo, ctx);
-                case 54: return ParseTagEntry(text, offset, memo, ctx);
-                case 58: return ParseNameDecl(text, offset, memo, ctx);
-                case 53: return ParseLODDecl(text, offset, memo, ctx);
-                case 52: return ParseRenderState(text, offset, memo, ctx);
-                case 7: return ParseBlendCommand(text, offset, memo, ctx);
-                case 8: return ParseBlendArgs(text, offset, memo, ctx);
-                case 6: return ParseBlendFactor(text, offset, memo, ctx);
-                case 5: return ParsePropertyReference(text, offset, memo, ctx);
-                case 9: return ParseBlendAlpha(text, offset, memo, ctx);
-                case 11: return ParseBlendOpCommand(text, offset, memo, ctx);
-                case 10: return ParseBlendOperation(text, offset, memo, ctx);
-                case 12: return ParseBlendOpAlpha(text, offset, memo, ctx);
-                case 14: return ParseZWriteCommand(text, offset, memo, ctx);
-                case 13: return ParseOneOffValue(text, offset, memo, ctx);
-                case 16: return ParseZTestCommand(text, offset, memo, ctx);
-                case 15: return ParseCompareFunction(text, offset, memo, ctx);
-                case 17: return ParseZClipCommand(text, offset, memo, ctx);
-                case 18: return ParseCullCommand(text, offset, memo, ctx);
-                case 19: return ParseOffsetCommand(text, offset, memo, ctx);
-                case 20: return ParseColorMaskCommand(text, offset, memo, ctx);
-                case 21: return ParseAlphaToMaskCommand(text, offset, memo, ctx);
-                case 39: return ParseStencilBlock(text, offset, memo, ctx);
-                case 31: return ParseStencilCompBack(text, offset, memo, ctx);
-                case 32: return ParseStencilPassBack(text, offset, memo, ctx);
-                case 23: return ParseStencilOpValue(text, offset, memo, ctx);
-                case 33: return ParseStencilFailBack(text, offset, memo, ctx);
-                case 34: return ParseStencilZFailBack(text, offset, memo, ctx);
-                case 35: return ParseStencilCompFront(text, offset, memo, ctx);
-                case 36: return ParseStencilPassFront(text, offset, memo, ctx);
-                case 37: return ParseStencilFailFront(text, offset, memo, ctx);
-                case 38: return ParseStencilZFailFront(text, offset, memo, ctx);
-                case 24: return ParseStencilRef(text, offset, memo, ctx);
-                case 22: return ParseStencilValue(text, offset, memo, ctx);
-                case 25: return ParseStencilReadMask(text, offset, memo, ctx);
-                case 26: return ParseStencilWriteMask(text, offset, memo, ctx);
-                case 27: return ParseStencilComp(text, offset, memo, ctx);
-                case 28: return ParseStencilPass(text, offset, memo, ctx);
-                case 29: return ParseStencilFail(text, offset, memo, ctx);
-                case 30: return ParseStencilZFail(text, offset, memo, ctx);
-                case 40: return ParseColorMaterialCommand(text, offset, memo, ctx);
-                case 41: return ParseLightingCommand(text, offset, memo, ctx);
-                case 42: return ParseConservativeCommand(text, offset, memo, ctx);
-                case 44: return ParseAlphaTestCommand(text, offset, memo, ctx);
-                case 43: return ParseAlphaTestMode(text, offset, memo, ctx);
-                case 50: return ParseFogBlock(text, offset, memo, ctx);
-                case 47: return ParseFogStateMode(text, offset, memo, ctx);
-                case 45: return ParseFogMode(text, offset, memo, ctx);
-                case 48: return ParseFogStateColor(text, offset, memo, ctx);
-                case 49: return ParseFogStateDensity(text, offset, memo, ctx);
-                case 46: return ParseFogStateRange(text, offset, memo, ctx);
-                case 51: return ParseSeparateSpecularCommand(text, offset, memo, ctx);
-                case 57: return ParseIncludeBlock(text, offset, memo, ctx);
-                case 56: return ParseProgramBlock(text, offset, memo, ctx);
-                case 60: return ParseGrabPass(text, offset, memo, ctx);
-                case 61: return ParseUsePass(text, offset, memo, ctx);
-                case 69: return ParseCategoryBlock(text, offset, memo, ctx);
-                case 70: return ParseFallbackDecl(text, offset, memo, ctx);
-                case 71: return ParseCustomEditorDecl(text, offset, memo, ctx);
-                case 112: if (ctx.MatchLiteral(text, offset, "Shader", 6, true)) return new ParseResult { Success = true, NewOffset = offset + 6 }; return null;
+                case RuleIdSpace.ElementCaseBase + 72: return ParseShaderBody(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 1: return ParseLeadingTriva(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 2: return ParseTrailingTriva(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 3: return ParseString(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 68: return ParsePropertiesBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 67: return ParseProperty(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 63: return ParseAttribute(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 64: return ParseAttributeArgs(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 65: return ParseRangeType(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 4: return ParseVectorLiteral(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 66: return ParseTextureDefault(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 62: return ParseSubShaderBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 59: return ParsePassBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 55: return ParseTagsBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 54: return ParseTagEntry(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 58: return ParseNameDecl(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 53: return ParseLODDecl(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 52: return ParseRenderState(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 7: return ParseBlendCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 8: return ParseBlendArgs(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 6: return ParseBlendFactor(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 5: return ParsePropertyReference(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 9: return ParseBlendAlpha(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 11: return ParseBlendOpCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 10: return ParseBlendOperation(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 12: return ParseBlendOpAlpha(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 14: return ParseZWriteCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 13: return ParseOneOffValue(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 16: return ParseZTestCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 15: return ParseCompareFunction(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 17: return ParseZClipCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 18: return ParseCullCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 19: return ParseOffsetCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 20: return ParseColorMaskCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 21: return ParseAlphaToMaskCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 39: return ParseStencilBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 31: return ParseStencilCompBack(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 32: return ParseStencilPassBack(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 23: return ParseStencilOpValue(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 33: return ParseStencilFailBack(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 34: return ParseStencilZFailBack(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 35: return ParseStencilCompFront(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 36: return ParseStencilPassFront(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 37: return ParseStencilFailFront(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 38: return ParseStencilZFailFront(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 24: return ParseStencilRef(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 22: return ParseStencilValue(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 25: return ParseStencilReadMask(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 26: return ParseStencilWriteMask(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 27: return ParseStencilComp(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 28: return ParseStencilPass(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 29: return ParseStencilFail(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 30: return ParseStencilZFail(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 40: return ParseColorMaterialCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 41: return ParseLightingCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 42: return ParseConservativeCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 44: return ParseAlphaTestCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 43: return ParseAlphaTestMode(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 50: return ParseFogBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 47: return ParseFogStateMode(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 45: return ParseFogMode(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 48: return ParseFogStateColor(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 49: return ParseFogStateDensity(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 46: return ParseFogStateRange(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 51: return ParseSeparateSpecularCommand(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 57: return ParseIncludeBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 56: return ParseProgramBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 60: return ParseGrabPass(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 61: return ParseUsePass(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 69: return ParseCategoryBlock(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 70: return ParseFallbackDecl(text, offset, memo, ctx);
+                case RuleIdSpace.ElementCaseBase + 71: return ParseCustomEditorDecl(text, offset, memo, ctx);
+                case 112: if (ParserExtensions.MatchLiteral(text, offset, "Shader", 6, true)) return new ParseResult { Success = true, NewOffset = offset + 6 }; return null;
                 case 81: return ParseString(text, offset, memo, ctx);
+                case 59: if (ParserExtensions.MatchLiteral(text, offset, "{", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
                 case 113: return ParsePropertiesBlock(text, offset, memo, ctx);
-                case 102: if (ctx.MatchLiteral(text, offset, "Properties", 10, true)) return new ParseResult { Success = true, NewOffset = offset + 10 }; return null;
-                case 103: return ParseProperty(text, offset, memo, ctx);
-                case 99: return ParseAttribute(text, offset, memo, ctx);
-                case 82: if (ctx.MatchLiteral(text, offset, "=", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 114:
+                    {
+                        ParseResult res_114;
+                        res_114 = ParseSubShaderBlock(text, offset, memo, ctx);
+                        if (res_114 != null && res_114.Success && res_114.NewOffset > offset) return res_114;
+                        res_114 = ParseCategoryBlock(text, offset, memo, ctx);
+                        if (res_114 != null && res_114.Success && res_114.NewOffset > offset) return res_114;
+                        return null;
+                    }
+                case 115:
+                    {
+                        ParseResult res_115;
+                        res_115 = ParseFallbackDecl(text, offset, memo, ctx);
+                        if (res_115 != null && res_115.Success) return res_115;
+                        res_115 = ParseCustomEditorDecl(text, offset, memo, ctx);
+                        if (res_115 != null && res_115.Success) return res_115;
+                        return null;
+                    }
+                case 61: if (ParserExtensions.MatchLiteral(text, offset, "}", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 4: if (ParserExtensions.MatchLiteral(text, offset, "\"", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 5: if (MatchDFA_Regex_4AF9C756(text, offset, out string mval_5)) return new ParseResult { Success = true, NewOffset = offset + mval_5.Length }; return null;
+                case 102: if (ParserExtensions.MatchLiteral(text, offset, "Properties", 10, true)) return new ParseResult { Success = true, NewOffset = offset + 10 }; return null;
+                case 103:
+                    {
+                        var res_103 = ParseProperty(text, offset, memo, ctx);
+                        return res_103 != null && res_103.Success && res_103.NewOffset > offset ? res_103 : null;
+                    }
+                case 99:
+                    {
+                        var res_99 = ParseAttribute(text, offset, memo, ctx);
+                        return res_99 != null && res_99.Success && res_99.NewOffset > offset ? res_99 : null;
+                    }
+                case 13: if (MatchDFA_AlphaWord_31C3CD1D(text, offset, out string mval_13)) return new ParseResult { Success = true, NewOffset = offset + mval_13.Length }; return null;
+                case 7: if (ParserExtensions.MatchLiteral(text, offset, "(", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 10: if (ParserExtensions.MatchLiteral(text, offset, ",", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 11: if (ParserExtensions.MatchLiteral(text, offset, ")", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 82: if (ParserExtensions.MatchLiteral(text, offset, "=", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 12: if (ParserExtensions.MatchLiteral(text, offset, "[", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
                 case 96: return ParseAttributeArgs(text, offset, memo, ctx);
-                case 97: if (ctx.MatchLiteral(text, offset, "Range", 5, true)) return new ParseResult { Success = true, NewOffset = offset + 5 }; return null;
-                case 93: if (ctx.MatchLiteral(text, offset, "SubShader", 9, true)) return new ParseResult { Success = true, NewOffset = offset + 9 }; return null;
-                case 88: if (ctx.MatchLiteral(text, offset, "Pass", 4, true)) return new ParseResult { Success = true, NewOffset = offset + 4 }; return null;
-                case 83: if (ctx.MatchLiteral(text, offset, "Tags", 4, true)) return new ParseResult { Success = true, NewOffset = offset + 4 }; return null;
-                case 87: if (ctx.MatchLiteral(text, offset, "Name", 4, true)) return new ParseResult { Success = true, NewOffset = offset + 4 }; return null;
+                case 14: if (ParserExtensions.MatchLiteral(text, offset, "]", 1, false)) return new ParseResult { Success = true, NewOffset = offset + 1 }; return null;
+                case 97: if (ParserExtensions.MatchLiteral(text, offset, "Range", 5, true)) return new ParseResult { Success = true, NewOffset = offset + 5 }; return null;
+                case 9: if (MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6(text, offset, out string mval_9)) return new ParseResult { Success = true, NewOffset = offset + mval_9.Length }; return null;
+                case 93: if (ParserExtensions.MatchLiteral(text, offset, "SubShader", 9, true)) return new ParseResult { Success = true, NewOffset = offset + 9 }; return null;
+                case 94:
+                    {
+                        ParseResult res_94;
+                        res_94 = ParsePassBlock(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseGrabPass(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseUsePass(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseTagsBlock(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseLODDecl(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseRenderState(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseIncludeBlock(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        res_94 = ParseProgramBlock(text, offset, memo, ctx);
+                        if (res_94 != null && res_94.Success && res_94.NewOffset > offset) return res_94;
+                        return null;
+                    }
+                case 88: if (ParserExtensions.MatchLiteral(text, offset, "Pass", 4, true)) return new ParseResult { Success = true, NewOffset = offset + 4 }; return null;
+                case 89:
+                    {
+                        ParseResult res_89;
+                        res_89 = ParseTagsBlock(text, offset, memo, ctx);
+                        if (res_89 != null && res_89.Success && res_89.NewOffset > offset) return res_89;
+                        res_89 = ParseNameDecl(text, offset, memo, ctx);
+                        if (res_89 != null && res_89.Success && res_89.NewOffset > offset) return res_89;
+                        res_89 = ParseLODDecl(text, offset, memo, ctx);
+                        if (res_89 != null && res_89.Success && res_89.NewOffset > offset) return res_89;
+                        res_89 = ParseRenderState(text, offset, memo, ctx);
+                        if (res_89 != null && res_89.Success && res_89.NewOffset > offset) return res_89;
+                        res_89 = ParseIncludeBlock(text, offset, memo, ctx);
+                        if (res_89 != null && res_89.Success && res_89.NewOffset > offset) return res_89;
+                        res_89 = ParseProgramBlock(text, offset, memo, ctx);
+                        if (res_89 != null && res_89.Success && res_89.NewOffset > offset) return res_89;
+                        return null;
+                    }
+                case 83: if (ParserExtensions.MatchLiteral(text, offset, "Tags", 4, true)) return new ParseResult { Success = true, NewOffset = offset + 4 }; return null;
+                case 84:
+                    {
+                        var res_84 = ParseTagEntry(text, offset, memo, ctx);
+                        return res_84 != null && res_84.Success && res_84.NewOffset > offset ? res_84 : null;
+                    }
+                case 87: if (ParserExtensions.MatchLiteral(text, offset, "Name", 4, true)) return new ParseResult { Success = true, NewOffset = offset + 4 }; return null;
                 case 80: if (MatchDFA_Digit_2BC193AE(text, offset, out string mval_80)) return new ParseResult { Success = true, NewOffset = offset + mval_80.Length }; return null;
-                case 75: if (ctx.MatchLiteral(text, offset, "Fog", 3, true)) return new ParseResult { Success = true, NewOffset = offset + 3 }; return null;
+                case 78:
+                    {
+                        ParseResult res_78;
+                        res_78 = ParseBlendCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseBlendOpCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseZWriteCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseZTestCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseZClipCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseCullCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseOffsetCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseColorMaskCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseAlphaToMaskCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseStencilBlock(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseColorMaterialCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseLightingCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseConservativeCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseAlphaTestCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseFogBlock(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        res_78 = ParseSeparateSpecularCommand(text, offset, memo, ctx);
+                        if (res_78 != null && res_78.Success && res_78.NewOffset > offset) return res_78;
+                        return null;
+                    }
+                case 18: return ParseBlendFactor(text, offset, memo, ctx);
+                case 19: return ParseBlendAlpha(text, offset, memo, ctx);
+                case 23: return ParseBlendOperation(text, offset, memo, ctx);
+                case 24: return ParseBlendOpAlpha(text, offset, memo, ctx);
+                case 27: return ParseOneOffValue(text, offset, memo, ctx);
+                case 30: return ParseCompareFunction(text, offset, memo, ctx);
+                case 58: if (ParserExtensions.MatchLiteral(text, offset, "Stencil", 7, true)) return new ParseResult { Success = true, NewOffset = offset + 7 }; return null;
+                case 60:
+                    {
+                        ParseResult res_60;
+                        res_60 = ParseStencilCompBack(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilPassBack(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilFailBack(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilZFailBack(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilCompFront(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilPassFront(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilFailFront(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilZFailFront(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilRef(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilReadMask(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilWriteMask(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilComp(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilPass(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilFail(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        res_60 = ParseStencilZFail(text, offset, memo, ctx);
+                        if (res_60 != null && res_60.Success && res_60.NewOffset > offset) return res_60;
+                        return null;
+                    }
+                case 47: return ParseStencilOpValue(text, offset, memo, ctx);
+                case 42: return ParseStencilValue(text, offset, memo, ctx);
+                case 75: if (ParserExtensions.MatchLiteral(text, offset, "Fog", 3, true)) return new ParseResult { Success = true, NewOffset = offset + 3 }; return null;
+                case 76:
+                    {
+                        ParseResult res_76;
+                        res_76 = ParseFogStateMode(text, offset, memo, ctx);
+                        if (res_76 != null && res_76.Success) return res_76;
+                        res_76 = ParseFogStateColor(text, offset, memo, ctx);
+                        if (res_76 != null && res_76.Success) return res_76;
+                        res_76 = ParseFogStateDensity(text, offset, memo, ctx);
+                        if (res_76 != null && res_76.Success) return res_76;
+                        res_76 = ParseFogStateRange(text, offset, memo, ctx);
+                        if (res_76 != null && res_76.Success) return res_76;
+                        return null;
+                    }
+                case 71: return ParseFogMode(text, offset, memo, ctx);
+                case 72: if (ParserExtensions.MatchLiteral(text, offset, "Color", 5, true)) return new ParseResult { Success = true, NewOffset = offset + 5 }; return null;
                 case 73: return ParseVectorLiteral(text, offset, memo, ctx);
-                case 90: if (ctx.MatchLiteral(text, offset, "GrabPass", 8, true)) return new ParseResult { Success = true, NewOffset = offset + 8 }; return null;
+                case 90: if (ParserExtensions.MatchLiteral(text, offset, "GrabPass", 8, true)) return new ParseResult { Success = true, NewOffset = offset + 8 }; return null;
                 case 91: return ParseString(text, offset, memo, ctx);
-                case 92: if (ctx.MatchLiteral(text, offset, "UsePass", 7, true)) return new ParseResult { Success = true, NewOffset = offset + 7 }; return null;
-                case 104: if (ctx.MatchLiteral(text, offset, "Category", 8, true)) return new ParseResult { Success = true, NewOffset = offset + 8 }; return null;
+                case 92: if (ParserExtensions.MatchLiteral(text, offset, "UsePass", 7, true)) return new ParseResult { Success = true, NewOffset = offset + 7 }; return null;
+                case 104: if (ParserExtensions.MatchLiteral(text, offset, "Category", 8, true)) return new ParseResult { Success = true, NewOffset = offset + 8 }; return null;
                 case 105: return ParseTagsBlock(text, offset, memo, ctx);
                 case 106: return ParseLODDecl(text, offset, memo, ctx);
-                case 107: return ParseRenderState(text, offset, memo, ctx);
-                case 111: if (ctx.MatchLiteral(text, offset, "CustomEditor", 12, true)) return new ParseResult { Success = true, NewOffset = offset + 12 }; return null;
+                case 107:
+                    {
+                        var res_107 = ParseRenderState(text, offset, memo, ctx);
+                        return res_107 != null && res_107.Success && res_107.NewOffset > offset ? res_107 : null;
+                    }
+                case 108:
+                    {
+                        ParseResult res_108;
+                        res_108 = ParseSubShaderBlock(text, offset, memo, ctx);
+                        if (res_108 != null && res_108.Success && res_108.NewOffset > offset) return res_108;
+                        res_108 = ParseTagsBlock(text, offset, memo, ctx);
+                        if (res_108 != null && res_108.Success && res_108.NewOffset > offset) return res_108;
+                        res_108 = ParseLODDecl(text, offset, memo, ctx);
+                        if (res_108 != null && res_108.Success && res_108.NewOffset > offset) return res_108;
+                        res_108 = ParseRenderState(text, offset, memo, ctx);
+                        if (res_108 != null && res_108.Success && res_108.NewOffset > offset) return res_108;
+                        res_108 = ParseIncludeBlock(text, offset, memo, ctx);
+                        if (res_108 != null && res_108.Success && res_108.NewOffset > offset) return res_108;
+                        res_108 = ParseProgramBlock(text, offset, memo, ctx);
+                        if (res_108 != null && res_108.Success && res_108.NewOffset > offset) return res_108;
+                        return null;
+                    }
+                case 111: if (ParserExtensions.MatchLiteral(text, offset, "CustomEditor", 12, true)) return new ParseResult { Success = true, NewOffset = offset + 12 }; return null;
                 default: return null;
             }
         }
@@ -4629,7 +5526,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_1 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_1, out int newOffset_1);
+                bool matched_1 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_1, out int newOffset_1);
                 if (matched_1)
                 {
                     if (parsedNode_1 != null && (parsedNode_1.Width > 0 || parsedNode_1.Structure == NodeStructure.Eof)) results.Add(parsedNode_1);
@@ -4663,7 +5560,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_2 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_2, out int newOffset_2);
+                bool matched_2 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_2, out int newOffset_2);
                 if (matched_2)
                 {
                     if (parsedNode_2 != null && (parsedNode_2.Width > 0 || parsedNode_2.Structure == NodeStructure.Eof)) results.Add(parsedNode_2);
@@ -4687,7 +5584,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_3 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_3, out int newOffset_3);
+                bool matched_3 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_3, out int newOffset_3);
                 if (matched_3)
                 {
                     if (parsedNode_3 != null && (parsedNode_3.Width > 0 || parsedNode_3.Structure == NodeStructure.Eof)) results.Add(parsedNode_3);
@@ -4721,7 +5618,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_4 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_4, out int newOffset_4);
+                bool matched_4 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_4, out int newOffset_4);
                 if (matched_4)
                 {
                     if (parsedNode_4 != null && (parsedNode_4.Width > 0 || parsedNode_4.Structure == NodeStructure.Eof)) results.Add(parsedNode_4);
@@ -4745,7 +5642,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_5 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_5, out int newOffset_5);
+                bool matched_5 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_5, out int newOffset_5);
                 if (matched_5)
                 {
                     if (parsedNode_5 != null && (parsedNode_5.Width > 0 || parsedNode_5.Structure == NodeStructure.Eof)) results.Add(parsedNode_5);
@@ -4765,7 +5662,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 8)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 8, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 8, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -4779,7 +5676,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_6 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_6, out int newOffset_6);
+                bool matched_6 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_6, out int newOffset_6);
                 if (matched_6)
                 {
                     if (parsedNode_6 != null && (parsedNode_6.Width > 0 || parsedNode_6.Structure == NodeStructure.Eof)) results.Add(parsedNode_6);
@@ -4803,7 +5700,7 @@ public enum NodeType
             {
                 int startOffset_113 = currentOffset;
                 int optErrors_113 = ctx.RecoveredErrors.Count;
-                bool matched_7 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 113, ParsePropertiesBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_7, out int newOffset_7);
+                bool matched_7 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 113, ParsePropertiesBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_7, out int newOffset_7);
                 if (matched_7)
                 {
                     if (parsedNode_7 != null && (parsedNode_7.Width > 0 || parsedNode_7.Structure == NodeStructure.Eof)) results.Add(parsedNode_7);
@@ -4827,7 +5724,7 @@ public enum NodeType
               {
                   int startOffset_114 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -4839,25 +5736,26 @@ public enum NodeType
                         int loopErrors_114_branch = ctx.RecoveredErrors.Count;
                         int startOffset_8 = currentOffset;
       
-        bool matched_10 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_10, out int newOffset_10);
+        bool matched_10 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_10, out int newOffset_10);
         if (matched_10) {
            currentOffset = newOffset_10;
         }
       
       int savedOffsetBefInner_8 = currentOffset;
-      bool matched_9 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseSubShaderBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_9, out int newOffset_9);
+      bool matched_9 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseSubShaderBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_9, out int newOffset_9);
       bool matched_8 = matched_9;
       int newOffset_8 = newOffset_9;
       GreenNode parsedNode_8 = parsedNode_9;
       if (matched_8) {
           currentOffset = newOffset_8;
           
-        bool matched_11 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_11, out int newOffset_11);
+        bool matched_11 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_11, out int newOffset_11);
         if (matched_11) {
            currentOffset = newOffset_11;
         }
       
           newOffset_8 = currentOffset;
+          if ((matched_10 && parsedNode_10 != null && parsedNode_10.Width > 0) || (matched_11 && parsedNode_11 != null && parsedNode_11.Width > 0)) { parsedNode_8 = SyntaxGreenNode.Create(NodeType.SubShaderBlock, NodeStructure.Node, new List<GreenNode> { ((matched_10 && parsedNode_10 != null && parsedNode_10.Width > 0) ? parsedNode_10 : null), parsedNode_9, ((matched_11 && parsedNode_11 != null && parsedNode_11.Width > 0) ? parsedNode_11 : null) }, 114, newOffset_8 - startOffset_8); }
           currentOffset = startOffset_8;
       } else {
           currentOffset = startOffset_8;
@@ -4882,25 +5780,26 @@ public enum NodeType
                         int loopErrors_114_branch = ctx.RecoveredErrors.Count;
                         int startOffset_12 = currentOffset;
       
-        bool matched_14 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_14, out int newOffset_14);
+        bool matched_14 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_14, out int newOffset_14);
         if (matched_14) {
            currentOffset = newOffset_14;
         }
       
       int savedOffsetBefInner_12 = currentOffset;
-      bool matched_13 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseCategoryBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_13, out int newOffset_13);
+      bool matched_13 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseCategoryBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_13, out int newOffset_13);
       bool matched_12 = matched_13;
       int newOffset_12 = newOffset_13;
       GreenNode parsedNode_12 = parsedNode_13;
       if (matched_12) {
           currentOffset = newOffset_12;
           
-        bool matched_15 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_15, out int newOffset_15);
+        bool matched_15 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 114, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_15, out int newOffset_15);
         if (matched_15) {
            currentOffset = newOffset_15;
         }
       
           newOffset_12 = currentOffset;
+          if ((matched_14 && parsedNode_14 != null && parsedNode_14.Width > 0) || (matched_15 && parsedNode_15 != null && parsedNode_15.Width > 0)) { parsedNode_12 = SyntaxGreenNode.Create(NodeType.CategoryBlock, NodeStructure.Node, new List<GreenNode> { ((matched_14 && parsedNode_14 != null && parsedNode_14.Width > 0) ? parsedNode_14 : null), parsedNode_13, ((matched_15 && parsedNode_15 != null && parsedNode_15.Width > 0) ? parsedNode_15 : null) }, 114, newOffset_12 - startOffset_12); }
           currentOffset = startOffset_12;
       } else {
           currentOffset = startOffset_12;
@@ -4935,7 +5834,7 @@ public enum NodeType
                   }
                   else
                   {
-                      if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 114, 11, "Expected at least one occurrence in loop", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
+                      if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 114, 11, "Expected at least one occurrence of SubShaderBlock or CategoryBlock", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
                         return failRes;
                   }
               }
@@ -4962,7 +5861,7 @@ public enum NodeType
                     {
                         int optListErrors_115_branch = ctx.RecoveredErrors.Count;
                         int savedOffset_16 = currentOffset;
-                        bool matched_16 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 115, ParseFallbackDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_16, out int newOffset_16);
+                        bool matched_16 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 115, ParseFallbackDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_16, out int newOffset_16);
                         bool isBranchMatched_16 = false;
                         if (matched_16 && newOffset_16 > savedOffset_16)
                         {
@@ -4987,7 +5886,7 @@ public enum NodeType
                     {
                         int optListErrors_115_branch = ctx.RecoveredErrors.Count;
                         int savedOffset_17 = currentOffset;
-                        bool matched_17 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 115, ParseCustomEditorDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_17, out int newOffset_17);
+                        bool matched_17 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 115, ParseCustomEditorDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_17, out int newOffset_17);
                         bool isBranchMatched_17 = false;
                         if (matched_17 && newOffset_17 > savedOffset_17)
                         {
@@ -5022,7 +5921,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_18 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_18, out int newOffset_18);
+                bool matched_18 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_18, out int newOffset_18);
                 if (matched_18)
                 {
                     if (parsedNode_18 != null && (parsedNode_18.Width > 0 || parsedNode_18.Structure == NodeStructure.Eof)) results.Add(parsedNode_18);
@@ -5042,7 +5941,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 14)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 14, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 14, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5056,7 +5955,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_19 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_19, out int newOffset_19);
+                bool matched_19 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_19, out int newOffset_19);
                 if (matched_19)
                 {
                     if (parsedNode_19 != null && (parsedNode_19.Width > 0 || parsedNode_19.Structure == NodeStructure.Eof)) results.Add(parsedNode_19);
@@ -5078,7 +5977,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -5117,7 +6016,7 @@ public enum NodeType
               {
                   int startOffset_1 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -5127,7 +6026,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_1_branch = ctx.RecoveredErrors.Count;
-                        bool matched_20 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 1, 0, MatchDFA_Space_A366AA5B, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_20, out int newOffset_20);
+                        bool matched_20 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 1, 0, MatchDFA_Space_A366AA5B, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_20, out int newOffset_20);
                         if (matched_20 && newOffset_20 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -5145,7 +6044,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_1_branch = ctx.RecoveredErrors.Count;
-                        bool matched_21 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 1, 1, MatchDFA_Space_S_CA9234EA, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_21, out int newOffset_21);
+                        bool matched_21 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 1, 1, MatchDFA_Space_S_CA9234EA, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_21, out int newOffset_21);
                         if (matched_21 && newOffset_21 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -5183,7 +6082,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -5222,7 +6121,7 @@ public enum NodeType
               {
                   int startOffset_2 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -5232,7 +6131,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_2_branch = ctx.RecoveredErrors.Count;
-                        bool matched_22 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 2, 2, MatchDFA_Tab_7E5B50C4, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_22, out int newOffset_22);
+                        bool matched_22 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 2, 2, MatchDFA_Tab_7E5B50C4, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_22, out int newOffset_22);
                         if (matched_22 && newOffset_22 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -5250,7 +6149,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_2_branch = ctx.RecoveredErrors.Count;
-                        bool matched_23 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 2, 1, MatchDFA_Space_S_CA9234EA, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_23, out int newOffset_23);
+                        bool matched_23 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 2, 1, MatchDFA_Space_S_CA9234EA, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_23, out int newOffset_23);
                         if (matched_23 && newOffset_23 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -5290,7 +6189,7 @@ public enum NodeType
             {
                 int startOffset_3 = currentOffset;
                 int optErrors_3 = ctx.RecoveredErrors.Count;
-                bool matched_24 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 3, 3, MatchDFA_CarriageReturn_Newline_5436FBB4, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_24, out int newOffset_24);
+                bool matched_24 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 3, 3, MatchDFA_CarriageReturn_Newline_5436FBB4, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_24, out int newOffset_24);
                 if (matched_24)
                 {
                     if (parsedNode_24 != null && (parsedNode_24.Width > 0 || parsedNode_24.Structure == NodeStructure.Eof)) results.Add(parsedNode_24);
@@ -5312,7 +6211,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -5347,7 +6246,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "\"" (id: 4), (uniqueId: 19)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 4, 19, '\"', "\"", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"\"\"", out var failRes_4))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 4, 19, '\"', "\"", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: \"", out var failRes_4))
                 return failRes_4;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5367,7 +6266,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "\"" (id: 4), (uniqueId: 21)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 4, 21, '\"', "\"", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"\"\"", out var failRes_4))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 4, 21, '\"', "\"", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: \"", out var failRes_4))
                 return failRes_4;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5379,7 +6278,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -5418,7 +6317,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_25 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_25, out int newOffset_25);
+                bool matched_25 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_25, out int newOffset_25);
                 if (matched_25)
                 {
                     if (parsedNode_25 != null && (parsedNode_25.Width > 0 || parsedNode_25.Structure == NodeStructure.Eof)) results.Add(parsedNode_25);
@@ -5452,7 +6351,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_26 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_26, out int newOffset_26);
+                bool matched_26 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_26, out int newOffset_26);
                 if (matched_26)
                 {
                     if (parsedNode_26 != null && (parsedNode_26.Width > 0 || parsedNode_26.Structure == NodeStructure.Eof)) results.Add(parsedNode_26);
@@ -5476,7 +6375,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_27 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_27, out int newOffset_27);
+                bool matched_27 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_27, out int newOffset_27);
                 if (matched_27)
                 {
                     if (parsedNode_27 != null && (parsedNode_27.Width > 0 || parsedNode_27.Structure == NodeStructure.Eof)) results.Add(parsedNode_27);
@@ -5496,7 +6395,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 26)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 26, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 26, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5510,7 +6409,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_28 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_28, out int newOffset_28);
+                bool matched_28 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_28, out int newOffset_28);
                 if (matched_28)
                 {
                     if (parsedNode_28 != null && (parsedNode_28.Width > 0 || parsedNode_28.Structure == NodeStructure.Eof)) results.Add(parsedNode_28);
@@ -5534,12 +6433,12 @@ public enum NodeType
               {
                   int startOffset_103 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
                       int loopErrors_103 = ctx.RecoveredErrors.Count;
-                      bool matched_29 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 103, ParseProperty, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_29, out int newOffset_29);
+                      bool matched_29 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 103, ParseProperty, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_29, out int newOffset_29);
                       if (matched_29 && newOffset_29 > beforeIterOffset)
                       {
                           loopResults.Add(parsedNode_29);
@@ -5569,7 +6468,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_30 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_30, out int newOffset_30);
+                bool matched_30 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_30, out int newOffset_30);
                 if (matched_30)
                 {
                     if (parsedNode_30 != null && (parsedNode_30.Width > 0 || parsedNode_30.Structure == NodeStructure.Eof)) results.Add(parsedNode_30);
@@ -5589,7 +6488,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 30)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 30, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 30, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5603,7 +6502,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_31 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_31, out int newOffset_31);
+                bool matched_31 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_31, out int newOffset_31);
                 if (matched_31)
                 {
                     if (parsedNode_31 != null && (parsedNode_31.Width > 0 || parsedNode_31.Structure == NodeStructure.Eof)) results.Add(parsedNode_31);
@@ -5625,7 +6524,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -5664,12 +6563,12 @@ public enum NodeType
               {
                   int startOffset_99 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
                       int loopErrors_99 = ctx.RecoveredErrors.Count;
-                      bool matched_32 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 99, ParseAttribute, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_32, out int newOffset_32);
+                      bool matched_32 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 99, ParseAttribute, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_32, out int newOffset_32);
                       if (matched_32 && newOffset_32 > beforeIterOffset)
                       {
                           loopResults.Add(parsedNode_32);
@@ -5699,7 +6598,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_33 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_33, out int newOffset_33);
+                bool matched_33 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_33, out int newOffset_33);
                 if (matched_33)
                 {
                     if (parsedNode_33 != null && (parsedNode_33.Width > 0 || parsedNode_33.Structure == NodeStructure.Eof)) results.Add(parsedNode_33);
@@ -5733,7 +6632,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_34 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_34, out int newOffset_34);
+                bool matched_34 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_34, out int newOffset_34);
                 if (matched_34)
                 {
                     if (parsedNode_34 != null && (parsedNode_34.Width > 0 || parsedNode_34.Structure == NodeStructure.Eof)) results.Add(parsedNode_34);
@@ -5757,7 +6656,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_35 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_35, out int newOffset_35);
+                bool matched_35 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_35, out int newOffset_35);
                 if (matched_35)
                 {
                     if (parsedNode_35 != null && (parsedNode_35.Width > 0 || parsedNode_35.Structure == NodeStructure.Eof)) results.Add(parsedNode_35);
@@ -5777,7 +6676,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 37)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 37, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"(\"", out var failRes_7))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 37, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5791,7 +6690,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_36 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_36, out int newOffset_36);
+                bool matched_36 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_36, out int newOffset_36);
                 if (matched_36)
                 {
                     if (parsedNode_36 != null && (parsedNode_36.Width > 0 || parsedNode_36.Structure == NodeStructure.Eof)) results.Add(parsedNode_36);
@@ -5825,7 +6724,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_37 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_37, out int newOffset_37);
+                bool matched_37 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_37, out int newOffset_37);
                 if (matched_37)
                 {
                     if (parsedNode_37 != null && (parsedNode_37.Width > 0 || parsedNode_37.Structure == NodeStructure.Eof)) results.Add(parsedNode_37);
@@ -5845,7 +6744,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 41)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 41, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 41, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -5859,7 +6758,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_38 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_38, out int newOffset_38);
+                bool matched_38 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_38, out int newOffset_38);
                 if (matched_38)
                 {
                     if (parsedNode_38 != null && (parsedNode_38.Width > 0 || parsedNode_38.Structure == NodeStructure.Eof)) results.Add(parsedNode_38);
@@ -5883,7 +6782,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_39 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_39, out int newOffset_39);
+                bool matched_39 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_39, out int newOffset_39);
                 if (matched_39)
                 {
                     if (parsedNode_39 != null && (parsedNode_39.Width > 0 || parsedNode_39.Structure == NodeStructure.Eof)) results.Add(parsedNode_39);
@@ -5915,8 +6814,7 @@ public enum NodeType
                 // Speculative alternative check 40
                 if (!choiceMatched_100)
                 {
-                    bool matched_40 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 100, ParseRangeType, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_40, out int newOffset_40);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_40 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 100, ParseRangeType, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_40, out int newOffset_40);
                     if (matched_40)
                     {
                         int branchErrorsCount_40 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -5938,13 +6836,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_40);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 41
                 if (!choiceMatched_100)
                 {
-                    bool matched_41 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "CubeArray", 9, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_41, out int newOffset_41);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_41 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "CubeArray", 9, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_41, out int newOffset_41);
                     if (matched_41)
                     {
                         int branchErrorsCount_41 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -5966,13 +6867,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_41);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 42
                 if (!choiceMatched_100)
                 {
-                    bool matched_42 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "2DArray", 7, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_42, out int newOffset_42);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_42 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "2DArray", 7, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_42, out int newOffset_42);
                     if (matched_42)
                     {
                         int branchErrorsCount_42 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -5994,13 +6898,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_42);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 43
                 if (!choiceMatched_100)
                 {
-                    bool matched_43 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Color", 5, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_43, out int newOffset_43);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_43 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Color", 5, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_43, out int newOffset_43);
                     if (matched_43)
                     {
                         int branchErrorsCount_43 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6022,13 +6929,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_43);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 44
                 if (!choiceMatched_100)
                 {
-                    bool matched_44 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "3D", 2, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_44, out int newOffset_44);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_44 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "3D", 2, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_44, out int newOffset_44);
                     if (matched_44)
                     {
                         int branchErrorsCount_44 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6050,13 +6960,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_44);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 45
                 if (!choiceMatched_100)
                 {
-                    bool matched_45 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "2D", 2, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_45, out int newOffset_45);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_45 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "2D", 2, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_45, out int newOffset_45);
                     if (matched_45)
                     {
                         int branchErrorsCount_45 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6078,13 +6991,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_45);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 46
                 if (!choiceMatched_100)
                 {
-                    bool matched_46 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Cube", 4, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_46, out int newOffset_46);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_46 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Cube", 4, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_46, out int newOffset_46);
                     if (matched_46)
                     {
                         int branchErrorsCount_46 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6106,13 +7022,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_46);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 47
                 if (!choiceMatched_100)
                 {
-                    bool matched_47 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Integer", 7, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_47, out int newOffset_47);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_47 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Integer", 7, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_47, out int newOffset_47);
                     if (matched_47)
                     {
                         int branchErrorsCount_47 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6134,13 +7053,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_47);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 48
                 if (!choiceMatched_100)
                 {
-                    bool matched_48 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Int", 3, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_48, out int newOffset_48);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_48 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Int", 3, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_48, out int newOffset_48);
                     if (matched_48)
                     {
                         int branchErrorsCount_48 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6162,13 +7084,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_48);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 49
                 if (!choiceMatched_100)
                 {
-                    bool matched_49 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Float", 5, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_49, out int newOffset_49);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_49 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Float", 5, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_49, out int newOffset_49);
                     if (matched_49)
                     {
                         int branchErrorsCount_49 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6190,13 +7115,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_49);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 50
                 if (!choiceMatched_100)
                 {
-                    bool matched_50 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Vector", 6, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_50, out int newOffset_50);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_50 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Vector", 6, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_50, out int newOffset_50);
                     if (matched_50)
                     {
                         int branchErrorsCount_50 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6218,13 +7146,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_50);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    }
                 }
 
                 // Speculative alternative check 51
                 if (!choiceMatched_100)
                 {
-                    bool matched_51 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Any", 3, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_51, out int newOffset_51);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
+                    bool matched_51 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 100, "Any", 3, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_51, out int newOffset_51);
                     if (matched_51)
                     {
                         int branchErrorsCount_51 = ctx.RecoveredErrors.Count - baseErrors_100;
@@ -6245,6 +7176,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_100, branchErrorsCount_51);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_100, ctx.RecoveredErrors.Count - baseErrors_100);
                     }
                 }
                 if (!choiceMatched_100 && backupNode_100 != null)
@@ -6274,7 +7209,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_52 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_52, out int newOffset_52);
+                bool matched_52 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_52, out int newOffset_52);
                 if (matched_52)
                 {
                     if (parsedNode_52 != null && (parsedNode_52.Width > 0 || parsedNode_52.Structure == NodeStructure.Eof)) results.Add(parsedNode_52);
@@ -6298,7 +7233,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_53 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_53, out int newOffset_53);
+                bool matched_53 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_53, out int newOffset_53);
                 if (matched_53)
                 {
                     if (parsedNode_53 != null && (parsedNode_53.Width > 0 || parsedNode_53.Structure == NodeStructure.Eof)) results.Add(parsedNode_53);
@@ -6318,7 +7253,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 47)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 47, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \")\"", out var failRes_11))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 47, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -6332,7 +7267,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_54 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_54, out int newOffset_54);
+                bool matched_54 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_54, out int newOffset_54);
                 if (matched_54)
                 {
                     if (parsedNode_54 != null && (parsedNode_54.Width > 0 || parsedNode_54.Structure == NodeStructure.Eof)) results.Add(parsedNode_54);
@@ -6356,7 +7291,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_55 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_55, out int newOffset_55);
+                bool matched_55 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_55, out int newOffset_55);
                 if (matched_55)
                 {
                     if (parsedNode_55 != null && (parsedNode_55.Width > 0 || parsedNode_55.Structure == NodeStructure.Eof)) results.Add(parsedNode_55);
@@ -6376,7 +7311,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "=" (id: 82), (uniqueId: 50)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 82, 50, '=', "=", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"=\"", out var failRes_82))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 82, 50, '=', "=", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: =", out var failRes_82))
                 return failRes_82;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -6390,7 +7325,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_56 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_56, out int newOffset_56);
+                bool matched_56 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_56, out int newOffset_56);
                 if (matched_56)
                 {
                     if (parsedNode_56 != null && (parsedNode_56.Width > 0 || parsedNode_56.Structure == NodeStructure.Eof)) results.Add(parsedNode_56);
@@ -6414,7 +7349,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_57 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_57, out int newOffset_57);
+                bool matched_57 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_57, out int newOffset_57);
                 if (matched_57)
                 {
                     if (parsedNode_57 != null && (parsedNode_57.Width > 0 || parsedNode_57.Structure == NodeStructure.Eof)) results.Add(parsedNode_57);
@@ -6446,8 +7381,7 @@ public enum NodeType
                 // Speculative alternative check 58
                 if (!choiceMatched_101)
                 {
-                    bool matched_58 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 101, ParseVectorLiteral, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_58, out int newOffset_58);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_101, ctx.RecoveredErrors.Count - baseErrors_101);
+                    bool matched_58 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 101, ParseVectorLiteral, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_58, out int newOffset_58);
                     if (matched_58)
                     {
                         int branchErrorsCount_58 = ctx.RecoveredErrors.Count - baseErrors_101;
@@ -6469,13 +7403,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_101, branchErrorsCount_58);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_101, ctx.RecoveredErrors.Count - baseErrors_101);
+                    }
                 }
 
                 // Speculative alternative check 59
                 if (!choiceMatched_101)
                 {
-                    bool matched_59 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 101, ParseTextureDefault, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_59, out int newOffset_59);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_101, ctx.RecoveredErrors.Count - baseErrors_101);
+                    bool matched_59 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 101, ParseTextureDefault, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_59, out int newOffset_59);
                     if (matched_59)
                     {
                         int branchErrorsCount_59 = ctx.RecoveredErrors.Count - baseErrors_101;
@@ -6497,13 +7434,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_101, branchErrorsCount_59);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_101, ctx.RecoveredErrors.Count - baseErrors_101);
+                    }
                 }
 
                 // Speculative alternative check 60
                 if (!choiceMatched_101)
                 {
-                    bool matched_60 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 101, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_60, out int newOffset_60);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_101, ctx.RecoveredErrors.Count - baseErrors_101);
+                    bool matched_60 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 101, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_60, out int newOffset_60);
                     if (matched_60)
                     {
                         int branchErrorsCount_60 = ctx.RecoveredErrors.Count - baseErrors_101;
@@ -6524,6 +7464,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_101, branchErrorsCount_60);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_101, ctx.RecoveredErrors.Count - baseErrors_101);
                     }
                 }
                 if (!choiceMatched_101 && backupNode_101 != null)
@@ -6553,7 +7497,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_61 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_61, out int newOffset_61);
+                bool matched_61 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_61, out int newOffset_61);
                 if (matched_61)
                 {
                     if (parsedNode_61 != null && (parsedNode_61.Width > 0 || parsedNode_61.Structure == NodeStructure.Eof)) results.Add(parsedNode_61);
@@ -6575,7 +7519,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -6614,7 +7558,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_62 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_62, out int newOffset_62);
+                bool matched_62 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_62, out int newOffset_62);
                 if (matched_62)
                 {
                     if (parsedNode_62 != null && (parsedNode_62.Width > 0 || parsedNode_62.Structure == NodeStructure.Eof)) results.Add(parsedNode_62);
@@ -6634,7 +7578,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "[" (id: 12), (uniqueId: 56)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 12, 56, '[', "[", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"[\"", out var failRes_12))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 12, 56, '[', "[", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: [", out var failRes_12))
                 return failRes_12;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -6648,7 +7592,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_63 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_63, out int newOffset_63);
+                bool matched_63 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_63, out int newOffset_63);
                 if (matched_63)
                 {
                     if (parsedNode_63 != null && (parsedNode_63.Width > 0 || parsedNode_63.Structure == NodeStructure.Eof)) results.Add(parsedNode_63);
@@ -6672,7 +7616,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_64 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_64, out int newOffset_64);
+                bool matched_64 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_64, out int newOffset_64);
                 if (matched_64)
                 {
                     if (parsedNode_64 != null && (parsedNode_64.Width > 0 || parsedNode_64.Structure == NodeStructure.Eof)) results.Add(parsedNode_64);
@@ -6706,7 +7650,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_65 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_65, out int newOffset_65);
+                bool matched_65 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_65, out int newOffset_65);
                 if (matched_65)
                 {
                     if (parsedNode_65 != null && (parsedNode_65.Width > 0 || parsedNode_65.Structure == NodeStructure.Eof)) results.Add(parsedNode_65);
@@ -6730,7 +7674,7 @@ public enum NodeType
             {
                 int startOffset_96 = currentOffset;
                 int optErrors_96 = ctx.RecoveredErrors.Count;
-                bool matched_66 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 96, ParseAttributeArgs, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_66, out int newOffset_66);
+                bool matched_66 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 96, ParseAttributeArgs, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_66, out int newOffset_66);
                 if (matched_66)
                 {
                     if (parsedNode_66 != null && (parsedNode_66.Width > 0 || parsedNode_66.Structure == NodeStructure.Eof)) results.Add(parsedNode_66);
@@ -6754,7 +7698,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_67 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_67, out int newOffset_67);
+                bool matched_67 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_67, out int newOffset_67);
                 if (matched_67)
                 {
                     if (parsedNode_67 != null && (parsedNode_67.Width > 0 || parsedNode_67.Structure == NodeStructure.Eof)) results.Add(parsedNode_67);
@@ -6774,7 +7718,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "]" (id: 14), (uniqueId: 63)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 14, 63, ']', "]", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"]\"", out var failRes_14))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 14, 63, ']', "]", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ]", out var failRes_14))
                 return failRes_14;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -6788,7 +7732,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_68 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_68, out int newOffset_68);
+                bool matched_68 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_68, out int newOffset_68);
                 if (matched_68)
                 {
                     if (parsedNode_68 != null && (parsedNode_68.Width > 0 || parsedNode_68.Structure == NodeStructure.Eof)) results.Add(parsedNode_68);
@@ -6810,7 +7754,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -6849,7 +7793,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_69 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_69, out int newOffset_69);
+                bool matched_69 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_69, out int newOffset_69);
                 if (matched_69)
                 {
                     if (parsedNode_69 != null && (parsedNode_69.Width > 0 || parsedNode_69.Structure == NodeStructure.Eof)) results.Add(parsedNode_69);
@@ -6869,7 +7813,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 66)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 66, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"(\"", out var failRes_7))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 66, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -6883,7 +7827,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_70 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_70, out int newOffset_70);
+                bool matched_70 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_70, out int newOffset_70);
                 if (matched_70)
                 {
                     if (parsedNode_70 != null && (parsedNode_70.Width > 0 || parsedNode_70.Structure == NodeStructure.Eof)) results.Add(parsedNode_70);
@@ -6906,30 +7850,31 @@ public enum NodeType
             if (!panicked)
             {
                 int startOffset_95 = currentOffset;
-                var listResults = new List<GreenNode>();
+                var listResults = new List<GreenNode>(8);
                 
                 int listErrors_95_first = ctx.RecoveredErrors.Count;
                 int startOffset_71 = currentOffset;
       
-        bool matched_75 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_75, out int newOffset_75);
+        bool matched_75 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_75, out int newOffset_75);
         if (matched_75) {
            currentOffset = newOffset_75;
         }
       
       int savedOffsetBefInner_71 = currentOffset;
-      bool matched_74 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_74, out int newOffset_74);
+      bool matched_74 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_74, out int newOffset_74);
       bool matched_71 = matched_74;
       int newOffset_71 = newOffset_74;
       GreenNode parsedNode_71 = parsedNode_74;
       if (matched_71) {
           currentOffset = newOffset_71;
           
-        bool matched_76 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_76, out int newOffset_76);
+        bool matched_76 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_76, out int newOffset_76);
         if (matched_76) {
            currentOffset = newOffset_76;
         }
       
           newOffset_71 = currentOffset;
+          if ((matched_75 && parsedNode_75 != null && parsedNode_75.Width > 0) || (matched_76 && parsedNode_76 != null && parsedNode_76.Width > 0)) { parsedNode_71 = SyntaxGreenNode.Create(NodeType.String, NodeStructure.Node, new List<GreenNode> { ((matched_75 && parsedNode_75 != null && parsedNode_75.Width > 0) ? parsedNode_75 : null), parsedNode_74, ((matched_76 && parsedNode_76 != null && parsedNode_76.Width > 0) ? parsedNode_76 : null) }, 95, newOffset_71 - startOffset_71); }
           currentOffset = startOffset_71;
       } else {
           currentOffset = startOffset_71;
@@ -6948,7 +7893,7 @@ public enum NodeType
 
                         int startOffset_73 = currentOffset;
       
-        bool matched_84 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_84, out int newOffset_84);
+        bool matched_84 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_84, out int newOffset_84);
         if (matched_84) {
            currentOffset = newOffset_84;
         }
@@ -6956,25 +7901,26 @@ public enum NodeType
       int savedOffsetBefInner_73 = currentOffset;
       int startOffset_80 = currentOffset;
       
-        bool matched_82 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_82, out int newOffset_82);
+        bool matched_82 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_82, out int newOffset_82);
         if (matched_82) {
            currentOffset = newOffset_82;
         }
       
       int savedOffsetBefInner_80 = currentOffset;
-      bool matched_81 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 95, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_81, out int newOffset_81);
+      bool matched_81 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 95, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_81, out int newOffset_81);
       bool matched_80 = matched_81;
       int newOffset_80 = newOffset_81;
       GreenNode parsedNode_80 = parsedNode_81;
       if (matched_80) {
           currentOffset = newOffset_80;
           
-        bool matched_83 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_83, out int newOffset_83);
+        bool matched_83 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_83, out int newOffset_83);
         if (matched_83) {
            currentOffset = newOffset_83;
         }
       
           newOffset_80 = currentOffset;
+          
           currentOffset = startOffset_80;
       } else {
           currentOffset = startOffset_80;
@@ -6986,12 +7932,13 @@ public enum NodeType
       if (matched_73) {
           currentOffset = newOffset_73;
           
-        bool matched_85 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_85, out int newOffset_85);
+        bool matched_85 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_85, out int newOffset_85);
         if (matched_85) {
            currentOffset = newOffset_85;
         }
       
           newOffset_73 = currentOffset;
+          
           currentOffset = startOffset_73;
       } else {
           currentOffset = startOffset_73;
@@ -7006,25 +7953,26 @@ public enum NodeType
                             currentOffset = postSepOffset;
                             int startOffset_72 = currentOffset;
       
-        bool matched_78 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_78, out int newOffset_78);
+        bool matched_78 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_78, out int newOffset_78);
         if (matched_78) {
            currentOffset = newOffset_78;
         }
       
       int savedOffsetBefInner_72 = currentOffset;
-      bool matched_77 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_77, out int newOffset_77);
+      bool matched_77 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_77, out int newOffset_77);
       bool matched_72 = matched_77;
       int newOffset_72 = newOffset_77;
       GreenNode parsedNode_72 = parsedNode_77;
       if (matched_72) {
           currentOffset = newOffset_72;
           
-        bool matched_79 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_79, out int newOffset_79);
+        bool matched_79 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 95, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_79, out int newOffset_79);
         if (matched_79) {
            currentOffset = newOffset_79;
         }
       
           newOffset_72 = currentOffset;
+          if ((matched_78 && parsedNode_78 != null && parsedNode_78.Width > 0) || (matched_79 && parsedNode_79 != null && parsedNode_79.Width > 0)) { parsedNode_72 = SyntaxGreenNode.Create(NodeType.String, NodeStructure.Node, new List<GreenNode> { ((matched_78 && parsedNode_78 != null && parsedNode_78.Width > 0) ? parsedNode_78 : null), parsedNode_77, ((matched_79 && parsedNode_79 != null && parsedNode_79.Width > 0) ? parsedNode_79 : null) }, 95, newOffset_72 - startOffset_72); }
           currentOffset = startOffset_72;
       } else {
           currentOffset = startOffset_72;
@@ -7057,7 +8005,7 @@ public enum NodeType
                 else
                 {
                     ctx.RecoveredErrors.RemoveRange(listErrors_95_first, ctx.RecoveredErrors.Count - listErrors_95_first);
-                    if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 95, 68, "Expected first item in separated list", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
+                    if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 95, 68, "Expected first item (string) in separated list", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
                         return failRes;
                 }
             }
@@ -7073,7 +8021,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_86 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_86, out int newOffset_86);
+                bool matched_86 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_86, out int newOffset_86);
                 if (matched_86)
                 {
                     if (parsedNode_86 != null && (parsedNode_86.Width > 0 || parsedNode_86.Structure == NodeStructure.Eof)) results.Add(parsedNode_86);
@@ -7093,7 +8041,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 70)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 70, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \")\"", out var failRes_11))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 70, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7107,7 +8055,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_87 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_87, out int newOffset_87);
+                bool matched_87 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_87, out int newOffset_87);
                 if (matched_87)
                 {
                     if (parsedNode_87 != null && (parsedNode_87.Width > 0 || parsedNode_87.Structure == NodeStructure.Eof)) results.Add(parsedNode_87);
@@ -7129,7 +8077,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -7168,7 +8116,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_88 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_88, out int newOffset_88);
+                bool matched_88 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_88, out int newOffset_88);
                 if (matched_88)
                 {
                     if (parsedNode_88 != null && (parsedNode_88.Width > 0 || parsedNode_88.Structure == NodeStructure.Eof)) results.Add(parsedNode_88);
@@ -7202,7 +8150,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_89 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_89, out int newOffset_89);
+                bool matched_89 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_89, out int newOffset_89);
                 if (matched_89)
                 {
                     if (parsedNode_89 != null && (parsedNode_89.Width > 0 || parsedNode_89.Structure == NodeStructure.Eof)) results.Add(parsedNode_89);
@@ -7226,7 +8174,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_90 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_90, out int newOffset_90);
+                bool matched_90 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_90, out int newOffset_90);
                 if (matched_90)
                 {
                     if (parsedNode_90 != null && (parsedNode_90.Width > 0 || parsedNode_90.Structure == NodeStructure.Eof)) results.Add(parsedNode_90);
@@ -7246,7 +8194,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 76)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 76, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"(\"", out var failRes_7))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 76, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7260,7 +8208,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_91 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_91, out int newOffset_91);
+                bool matched_91 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_91, out int newOffset_91);
                 if (matched_91)
                 {
                     if (parsedNode_91 != null && (parsedNode_91.Width > 0 || parsedNode_91.Structure == NodeStructure.Eof)) results.Add(parsedNode_91);
@@ -7284,7 +8232,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_92 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_92, out int newOffset_92);
+                bool matched_92 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_92, out int newOffset_92);
                 if (matched_92)
                 {
                     if (parsedNode_92 != null && (parsedNode_92.Width > 0 || parsedNode_92.Structure == NodeStructure.Eof)) results.Add(parsedNode_92);
@@ -7318,7 +8266,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_93 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_93, out int newOffset_93);
+                bool matched_93 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_93, out int newOffset_93);
                 if (matched_93)
                 {
                     if (parsedNode_93 != null && (parsedNode_93.Width > 0 || parsedNode_93.Structure == NodeStructure.Eof)) results.Add(parsedNode_93);
@@ -7342,7 +8290,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_94 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_94, out int newOffset_94);
+                bool matched_94 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_94, out int newOffset_94);
                 if (matched_94)
                 {
                     if (parsedNode_94 != null && (parsedNode_94.Width > 0 || parsedNode_94.Structure == NodeStructure.Eof)) results.Add(parsedNode_94);
@@ -7362,7 +8310,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 82)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 82, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 82, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7376,7 +8324,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_95 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_95, out int newOffset_95);
+                bool matched_95 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_95, out int newOffset_95);
                 if (matched_95)
                 {
                     if (parsedNode_95 != null && (parsedNode_95.Width > 0 || parsedNode_95.Structure == NodeStructure.Eof)) results.Add(parsedNode_95);
@@ -7400,7 +8348,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_96 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_96, out int newOffset_96);
+                bool matched_96 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_96, out int newOffset_96);
                 if (matched_96)
                 {
                     if (parsedNode_96 != null && (parsedNode_96.Width > 0 || parsedNode_96.Structure == NodeStructure.Eof)) results.Add(parsedNode_96);
@@ -7434,7 +8382,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_97 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_97, out int newOffset_97);
+                bool matched_97 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_97, out int newOffset_97);
                 if (matched_97)
                 {
                     if (parsedNode_97 != null && (parsedNode_97.Width > 0 || parsedNode_97.Structure == NodeStructure.Eof)) results.Add(parsedNode_97);
@@ -7458,7 +8406,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_98 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_98, out int newOffset_98);
+                bool matched_98 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_98, out int newOffset_98);
                 if (matched_98)
                 {
                     if (parsedNode_98 != null && (parsedNode_98.Width > 0 || parsedNode_98.Structure == NodeStructure.Eof)) results.Add(parsedNode_98);
@@ -7478,7 +8426,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 88)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 88, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \")\"", out var failRes_11))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 88, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7492,7 +8440,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_99 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_99, out int newOffset_99);
+                bool matched_99 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_99, out int newOffset_99);
                 if (matched_99)
                 {
                     if (parsedNode_99 != null && (parsedNode_99.Width > 0 || parsedNode_99.Structure == NodeStructure.Eof)) results.Add(parsedNode_99);
@@ -7514,7 +8462,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -7553,7 +8501,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_100 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_100, out int newOffset_100);
+                bool matched_100 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_100, out int newOffset_100);
                 if (matched_100)
                 {
                     if (parsedNode_100 != null && (parsedNode_100.Width > 0 || parsedNode_100.Structure == NodeStructure.Eof)) results.Add(parsedNode_100);
@@ -7573,7 +8521,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "(" (id: 7), (uniqueId: 91)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 91, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"(\"", out var failRes_7))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 7, 91, '(', "(", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: (", out var failRes_7))
                 return failRes_7;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7587,7 +8535,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_101 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_101, out int newOffset_101);
+                bool matched_101 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_101, out int newOffset_101);
                 if (matched_101)
                 {
                     if (parsedNode_101 != null && (parsedNode_101.Width > 0 || parsedNode_101.Structure == NodeStructure.Eof)) results.Add(parsedNode_101);
@@ -7611,7 +8559,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_102 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_102, out int newOffset_102);
+                bool matched_102 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_102, out int newOffset_102);
                 if (matched_102)
                 {
                     if (parsedNode_102 != null && (parsedNode_102.Width > 0 || parsedNode_102.Structure == NodeStructure.Eof)) results.Add(parsedNode_102);
@@ -7645,7 +8593,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_103 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_103, out int newOffset_103);
+                bool matched_103 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_103, out int newOffset_103);
                 if (matched_103)
                 {
                     if (parsedNode_103 != null && (parsedNode_103.Width > 0 || parsedNode_103.Structure == NodeStructure.Eof)) results.Add(parsedNode_103);
@@ -7669,7 +8617,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_104 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_104, out int newOffset_104);
+                bool matched_104 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_104, out int newOffset_104);
                 if (matched_104)
                 {
                     if (parsedNode_104 != null && (parsedNode_104.Width > 0 || parsedNode_104.Structure == NodeStructure.Eof)) results.Add(parsedNode_104);
@@ -7689,7 +8637,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 97)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 97, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 97, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7703,7 +8651,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_105 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_105, out int newOffset_105);
+                bool matched_105 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_105, out int newOffset_105);
                 if (matched_105)
                 {
                     if (parsedNode_105 != null && (parsedNode_105.Width > 0 || parsedNode_105.Structure == NodeStructure.Eof)) results.Add(parsedNode_105);
@@ -7727,7 +8675,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_106 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_106, out int newOffset_106);
+                bool matched_106 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_106, out int newOffset_106);
                 if (matched_106)
                 {
                     if (parsedNode_106 != null && (parsedNode_106.Width > 0 || parsedNode_106.Structure == NodeStructure.Eof)) results.Add(parsedNode_106);
@@ -7761,7 +8709,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_107 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_107, out int newOffset_107);
+                bool matched_107 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_107, out int newOffset_107);
                 if (matched_107)
                 {
                     if (parsedNode_107 != null && (parsedNode_107.Width > 0 || parsedNode_107.Structure == NodeStructure.Eof)) results.Add(parsedNode_107);
@@ -7785,7 +8733,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_108 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_108, out int newOffset_108);
+                bool matched_108 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_108, out int newOffset_108);
                 if (matched_108)
                 {
                     if (parsedNode_108 != null && (parsedNode_108.Width > 0 || parsedNode_108.Structure == NodeStructure.Eof)) results.Add(parsedNode_108);
@@ -7805,7 +8753,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 103)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 103, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 103, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7819,7 +8767,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_109 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_109, out int newOffset_109);
+                bool matched_109 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_109, out int newOffset_109);
                 if (matched_109)
                 {
                     if (parsedNode_109 != null && (parsedNode_109.Width > 0 || parsedNode_109.Structure == NodeStructure.Eof)) results.Add(parsedNode_109);
@@ -7843,7 +8791,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_110 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_110, out int newOffset_110);
+                bool matched_110 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_110, out int newOffset_110);
                 if (matched_110)
                 {
                     if (parsedNode_110 != null && (parsedNode_110.Width > 0 || parsedNode_110.Structure == NodeStructure.Eof)) results.Add(parsedNode_110);
@@ -7877,7 +8825,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_111 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_111, out int newOffset_111);
+                bool matched_111 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_111, out int newOffset_111);
                 if (matched_111)
                 {
                     if (parsedNode_111 != null && (parsedNode_111.Width > 0 || parsedNode_111.Structure == NodeStructure.Eof)) results.Add(parsedNode_111);
@@ -7901,7 +8849,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_112 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_112, out int newOffset_112);
+                bool matched_112 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_112, out int newOffset_112);
                 if (matched_112)
                 {
                     if (parsedNode_112 != null && (parsedNode_112.Width > 0 || parsedNode_112.Structure == NodeStructure.Eof)) results.Add(parsedNode_112);
@@ -7921,7 +8869,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 109)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 109, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 109, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -7935,7 +8883,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_113 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_113, out int newOffset_113);
+                bool matched_113 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_113, out int newOffset_113);
                 if (matched_113)
                 {
                     if (parsedNode_113 != null && (parsedNode_113.Width > 0 || parsedNode_113.Structure == NodeStructure.Eof)) results.Add(parsedNode_113);
@@ -7959,7 +8907,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_114 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_114, out int newOffset_114);
+                bool matched_114 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_114, out int newOffset_114);
                 if (matched_114)
                 {
                     if (parsedNode_114 != null && (parsedNode_114.Width > 0 || parsedNode_114.Structure == NodeStructure.Eof)) results.Add(parsedNode_114);
@@ -7993,7 +8941,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_115 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_115, out int newOffset_115);
+                bool matched_115 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_115, out int newOffset_115);
                 if (matched_115)
                 {
                     if (parsedNode_115 != null && (parsedNode_115.Width > 0 || parsedNode_115.Structure == NodeStructure.Eof)) results.Add(parsedNode_115);
@@ -8017,7 +8965,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_116 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_116, out int newOffset_116);
+                bool matched_116 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_116, out int newOffset_116);
                 if (matched_116)
                 {
                     if (parsedNode_116 != null && (parsedNode_116.Width > 0 || parsedNode_116.Structure == NodeStructure.Eof)) results.Add(parsedNode_116);
@@ -8037,7 +8985,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: ")" (id: 11), (uniqueId: 115)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 115, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \")\"", out var failRes_11))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 11, 115, ')', ")", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: )", out var failRes_11))
                 return failRes_11;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -8051,7 +8999,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_117 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_117, out int newOffset_117);
+                bool matched_117 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_117, out int newOffset_117);
                 if (matched_117)
                 {
                     if (parsedNode_117 != null && (parsedNode_117.Width > 0 || parsedNode_117.Structure == NodeStructure.Eof)) results.Add(parsedNode_117);
@@ -8073,7 +9021,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -8122,7 +9070,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_118 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_118, out int newOffset_118);
+                bool matched_118 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_118, out int newOffset_118);
                 if (matched_118)
                 {
                     if (parsedNode_118 != null && (parsedNode_118.Width > 0 || parsedNode_118.Structure == NodeStructure.Eof)) results.Add(parsedNode_118);
@@ -8142,7 +9090,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 119)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 119, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 119, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -8156,7 +9104,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_119 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_119, out int newOffset_119);
+                bool matched_119 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_119, out int newOffset_119);
                 if (matched_119)
                 {
                     if (parsedNode_119 != null && (parsedNode_119.Width > 0 || parsedNode_119.Structure == NodeStructure.Eof)) results.Add(parsedNode_119);
@@ -8180,32 +9128,33 @@ public enum NodeType
               {
                   int startOffset_98 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
                       int loopErrors_98 = ctx.RecoveredErrors.Count;
                       int startOffset_120 = currentOffset;
       
-        bool matched_122 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 98, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_122, out int newOffset_122);
+        bool matched_122 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 98, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_122, out int newOffset_122);
         if (matched_122) {
            currentOffset = newOffset_122;
         }
       
       int savedOffsetBefInner_120 = currentOffset;
-      bool matched_121 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 98, 5, MatchDFA_AlphaWord_31C3CD1D, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_121, out int newOffset_121);
+      bool matched_121 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 98, 5, MatchDFA_AlphaWord_31C3CD1D, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_121, out int newOffset_121);
       bool matched_120 = matched_121;
       int newOffset_120 = newOffset_121;
       GreenNode parsedNode_120 = parsedNode_121;
       if (matched_120) {
           currentOffset = newOffset_120;
           
-        bool matched_123 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 98, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_123, out int newOffset_123);
+        bool matched_123 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 98, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_123, out int newOffset_123);
         if (matched_123) {
            currentOffset = newOffset_123;
         }
       
           newOffset_120 = currentOffset;
+          
           currentOffset = startOffset_120;
       } else {
           currentOffset = startOffset_120;
@@ -8240,7 +9189,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_124 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_124, out int newOffset_124);
+                bool matched_124 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_124, out int newOffset_124);
                 if (matched_124)
                 {
                     if (parsedNode_124 != null && (parsedNode_124.Width > 0 || parsedNode_124.Structure == NodeStructure.Eof)) results.Add(parsedNode_124);
@@ -8260,7 +9209,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 123)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 123, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 123, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -8274,7 +9223,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_125 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_125, out int newOffset_125);
+                bool matched_125 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_125, out int newOffset_125);
                 if (matched_125)
                 {
                     if (parsedNode_125 != null && (parsedNode_125.Width > 0 || parsedNode_125.Structure == NodeStructure.Eof)) results.Add(parsedNode_125);
@@ -8296,7 +9245,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -8335,7 +9284,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_126 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_126, out int newOffset_126);
+                bool matched_126 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_126, out int newOffset_126);
                 if (matched_126)
                 {
                     if (parsedNode_126 != null && (parsedNode_126.Width > 0 || parsedNode_126.Structure == NodeStructure.Eof)) results.Add(parsedNode_126);
@@ -8369,7 +9318,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_127 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_127, out int newOffset_127);
+                bool matched_127 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_127, out int newOffset_127);
                 if (matched_127)
                 {
                     if (parsedNode_127 != null && (parsedNode_127.Width > 0 || parsedNode_127.Structure == NodeStructure.Eof)) results.Add(parsedNode_127);
@@ -8393,7 +9342,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_128 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_128, out int newOffset_128);
+                bool matched_128 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_128, out int newOffset_128);
                 if (matched_128)
                 {
                     if (parsedNode_128 != null && (parsedNode_128.Width > 0 || parsedNode_128.Structure == NodeStructure.Eof)) results.Add(parsedNode_128);
@@ -8413,7 +9362,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 129)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 129, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 129, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -8427,7 +9376,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_129 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_129, out int newOffset_129);
+                bool matched_129 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_129, out int newOffset_129);
                 if (matched_129)
                 {
                     if (parsedNode_129 != null && (parsedNode_129.Width > 0 || parsedNode_129.Structure == NodeStructure.Eof)) results.Add(parsedNode_129);
@@ -8451,7 +9400,7 @@ public enum NodeType
               {
                   int startOffset_94 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -8461,7 +9410,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_130 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParsePassBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_130, out int newOffset_130);
+                        bool matched_130 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParsePassBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_130, out int newOffset_130);
                         if (matched_130 && newOffset_130 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8479,7 +9428,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_131 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseGrabPass, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_131, out int newOffset_131);
+                        bool matched_131 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseGrabPass, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_131, out int newOffset_131);
                         if (matched_131 && newOffset_131 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8497,7 +9446,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_132 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseUsePass, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_132, out int newOffset_132);
+                        bool matched_132 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseUsePass, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_132, out int newOffset_132);
                         if (matched_132 && newOffset_132 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8515,7 +9464,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_133 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_133, out int newOffset_133);
+                        bool matched_133 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_133, out int newOffset_133);
                         if (matched_133 && newOffset_133 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8533,7 +9482,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_134 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_134, out int newOffset_134);
+                        bool matched_134 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_134, out int newOffset_134);
                         if (matched_134 && newOffset_134 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8551,7 +9500,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_135 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_135, out int newOffset_135);
+                        bool matched_135 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_135, out int newOffset_135);
                         if (matched_135 && newOffset_135 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8569,7 +9518,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_136 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseIncludeBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_136, out int newOffset_136);
+                        bool matched_136 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseIncludeBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_136, out int newOffset_136);
                         if (matched_136 && newOffset_136 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8587,7 +9536,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_94_branch = ctx.RecoveredErrors.Count;
-                        bool matched_137 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseProgramBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_137, out int newOffset_137);
+                        bool matched_137 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 94, ParseProgramBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_137, out int newOffset_137);
                         if (matched_137 && newOffset_137 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8627,7 +9576,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_138 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_138, out int newOffset_138);
+                bool matched_138 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_138, out int newOffset_138);
                 if (matched_138)
                 {
                     if (parsedNode_138 != null && (parsedNode_138.Width > 0 || parsedNode_138.Structure == NodeStructure.Eof)) results.Add(parsedNode_138);
@@ -8647,7 +9596,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 133)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 133, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 133, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -8661,7 +9610,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_139 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_139, out int newOffset_139);
+                bool matched_139 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_139, out int newOffset_139);
                 if (matched_139)
                 {
                     if (parsedNode_139 != null && (parsedNode_139.Width > 0 || parsedNode_139.Structure == NodeStructure.Eof)) results.Add(parsedNode_139);
@@ -8683,7 +9632,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -8722,7 +9671,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_140 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_140, out int newOffset_140);
+                bool matched_140 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_140, out int newOffset_140);
                 if (matched_140)
                 {
                     if (parsedNode_140 != null && (parsedNode_140.Width > 0 || parsedNode_140.Structure == NodeStructure.Eof)) results.Add(parsedNode_140);
@@ -8756,7 +9705,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_141 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_141, out int newOffset_141);
+                bool matched_141 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_141, out int newOffset_141);
                 if (matched_141)
                 {
                     if (parsedNode_141 != null && (parsedNode_141.Width > 0 || parsedNode_141.Structure == NodeStructure.Eof)) results.Add(parsedNode_141);
@@ -8780,7 +9729,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_142 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_142, out int newOffset_142);
+                bool matched_142 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_142, out int newOffset_142);
                 if (matched_142)
                 {
                     if (parsedNode_142 != null && (parsedNode_142.Width > 0 || parsedNode_142.Structure == NodeStructure.Eof)) results.Add(parsedNode_142);
@@ -8800,7 +9749,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 139)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 139, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 139, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -8814,7 +9763,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_143 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_143, out int newOffset_143);
+                bool matched_143 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_143, out int newOffset_143);
                 if (matched_143)
                 {
                     if (parsedNode_143 != null && (parsedNode_143.Width > 0 || parsedNode_143.Structure == NodeStructure.Eof)) results.Add(parsedNode_143);
@@ -8838,7 +9787,7 @@ public enum NodeType
               {
                   int startOffset_89 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -8848,7 +9797,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_89_branch = ctx.RecoveredErrors.Count;
-                        bool matched_144 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_144, out int newOffset_144);
+                        bool matched_144 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_144, out int newOffset_144);
                         if (matched_144 && newOffset_144 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8866,7 +9815,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_89_branch = ctx.RecoveredErrors.Count;
-                        bool matched_145 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseNameDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_145, out int newOffset_145);
+                        bool matched_145 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseNameDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_145, out int newOffset_145);
                         if (matched_145 && newOffset_145 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8884,7 +9833,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_89_branch = ctx.RecoveredErrors.Count;
-                        bool matched_146 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_146, out int newOffset_146);
+                        bool matched_146 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_146, out int newOffset_146);
                         if (matched_146 && newOffset_146 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8902,7 +9851,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_89_branch = ctx.RecoveredErrors.Count;
-                        bool matched_147 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_147, out int newOffset_147);
+                        bool matched_147 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_147, out int newOffset_147);
                         if (matched_147 && newOffset_147 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8920,7 +9869,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_89_branch = ctx.RecoveredErrors.Count;
-                        bool matched_148 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseIncludeBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_148, out int newOffset_148);
+                        bool matched_148 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseIncludeBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_148, out int newOffset_148);
                         if (matched_148 && newOffset_148 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8938,7 +9887,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_89_branch = ctx.RecoveredErrors.Count;
-                        bool matched_149 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseProgramBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_149, out int newOffset_149);
+                        bool matched_149 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 89, ParseProgramBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_149, out int newOffset_149);
                         if (matched_149 && newOffset_149 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -8978,7 +9927,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_150 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_150, out int newOffset_150);
+                bool matched_150 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_150, out int newOffset_150);
                 if (matched_150)
                 {
                     if (parsedNode_150 != null && (parsedNode_150.Width > 0 || parsedNode_150.Structure == NodeStructure.Eof)) results.Add(parsedNode_150);
@@ -8998,7 +9947,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 143)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 143, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 143, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -9012,7 +9961,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_151 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_151, out int newOffset_151);
+                bool matched_151 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_151, out int newOffset_151);
                 if (matched_151)
                 {
                     if (parsedNode_151 != null && (parsedNode_151.Width > 0 || parsedNode_151.Structure == NodeStructure.Eof)) results.Add(parsedNode_151);
@@ -9034,7 +9983,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -9073,7 +10022,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_152 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_152, out int newOffset_152);
+                bool matched_152 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_152, out int newOffset_152);
                 if (matched_152)
                 {
                     if (parsedNode_152 != null && (parsedNode_152.Width > 0 || parsedNode_152.Structure == NodeStructure.Eof)) results.Add(parsedNode_152);
@@ -9107,7 +10056,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_153 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_153, out int newOffset_153);
+                bool matched_153 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_153, out int newOffset_153);
                 if (matched_153)
                 {
                     if (parsedNode_153 != null && (parsedNode_153.Width > 0 || parsedNode_153.Structure == NodeStructure.Eof)) results.Add(parsedNode_153);
@@ -9131,7 +10080,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_154 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_154, out int newOffset_154);
+                bool matched_154 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_154, out int newOffset_154);
                 if (matched_154)
                 {
                     if (parsedNode_154 != null && (parsedNode_154.Width > 0 || parsedNode_154.Structure == NodeStructure.Eof)) results.Add(parsedNode_154);
@@ -9151,7 +10100,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 149)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 149, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 149, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -9165,7 +10114,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_155 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_155, out int newOffset_155);
+                bool matched_155 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_155, out int newOffset_155);
                 if (matched_155)
                 {
                     if (parsedNode_155 != null && (parsedNode_155.Width > 0 || parsedNode_155.Structure == NodeStructure.Eof)) results.Add(parsedNode_155);
@@ -9189,32 +10138,33 @@ public enum NodeType
               {
                   int startOffset_84 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
                       int loopErrors_84 = ctx.RecoveredErrors.Count;
                       int startOffset_156 = currentOffset;
       
-        bool matched_158 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 84, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_158, out int newOffset_158);
+        bool matched_158 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 84, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_158, out int newOffset_158);
         if (matched_158) {
            currentOffset = newOffset_158;
         }
       
       int savedOffsetBefInner_156 = currentOffset;
-      bool matched_157 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 84, ParseTagEntry, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_157, out int newOffset_157);
+      bool matched_157 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 84, ParseTagEntry, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_157, out int newOffset_157);
       bool matched_156 = matched_157;
       int newOffset_156 = newOffset_157;
       GreenNode parsedNode_156 = parsedNode_157;
       if (matched_156) {
           currentOffset = newOffset_156;
           
-        bool matched_159 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 84, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_159, out int newOffset_159);
+        bool matched_159 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 84, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_159, out int newOffset_159);
         if (matched_159) {
            currentOffset = newOffset_159;
         }
       
           newOffset_156 = currentOffset;
+          if ((matched_158 && parsedNode_158 != null && parsedNode_158.Width > 0) || (matched_159 && parsedNode_159 != null && parsedNode_159.Width > 0)) { parsedNode_156 = SyntaxGreenNode.Create(NodeType.TagEntry, NodeStructure.Node, new List<GreenNode> { ((matched_158 && parsedNode_158 != null && parsedNode_158.Width > 0) ? parsedNode_158 : null), parsedNode_157, ((matched_159 && parsedNode_159 != null && parsedNode_159.Width > 0) ? parsedNode_159 : null) }, 84, newOffset_156 - startOffset_156); }
           currentOffset = startOffset_156;
       } else {
           currentOffset = startOffset_156;
@@ -9249,7 +10199,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_160 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_160, out int newOffset_160);
+                bool matched_160 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_160, out int newOffset_160);
                 if (matched_160)
                 {
                     if (parsedNode_160 != null && (parsedNode_160.Width > 0 || parsedNode_160.Structure == NodeStructure.Eof)) results.Add(parsedNode_160);
@@ -9269,7 +10219,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 153)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 153, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 153, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -9283,7 +10233,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_161 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_161, out int newOffset_161);
+                bool matched_161 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_161, out int newOffset_161);
                 if (matched_161)
                 {
                     if (parsedNode_161 != null && (parsedNode_161.Width > 0 || parsedNode_161.Structure == NodeStructure.Eof)) results.Add(parsedNode_161);
@@ -9305,7 +10255,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -9354,7 +10304,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_162 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_162, out int newOffset_162);
+                bool matched_162 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_162, out int newOffset_162);
                 if (matched_162)
                 {
                     if (parsedNode_162 != null && (parsedNode_162.Width > 0 || parsedNode_162.Structure == NodeStructure.Eof)) results.Add(parsedNode_162);
@@ -9374,7 +10324,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "=" (id: 82), (uniqueId: 157)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 82, 157, '=', "=", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"=\"", out var failRes_82))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 82, 157, '=', "=", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: =", out var failRes_82))
                 return failRes_82;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -9388,7 +10338,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_163 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_163, out int newOffset_163);
+                bool matched_163 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_163, out int newOffset_163);
                 if (matched_163)
                 {
                     if (parsedNode_163 != null && (parsedNode_163.Width > 0 || parsedNode_163.Structure == NodeStructure.Eof)) results.Add(parsedNode_163);
@@ -9420,7 +10370,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -9459,7 +10409,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_164 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_164, out int newOffset_164);
+                bool matched_164 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_164, out int newOffset_164);
                 if (matched_164)
                 {
                     if (parsedNode_164 != null && (parsedNode_164.Width > 0 || parsedNode_164.Structure == NodeStructure.Eof)) results.Add(parsedNode_164);
@@ -9493,7 +10443,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_165 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_165, out int newOffset_165);
+                bool matched_165 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_165, out int newOffset_165);
                 if (matched_165)
                 {
                     if (parsedNode_165 != null && (parsedNode_165.Width > 0 || parsedNode_165.Structure == NodeStructure.Eof)) results.Add(parsedNode_165);
@@ -9525,7 +10475,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -9564,7 +10514,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_166 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_166, out int newOffset_166);
+                bool matched_166 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_166, out int newOffset_166);
                 if (matched_166)
                 {
                     if (parsedNode_166 != null && (parsedNode_166.Width > 0 || parsedNode_166.Structure == NodeStructure.Eof)) results.Add(parsedNode_166);
@@ -9584,7 +10534,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "LOD" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 79), (uniqueId: 165)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 79, 165, 5, MatchDFA_AlphaWord_31C3CD1D, "LOD", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"LOD\"", out var failRes_79))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 79, 165, 5, MatchDFA_AlphaWord_31C3CD1D, "LOD", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"LOD\"", out var failRes_79))
                 return failRes_79;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -9598,7 +10548,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_167 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_167, out int newOffset_167);
+                bool matched_167 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_167, out int newOffset_167);
                 if (matched_167)
                 {
                     if (parsedNode_167 != null && (parsedNode_167.Width > 0 || parsedNode_167.Structure == NodeStructure.Eof)) results.Add(parsedNode_167);
@@ -9622,7 +10572,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_168 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_168, out int newOffset_168);
+                bool matched_168 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_168, out int newOffset_168);
                 if (matched_168)
                 {
                     if (parsedNode_168 != null && (parsedNode_168.Width > 0 || parsedNode_168.Structure == NodeStructure.Eof)) results.Add(parsedNode_168);
@@ -9656,7 +10606,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_169 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_169, out int newOffset_169);
+                bool matched_169 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_169, out int newOffset_169);
                 if (matched_169)
                 {
                     if (parsedNode_169 != null && (parsedNode_169.Width > 0 || parsedNode_169.Structure == NodeStructure.Eof)) results.Add(parsedNode_169);
@@ -9678,7 +10628,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -9723,7 +10673,7 @@ public enum NodeType
                 if (skipRes_116.Success) scanOffset_116 = skipRes_116.NewOffset;
                 // ----- SKIP TRIVIA END -----
                 currentOffset = scanOffset_116;
-                bool matched_170 = SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 116, "SubShader", 9, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_170, out int newOffset_170);
+                bool matched_170 = ParserExtensions.SpeculativeMatchLiteral(text, SyntaxGreenNode.CreateTerminal, 116, "SubShader", 9, true, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_170, out int newOffset_170);
                 currentOffset = backupOffset_116;
                 if (matched_170)
                 {
@@ -9751,7 +10701,7 @@ public enum NodeType
               {
                   int startOffset_78 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -9761,7 +10711,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_171 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseBlendCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_171, out int newOffset_171);
+                        bool matched_171 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseBlendCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_171, out int newOffset_171);
                         if (matched_171 && newOffset_171 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9779,7 +10729,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_172 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseBlendOpCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_172, out int newOffset_172);
+                        bool matched_172 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseBlendOpCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_172, out int newOffset_172);
                         if (matched_172 && newOffset_172 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9797,7 +10747,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_173 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseZWriteCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_173, out int newOffset_173);
+                        bool matched_173 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseZWriteCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_173, out int newOffset_173);
                         if (matched_173 && newOffset_173 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9815,7 +10765,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_174 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseZTestCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_174, out int newOffset_174);
+                        bool matched_174 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseZTestCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_174, out int newOffset_174);
                         if (matched_174 && newOffset_174 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9833,7 +10783,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_175 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseZClipCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_175, out int newOffset_175);
+                        bool matched_175 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseZClipCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_175, out int newOffset_175);
                         if (matched_175 && newOffset_175 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9851,7 +10801,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_176 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseCullCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_176, out int newOffset_176);
+                        bool matched_176 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseCullCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_176, out int newOffset_176);
                         if (matched_176 && newOffset_176 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9869,7 +10819,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_177 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseOffsetCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_177, out int newOffset_177);
+                        bool matched_177 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseOffsetCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_177, out int newOffset_177);
                         if (matched_177 && newOffset_177 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9887,7 +10837,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_178 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseColorMaskCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_178, out int newOffset_178);
+                        bool matched_178 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseColorMaskCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_178, out int newOffset_178);
                         if (matched_178 && newOffset_178 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9905,7 +10855,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_179 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseAlphaToMaskCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_179, out int newOffset_179);
+                        bool matched_179 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseAlphaToMaskCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_179, out int newOffset_179);
                         if (matched_179 && newOffset_179 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9923,7 +10873,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_180 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseStencilBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_180, out int newOffset_180);
+                        bool matched_180 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseStencilBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_180, out int newOffset_180);
                         if (matched_180 && newOffset_180 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9941,7 +10891,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_181 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseColorMaterialCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_181, out int newOffset_181);
+                        bool matched_181 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseColorMaterialCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_181, out int newOffset_181);
                         if (matched_181 && newOffset_181 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9959,7 +10909,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_182 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseLightingCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_182, out int newOffset_182);
+                        bool matched_182 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseLightingCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_182, out int newOffset_182);
                         if (matched_182 && newOffset_182 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9977,7 +10927,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_183 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseConservativeCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_183, out int newOffset_183);
+                        bool matched_183 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseConservativeCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_183, out int newOffset_183);
                         if (matched_183 && newOffset_183 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -9995,7 +10945,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_184 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseAlphaTestCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_184, out int newOffset_184);
+                        bool matched_184 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseAlphaTestCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_184, out int newOffset_184);
                         if (matched_184 && newOffset_184 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -10013,7 +10963,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_185 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseFogBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_185, out int newOffset_185);
+                        bool matched_185 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseFogBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_185, out int newOffset_185);
                         if (matched_185 && newOffset_185 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -10031,7 +10981,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_78_branch = ctx.RecoveredErrors.Count;
-                        bool matched_186 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseSeparateSpecularCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_186, out int newOffset_186);
+                        bool matched_186 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 78, ParseSeparateSpecularCommand, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_186, out int newOffset_186);
                         if (matched_186 && newOffset_186 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -10069,7 +11019,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -10108,7 +11058,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_187 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_187, out int newOffset_187);
+                bool matched_187 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_187, out int newOffset_187);
                 if (matched_187)
                 {
                     if (parsedNode_187 != null && (parsedNode_187.Width > 0 || parsedNode_187.Structure == NodeStructure.Eof)) results.Add(parsedNode_187);
@@ -10128,7 +11078,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Blend" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 16), (uniqueId: 173)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 16, 173, 5, MatchDFA_AlphaWord_31C3CD1D, "Blend", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Blend\"", out var failRes_16))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 16, 173, 5, MatchDFA_AlphaWord_31C3CD1D, "Blend", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Blend\"", out var failRes_16))
                 return failRes_16;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -10142,7 +11092,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_188 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_188, out int newOffset_188);
+                bool matched_188 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_188, out int newOffset_188);
                 if (matched_188)
                 {
                     if (parsedNode_188 != null && (parsedNode_188.Width > 0 || parsedNode_188.Structure == NodeStructure.Eof)) results.Add(parsedNode_188);
@@ -10166,7 +11116,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_189 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_189, out int newOffset_189);
+                bool matched_189 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_189, out int newOffset_189);
                 if (matched_189)
                 {
                     if (parsedNode_189 != null && (parsedNode_189.Width > 0 || parsedNode_189.Structure == NodeStructure.Eof)) results.Add(parsedNode_189);
@@ -10198,8 +11148,7 @@ public enum NodeType
                 // Speculative alternative check 190
                 if (!choiceMatched_20)
                 {
-                    bool matched_190 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 20, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_190, out int newOffset_190);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_20, ctx.RecoveredErrors.Count - baseErrors_20);
+                    bool matched_190 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 20, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_190, out int newOffset_190);
                     if (matched_190)
                     {
                         int branchErrorsCount_190 = ctx.RecoveredErrors.Count - baseErrors_20;
@@ -10221,13 +11170,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_20, branchErrorsCount_190);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_20, ctx.RecoveredErrors.Count - baseErrors_20);
+                    }
                 }
 
                 // Speculative alternative check 191
                 if (!choiceMatched_20)
                 {
-                    bool matched_191 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 20, ParseBlendArgs, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_191, out int newOffset_191);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_20, ctx.RecoveredErrors.Count - baseErrors_20);
+                    bool matched_191 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 20, ParseBlendArgs, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_191, out int newOffset_191);
                     if (matched_191)
                     {
                         int branchErrorsCount_191 = ctx.RecoveredErrors.Count - baseErrors_20;
@@ -10248,6 +11200,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_20, branchErrorsCount_191);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_20, ctx.RecoveredErrors.Count - baseErrors_20);
                     }
                 }
                 if (!choiceMatched_20 && backupNode_20 != null)
@@ -10277,7 +11233,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_192 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_192, out int newOffset_192);
+                bool matched_192 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_192, out int newOffset_192);
                 if (matched_192)
                 {
                     if (parsedNode_192 != null && (parsedNode_192.Width > 0 || parsedNode_192.Structure == NodeStructure.Eof)) results.Add(parsedNode_192);
@@ -10299,7 +11255,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -10340,25 +11296,26 @@ public enum NodeType
                 int optErrors_17 = ctx.RecoveredErrors.Count;
                 int startOffset_193 = currentOffset;
       
-        bool matched_195 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_195, out int newOffset_195);
+        bool matched_195 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_195, out int newOffset_195);
         if (matched_195) {
            currentOffset = newOffset_195;
         }
       
       int savedOffsetBefInner_193 = currentOffset;
-      bool matched_194 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 17, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_194, out int newOffset_194);
+      bool matched_194 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 17, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_194, out int newOffset_194);
       bool matched_193 = matched_194;
       int newOffset_193 = newOffset_194;
       GreenNode parsedNode_193 = parsedNode_194;
       if (matched_193) {
           currentOffset = newOffset_193;
           
-        bool matched_196 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_196, out int newOffset_196);
+        bool matched_196 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_196, out int newOffset_196);
         if (matched_196) {
            currentOffset = newOffset_196;
         }
       
           newOffset_193 = currentOffset;
+          
           currentOffset = startOffset_193;
       } else {
           currentOffset = startOffset_193;
@@ -10407,7 +11364,7 @@ public enum NodeType
             {
                 int startOffset_19 = currentOffset;
                 int optErrors_19 = ctx.RecoveredErrors.Count;
-                bool matched_197 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 19, ParseBlendAlpha, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_197, out int newOffset_197);
+                bool matched_197 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 19, ParseBlendAlpha, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_197, out int newOffset_197);
                 if (matched_197)
                 {
                     if (parsedNode_197 != null && (parsedNode_197.Width > 0 || parsedNode_197.Structure == NodeStructure.Eof)) results.Add(parsedNode_197);
@@ -10429,7 +11386,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -10468,7 +11425,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_198 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_198, out int newOffset_198);
+                bool matched_198 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_198, out int newOffset_198);
                 if (matched_198)
                 {
                     if (parsedNode_198 != null && (parsedNode_198.Width > 0 || parsedNode_198.Structure == NodeStructure.Eof)) results.Add(parsedNode_198);
@@ -10500,8 +11457,7 @@ public enum NodeType
                 // Speculative alternative check 199
                 if (!choiceMatched_15)
                 {
-                    bool matched_199 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 15, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_199, out int newOffset_199);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_199 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 15, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_199, out int newOffset_199);
                     if (matched_199)
                     {
                         int branchErrorsCount_199 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10523,13 +11479,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_199);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 200
                 if (!choiceMatched_15)
                 {
-                    bool matched_200 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusSrcColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_200, out int newOffset_200);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_200 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusSrcColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_200, out int newOffset_200);
                     if (matched_200)
                     {
                         int branchErrorsCount_200 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10551,13 +11510,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_200);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 201
                 if (!choiceMatched_15)
                 {
-                    bool matched_201 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusSrcAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_201, out int newOffset_201);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_201 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusSrcAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_201, out int newOffset_201);
                     if (matched_201)
                     {
                         int branchErrorsCount_201 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10579,13 +11541,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_201);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 202
                 if (!choiceMatched_15)
                 {
-                    bool matched_202 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusDstColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_202, out int newOffset_202);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_202 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusDstColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_202, out int newOffset_202);
                     if (matched_202)
                     {
                         int branchErrorsCount_202 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10607,13 +11572,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_202);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 203
                 if (!choiceMatched_15)
                 {
-                    bool matched_203 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusDstAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_203, out int newOffset_203);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_203 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "OneMinusDstAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_203, out int newOffset_203);
                     if (matched_203)
                     {
                         int branchErrorsCount_203 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10635,13 +11603,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_203);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 204
                 if (!choiceMatched_15)
                 {
-                    bool matched_204 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "SrcAlphaSaturate", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_204, out int newOffset_204);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_204 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "SrcAlphaSaturate", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_204, out int newOffset_204);
                     if (matched_204)
                     {
                         int branchErrorsCount_204 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10663,13 +11634,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_204);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 205
                 if (!choiceMatched_15)
                 {
-                    bool matched_205 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "SrcColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_205, out int newOffset_205);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_205 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "SrcColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_205, out int newOffset_205);
                     if (matched_205)
                     {
                         int branchErrorsCount_205 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10691,13 +11665,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_205);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 206
                 if (!choiceMatched_15)
                 {
-                    bool matched_206 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "SrcAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_206, out int newOffset_206);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_206 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "SrcAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_206, out int newOffset_206);
                     if (matched_206)
                     {
                         int branchErrorsCount_206 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10719,13 +11696,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_206);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 207
                 if (!choiceMatched_15)
                 {
-                    bool matched_207 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "DstColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_207, out int newOffset_207);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_207 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "DstColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_207, out int newOffset_207);
                     if (matched_207)
                     {
                         int branchErrorsCount_207 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10747,13 +11727,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_207);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 208
                 if (!choiceMatched_15)
                 {
-                    bool matched_208 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "DstAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_208, out int newOffset_208);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_208 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "DstAlpha", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_208, out int newOffset_208);
                     if (matched_208)
                     {
                         int branchErrorsCount_208 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10775,13 +11758,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_208);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 209
                 if (!choiceMatched_15)
                 {
-                    bool matched_209 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "One", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_209, out int newOffset_209);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_209 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "One", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_209, out int newOffset_209);
                     if (matched_209)
                     {
                         int branchErrorsCount_209 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10803,13 +11789,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_209);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    }
                 }
 
                 // Speculative alternative check 210
                 if (!choiceMatched_15)
                 {
-                    bool matched_210 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "Zero", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_210, out int newOffset_210);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
+                    bool matched_210 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 15, 5, MatchDFA_AlphaWord_31C3CD1D, "Zero", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_210, out int newOffset_210);
                     if (matched_210)
                     {
                         int branchErrorsCount_210 = ctx.RecoveredErrors.Count - baseErrors_15;
@@ -10830,6 +11819,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_15, branchErrorsCount_210);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_15, ctx.RecoveredErrors.Count - baseErrors_15);
                     }
                 }
                 if (!choiceMatched_15 && backupNode_15 != null)
@@ -10859,7 +11852,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_211 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_211, out int newOffset_211);
+                bool matched_211 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_211, out int newOffset_211);
                 if (matched_211)
                 {
                     if (parsedNode_211 != null && (parsedNode_211.Width > 0 || parsedNode_211.Structure == NodeStructure.Eof)) results.Add(parsedNode_211);
@@ -10881,7 +11874,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -10920,7 +11913,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_212 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_212, out int newOffset_212);
+                bool matched_212 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_212, out int newOffset_212);
                 if (matched_212)
                 {
                     if (parsedNode_212 != null && (parsedNode_212.Width > 0 || parsedNode_212.Structure == NodeStructure.Eof)) results.Add(parsedNode_212);
@@ -10940,7 +11933,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "[" (id: 12), (uniqueId: 186)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 12, 186, '[', "[", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"[\"", out var failRes_12))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 12, 186, '[', "[", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: [", out var failRes_12))
                 return failRes_12;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -10954,7 +11947,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_213 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_213, out int newOffset_213);
+                bool matched_213 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_213, out int newOffset_213);
                 if (matched_213)
                 {
                     if (parsedNode_213 != null && (parsedNode_213.Width > 0 || parsedNode_213.Structure == NodeStructure.Eof)) results.Add(parsedNode_213);
@@ -10978,7 +11971,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_214 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_214, out int newOffset_214);
+                bool matched_214 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_214, out int newOffset_214);
                 if (matched_214)
                 {
                     if (parsedNode_214 != null && (parsedNode_214.Width > 0 || parsedNode_214.Structure == NodeStructure.Eof)) results.Add(parsedNode_214);
@@ -11012,7 +12005,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_215 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_215, out int newOffset_215);
+                bool matched_215 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_215, out int newOffset_215);
                 if (matched_215)
                 {
                     if (parsedNode_215 != null && (parsedNode_215.Width > 0 || parsedNode_215.Structure == NodeStructure.Eof)) results.Add(parsedNode_215);
@@ -11036,7 +12029,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_216 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_216, out int newOffset_216);
+                bool matched_216 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_216, out int newOffset_216);
                 if (matched_216)
                 {
                     if (parsedNode_216 != null && (parsedNode_216.Width > 0 || parsedNode_216.Structure == NodeStructure.Eof)) results.Add(parsedNode_216);
@@ -11056,7 +12049,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "]" (id: 14), (uniqueId: 192)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 14, 192, ']', "]", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"]\"", out var failRes_14))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 14, 192, ']', "]", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ]", out var failRes_14))
                 return failRes_14;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -11070,7 +12063,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_217 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_217, out int newOffset_217);
+                bool matched_217 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_217, out int newOffset_217);
                 if (matched_217)
                 {
                     if (parsedNode_217 != null && (parsedNode_217.Width > 0 || parsedNode_217.Structure == NodeStructure.Eof)) results.Add(parsedNode_217);
@@ -11092,7 +12085,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -11131,7 +12124,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_218 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_218, out int newOffset_218);
+                bool matched_218 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_218, out int newOffset_218);
                 if (matched_218)
                 {
                     if (parsedNode_218 != null && (parsedNode_218.Width > 0 || parsedNode_218.Structure == NodeStructure.Eof)) results.Add(parsedNode_218);
@@ -11151,7 +12144,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 195)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 195, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 195, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -11165,7 +12158,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_219 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_219, out int newOffset_219);
+                bool matched_219 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_219, out int newOffset_219);
                 if (matched_219)
                 {
                     if (parsedNode_219 != null && (parsedNode_219.Width > 0 || parsedNode_219.Structure == NodeStructure.Eof)) results.Add(parsedNode_219);
@@ -11207,7 +12200,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -11246,7 +12239,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_220 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_220, out int newOffset_220);
+                bool matched_220 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_220, out int newOffset_220);
                 if (matched_220)
                 {
                     if (parsedNode_220 != null && (parsedNode_220.Width > 0 || parsedNode_220.Structure == NodeStructure.Eof)) results.Add(parsedNode_220);
@@ -11266,7 +12259,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "BlendOp" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 22), (uniqueId: 200)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 22, 200, 5, MatchDFA_AlphaWord_31C3CD1D, "BlendOp", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"BlendOp\"", out var failRes_22))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 22, 200, 5, MatchDFA_AlphaWord_31C3CD1D, "BlendOp", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"BlendOp\"", out var failRes_22))
                 return failRes_22;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -11280,7 +12273,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_221 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_221, out int newOffset_221);
+                bool matched_221 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_221, out int newOffset_221);
                 if (matched_221)
                 {
                     if (parsedNode_221 != null && (parsedNode_221.Width > 0 || parsedNode_221.Structure == NodeStructure.Eof)) results.Add(parsedNode_221);
@@ -11306,25 +12299,26 @@ public enum NodeType
                 int optErrors_17 = ctx.RecoveredErrors.Count;
                 int startOffset_222 = currentOffset;
       
-        bool matched_224 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_224, out int newOffset_224);
+        bool matched_224 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_224, out int newOffset_224);
         if (matched_224) {
            currentOffset = newOffset_224;
         }
       
       int savedOffsetBefInner_222 = currentOffset;
-      bool matched_223 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 17, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_223, out int newOffset_223);
+      bool matched_223 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 17, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_223, out int newOffset_223);
       bool matched_222 = matched_223;
       int newOffset_222 = newOffset_223;
       GreenNode parsedNode_222 = parsedNode_223;
       if (matched_222) {
           currentOffset = newOffset_222;
           
-        bool matched_225 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_225, out int newOffset_225);
+        bool matched_225 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_225, out int newOffset_225);
         if (matched_225) {
            currentOffset = newOffset_225;
         }
       
           newOffset_222 = currentOffset;
+          
           currentOffset = startOffset_222;
       } else {
           currentOffset = startOffset_222;
@@ -11363,7 +12357,7 @@ public enum NodeType
             {
                 int startOffset_24 = currentOffset;
                 int optErrors_24 = ctx.RecoveredErrors.Count;
-                bool matched_226 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 24, ParseBlendOpAlpha, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_226, out int newOffset_226);
+                bool matched_226 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 24, ParseBlendOpAlpha, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_226, out int newOffset_226);
                 if (matched_226)
                 {
                     if (parsedNode_226 != null && (parsedNode_226.Width > 0 || parsedNode_226.Structure == NodeStructure.Eof)) results.Add(parsedNode_226);
@@ -11385,7 +12379,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -11424,7 +12418,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_227 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_227, out int newOffset_227);
+                bool matched_227 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_227, out int newOffset_227);
                 if (matched_227)
                 {
                     if (parsedNode_227 != null && (parsedNode_227.Width > 0 || parsedNode_227.Structure == NodeStructure.Eof)) results.Add(parsedNode_227);
@@ -11456,8 +12450,7 @@ public enum NodeType
                 // Speculative alternative check 228
                 if (!choiceMatched_21)
                 {
-                    bool matched_228 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalAndReverse", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_228, out int newOffset_228);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_228 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalAndReverse", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_228, out int newOffset_228);
                     if (matched_228)
                     {
                         int branchErrorsCount_228 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11479,13 +12472,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_228);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 229
                 if (!choiceMatched_21)
                 {
-                    bool matched_229 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalAndInverted", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_229, out int newOffset_229);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_229 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalAndInverted", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_229, out int newOffset_229);
                     if (matched_229)
                     {
                         int branchErrorsCount_229 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11507,13 +12503,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_229);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 230
                 if (!choiceMatched_21)
                 {
-                    bool matched_230 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalOrReverse", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_230, out int newOffset_230);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_230 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalOrReverse", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_230, out int newOffset_230);
                     if (matched_230)
                     {
                         int branchErrorsCount_230 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11535,13 +12534,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_230);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 231
                 if (!choiceMatched_21)
                 {
-                    bool matched_231 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalOrInverted", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_231, out int newOffset_231);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_231 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalOrInverted", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_231, out int newOffset_231);
                     if (matched_231)
                     {
                         int branchErrorsCount_231 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11563,13 +12565,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_231);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 232
                 if (!choiceMatched_21)
                 {
-                    bool matched_232 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalCopyInverted", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_232, out int newOffset_232);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_232 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalCopyInverted", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_232, out int newOffset_232);
                     if (matched_232)
                     {
                         int branchErrorsCount_232 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11591,13 +12596,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_232);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 233
                 if (!choiceMatched_21)
                 {
-                    bool matched_233 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalClear", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_233, out int newOffset_233);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_233 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalClear", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_233, out int newOffset_233);
                     if (matched_233)
                     {
                         int branchErrorsCount_233 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11619,13 +12627,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_233);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 234
                 if (!choiceMatched_21)
                 {
-                    bool matched_234 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalSet", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_234, out int newOffset_234);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_234 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalSet", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_234, out int newOffset_234);
                     if (matched_234)
                     {
                         int branchErrorsCount_234 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11647,13 +12658,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_234);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 235
                 if (!choiceMatched_21)
                 {
-                    bool matched_235 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalCopy", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_235, out int newOffset_235);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_235 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalCopy", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_235, out int newOffset_235);
                     if (matched_235)
                     {
                         int branchErrorsCount_235 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11675,13 +12689,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_235);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 236
                 if (!choiceMatched_21)
                 {
-                    bool matched_236 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalNoop", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_236, out int newOffset_236);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_236 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalNoop", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_236, out int newOffset_236);
                     if (matched_236)
                     {
                         int branchErrorsCount_236 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11703,13 +12720,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_236);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 237
                 if (!choiceMatched_21)
                 {
-                    bool matched_237 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalInvert", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_237, out int newOffset_237);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_237 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalInvert", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_237, out int newOffset_237);
                     if (matched_237)
                     {
                         int branchErrorsCount_237 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11731,13 +12751,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_237);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 238
                 if (!choiceMatched_21)
                 {
-                    bool matched_238 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalAnd", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_238, out int newOffset_238);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_238 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalAnd", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_238, out int newOffset_238);
                     if (matched_238)
                     {
                         int branchErrorsCount_238 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11759,13 +12782,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_238);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 239
                 if (!choiceMatched_21)
                 {
-                    bool matched_239 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalNand", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_239, out int newOffset_239);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_239 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalNand", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_239, out int newOffset_239);
                     if (matched_239)
                     {
                         int branchErrorsCount_239 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11787,13 +12813,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_239);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 240
                 if (!choiceMatched_21)
                 {
-                    bool matched_240 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalOr", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_240, out int newOffset_240);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_240 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalOr", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_240, out int newOffset_240);
                     if (matched_240)
                     {
                         int branchErrorsCount_240 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11815,13 +12844,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_240);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 241
                 if (!choiceMatched_21)
                 {
-                    bool matched_241 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalNor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_241, out int newOffset_241);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_241 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalNor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_241, out int newOffset_241);
                     if (matched_241)
                     {
                         int branchErrorsCount_241 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11843,13 +12875,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_241);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 242
                 if (!choiceMatched_21)
                 {
-                    bool matched_242 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalXor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_242, out int newOffset_242);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_242 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalXor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_242, out int newOffset_242);
                     if (matched_242)
                     {
                         int branchErrorsCount_242 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11871,13 +12906,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_242);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 243
                 if (!choiceMatched_21)
                 {
-                    bool matched_243 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalEquiv", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_243, out int newOffset_243);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_243 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "LogicalEquiv", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_243, out int newOffset_243);
                     if (matched_243)
                     {
                         int branchErrorsCount_243 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11899,13 +12937,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_243);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 244
                 if (!choiceMatched_21)
                 {
-                    bool matched_244 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Multiply", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_244, out int newOffset_244);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_244 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Multiply", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_244, out int newOffset_244);
                     if (matched_244)
                     {
                         int branchErrorsCount_244 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11927,13 +12968,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_244);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 245
                 if (!choiceMatched_21)
                 {
-                    bool matched_245 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Screen", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_245, out int newOffset_245);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_245 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Screen", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_245, out int newOffset_245);
                     if (matched_245)
                     {
                         int branchErrorsCount_245 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11955,13 +12999,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_245);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 246
                 if (!choiceMatched_21)
                 {
-                    bool matched_246 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Overlay", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_246, out int newOffset_246);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_246 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Overlay", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_246, out int newOffset_246);
                     if (matched_246)
                     {
                         int branchErrorsCount_246 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -11983,13 +13030,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_246);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 247
                 if (!choiceMatched_21)
                 {
-                    bool matched_247 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Darken", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_247, out int newOffset_247);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_247 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Darken", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_247, out int newOffset_247);
                     if (matched_247)
                     {
                         int branchErrorsCount_247 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12011,13 +13061,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_247);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 248
                 if (!choiceMatched_21)
                 {
-                    bool matched_248 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Lighten", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_248, out int newOffset_248);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_248 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Lighten", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_248, out int newOffset_248);
                     if (matched_248)
                     {
                         int branchErrorsCount_248 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12039,13 +13092,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_248);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 249
                 if (!choiceMatched_21)
                 {
-                    bool matched_249 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorDodge", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_249, out int newOffset_249);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_249 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorDodge", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_249, out int newOffset_249);
                     if (matched_249)
                     {
                         int branchErrorsCount_249 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12067,13 +13123,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_249);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 250
                 if (!choiceMatched_21)
                 {
-                    bool matched_250 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorBurn", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_250, out int newOffset_250);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_250 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorBurn", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_250, out int newOffset_250);
                     if (matched_250)
                     {
                         int branchErrorsCount_250 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12095,13 +13154,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_250);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 251
                 if (!choiceMatched_21)
                 {
-                    bool matched_251 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HardLight", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_251, out int newOffset_251);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_251 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HardLight", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_251, out int newOffset_251);
                     if (matched_251)
                     {
                         int branchErrorsCount_251 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12123,13 +13185,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_251);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 252
                 if (!choiceMatched_21)
                 {
-                    bool matched_252 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "SoftLight", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_252, out int newOffset_252);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_252 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "SoftLight", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_252, out int newOffset_252);
                     if (matched_252)
                     {
                         int branchErrorsCount_252 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12151,13 +13216,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_252);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 253
                 if (!choiceMatched_21)
                 {
-                    bool matched_253 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Difference", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_253, out int newOffset_253);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_253 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Difference", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_253, out int newOffset_253);
                     if (matched_253)
                     {
                         int branchErrorsCount_253 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12179,13 +13247,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_253);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 254
                 if (!choiceMatched_21)
                 {
-                    bool matched_254 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Exclusion", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_254, out int newOffset_254);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_254 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Exclusion", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_254, out int newOffset_254);
                     if (matched_254)
                     {
                         int branchErrorsCount_254 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12207,13 +13278,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_254);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 255
                 if (!choiceMatched_21)
                 {
-                    bool matched_255 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLHue", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_255, out int newOffset_255);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_255 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLHue", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_255, out int newOffset_255);
                     if (matched_255)
                     {
                         int branchErrorsCount_255 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12235,13 +13309,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_255);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 256
                 if (!choiceMatched_21)
                 {
-                    bool matched_256 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLSaturation", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_256, out int newOffset_256);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_256 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLSaturation", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_256, out int newOffset_256);
                     if (matched_256)
                     {
                         int branchErrorsCount_256 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12263,13 +13340,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_256);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 257
                 if (!choiceMatched_21)
                 {
-                    bool matched_257 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_257, out int newOffset_257);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_257 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLColor", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_257, out int newOffset_257);
                     if (matched_257)
                     {
                         int branchErrorsCount_257 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12291,13 +13371,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_257);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 258
                 if (!choiceMatched_21)
                 {
-                    bool matched_258 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLLuminosity", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_258, out int newOffset_258);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_258 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "HSLLuminosity", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_258, out int newOffset_258);
                     if (matched_258)
                     {
                         int branchErrorsCount_258 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12319,13 +13402,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_258);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 259
                 if (!choiceMatched_21)
                 {
-                    bool matched_259 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "RevSub", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_259, out int newOffset_259);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_259 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "RevSub", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_259, out int newOffset_259);
                     if (matched_259)
                     {
                         int branchErrorsCount_259 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12347,13 +13433,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_259);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 260
                 if (!choiceMatched_21)
                 {
-                    bool matched_260 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Add", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_260, out int newOffset_260);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_260 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Add", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_260, out int newOffset_260);
                     if (matched_260)
                     {
                         int branchErrorsCount_260 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12375,13 +13464,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_260);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 261
                 if (!choiceMatched_21)
                 {
-                    bool matched_261 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Sub", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_261, out int newOffset_261);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_261 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Sub", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_261, out int newOffset_261);
                     if (matched_261)
                     {
                         int branchErrorsCount_261 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12403,13 +13495,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_261);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 262
                 if (!choiceMatched_21)
                 {
-                    bool matched_262 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Min", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_262, out int newOffset_262);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_262 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Min", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_262, out int newOffset_262);
                     if (matched_262)
                     {
                         int branchErrorsCount_262 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12431,13 +13526,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_262);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    }
                 }
 
                 // Speculative alternative check 263
                 if (!choiceMatched_21)
                 {
-                    bool matched_263 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Max", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_263, out int newOffset_263);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
+                    bool matched_263 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 21, 5, MatchDFA_AlphaWord_31C3CD1D, "Max", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_263, out int newOffset_263);
                     if (matched_263)
                     {
                         int branchErrorsCount_263 = ctx.RecoveredErrors.Count - baseErrors_21;
@@ -12458,6 +13556,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_21, branchErrorsCount_263);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_21, ctx.RecoveredErrors.Count - baseErrors_21);
                     }
                 }
                 if (!choiceMatched_21 && backupNode_21 != null)
@@ -12487,7 +13589,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_264 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_264, out int newOffset_264);
+                bool matched_264 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_264, out int newOffset_264);
                 if (matched_264)
                 {
                     if (parsedNode_264 != null && (parsedNode_264.Width > 0 || parsedNode_264.Structure == NodeStructure.Eof)) results.Add(parsedNode_264);
@@ -12509,7 +13611,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -12548,7 +13650,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_265 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_265, out int newOffset_265);
+                bool matched_265 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_265, out int newOffset_265);
                 if (matched_265)
                 {
                     if (parsedNode_265 != null && (parsedNode_265.Width > 0 || parsedNode_265.Structure == NodeStructure.Eof)) results.Add(parsedNode_265);
@@ -12568,7 +13670,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 209)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 209, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 209, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -12582,7 +13684,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_266 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_266, out int newOffset_266);
+                bool matched_266 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_266, out int newOffset_266);
                 if (matched_266)
                 {
                     if (parsedNode_266 != null && (parsedNode_266.Width > 0 || parsedNode_266.Structure == NodeStructure.Eof)) results.Add(parsedNode_266);
@@ -12614,7 +13716,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -12653,7 +13755,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_267 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_267, out int newOffset_267);
+                bool matched_267 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_267, out int newOffset_267);
                 if (matched_267)
                 {
                     if (parsedNode_267 != null && (parsedNode_267.Width > 0 || parsedNode_267.Structure == NodeStructure.Eof)) results.Add(parsedNode_267);
@@ -12673,7 +13775,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ZWrite" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 26), (uniqueId: 213)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 26, 213, 5, MatchDFA_AlphaWord_31C3CD1D, "ZWrite", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ZWrite\"", out var failRes_26))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 26, 213, 5, MatchDFA_AlphaWord_31C3CD1D, "ZWrite", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZWrite\"", out var failRes_26))
                 return failRes_26;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -12687,7 +13789,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_268 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_268, out int newOffset_268);
+                bool matched_268 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_268, out int newOffset_268);
                 if (matched_268)
                 {
                     if (parsedNode_268 != null && (parsedNode_268.Width > 0 || parsedNode_268.Structure == NodeStructure.Eof)) results.Add(parsedNode_268);
@@ -12719,7 +13821,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -12758,7 +13860,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_269 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_269, out int newOffset_269);
+                bool matched_269 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_269, out int newOffset_269);
                 if (matched_269)
                 {
                     if (parsedNode_269 != null && (parsedNode_269.Width > 0 || parsedNode_269.Structure == NodeStructure.Eof)) results.Add(parsedNode_269);
@@ -12790,8 +13892,7 @@ public enum NodeType
                 // Speculative alternative check 270
                 if (!choiceMatched_25)
                 {
-                    bool matched_270 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 25, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_270, out int newOffset_270);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_25, ctx.RecoveredErrors.Count - baseErrors_25);
+                    bool matched_270 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 25, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_270, out int newOffset_270);
                     if (matched_270)
                     {
                         int branchErrorsCount_270 = ctx.RecoveredErrors.Count - baseErrors_25;
@@ -12813,13 +13914,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_25, branchErrorsCount_270);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_25, ctx.RecoveredErrors.Count - baseErrors_25);
+                    }
                 }
 
                 // Speculative alternative check 271
                 if (!choiceMatched_25)
                 {
-                    bool matched_271 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 25, 5, MatchDFA_AlphaWord_31C3CD1D, "On", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_271, out int newOffset_271);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_25, ctx.RecoveredErrors.Count - baseErrors_25);
+                    bool matched_271 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 25, 5, MatchDFA_AlphaWord_31C3CD1D, "On", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_271, out int newOffset_271);
                     if (matched_271)
                     {
                         int branchErrorsCount_271 = ctx.RecoveredErrors.Count - baseErrors_25;
@@ -12841,13 +13945,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_25, branchErrorsCount_271);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_25, ctx.RecoveredErrors.Count - baseErrors_25);
+                    }
                 }
 
                 // Speculative alternative check 272
                 if (!choiceMatched_25)
                 {
-                    bool matched_272 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 25, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_272, out int newOffset_272);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_25, ctx.RecoveredErrors.Count - baseErrors_25);
+                    bool matched_272 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 25, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_272, out int newOffset_272);
                     if (matched_272)
                     {
                         int branchErrorsCount_272 = ctx.RecoveredErrors.Count - baseErrors_25;
@@ -12868,6 +13975,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_25, branchErrorsCount_272);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_25, ctx.RecoveredErrors.Count - baseErrors_25);
                     }
                 }
                 if (!choiceMatched_25 && backupNode_25 != null)
@@ -12897,7 +14008,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_273 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_273, out int newOffset_273);
+                bool matched_273 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_273, out int newOffset_273);
                 if (matched_273)
                 {
                     if (parsedNode_273 != null && (parsedNode_273.Width > 0 || parsedNode_273.Structure == NodeStructure.Eof)) results.Add(parsedNode_273);
@@ -12919,7 +14030,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -12958,7 +14069,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_274 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_274, out int newOffset_274);
+                bool matched_274 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_274, out int newOffset_274);
                 if (matched_274)
                 {
                     if (parsedNode_274 != null && (parsedNode_274.Width > 0 || parsedNode_274.Structure == NodeStructure.Eof)) results.Add(parsedNode_274);
@@ -12978,7 +14089,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ZTest" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 29), (uniqueId: 220)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 29, 220, 5, MatchDFA_AlphaWord_31C3CD1D, "ZTest", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ZTest\"", out var failRes_29))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 29, 220, 5, MatchDFA_AlphaWord_31C3CD1D, "ZTest", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZTest\"", out var failRes_29))
                 return failRes_29;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -12992,7 +14103,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_275 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_275, out int newOffset_275);
+                bool matched_275 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_275, out int newOffset_275);
                 if (matched_275)
                 {
                     if (parsedNode_275 != null && (parsedNode_275.Width > 0 || parsedNode_275.Structure == NodeStructure.Eof)) results.Add(parsedNode_275);
@@ -13024,7 +14135,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -13063,7 +14174,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_276 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_276, out int newOffset_276);
+                bool matched_276 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_276, out int newOffset_276);
                 if (matched_276)
                 {
                     if (parsedNode_276 != null && (parsedNode_276.Width > 0 || parsedNode_276.Structure == NodeStructure.Eof)) results.Add(parsedNode_276);
@@ -13095,8 +14206,7 @@ public enum NodeType
                 // Speculative alternative check 277
                 if (!choiceMatched_28)
                 {
-                    bool matched_277 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 28, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_277, out int newOffset_277);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_277 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 28, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_277, out int newOffset_277);
                     if (matched_277)
                     {
                         int branchErrorsCount_277 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13118,13 +14228,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_277);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 278
                 if (!choiceMatched_28)
                 {
-                    bool matched_278 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "LEqual", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_278, out int newOffset_278);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_278 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "LEqual", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_278, out int newOffset_278);
                     if (matched_278)
                     {
                         int branchErrorsCount_278 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13146,13 +14259,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_278);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 279
                 if (!choiceMatched_28)
                 {
-                    bool matched_279 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "GEqual", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_279, out int newOffset_279);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_279 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "GEqual", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_279, out int newOffset_279);
                     if (matched_279)
                     {
                         int branchErrorsCount_279 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13174,13 +14290,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_279);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 280
                 if (!choiceMatched_28)
                 {
-                    bool matched_280 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Less", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_280, out int newOffset_280);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_280 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Less", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_280, out int newOffset_280);
                     if (matched_280)
                     {
                         int branchErrorsCount_280 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13202,13 +14321,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_280);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 281
                 if (!choiceMatched_28)
                 {
-                    bool matched_281 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Greater", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_281, out int newOffset_281);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_281 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Greater", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_281, out int newOffset_281);
                     if (matched_281)
                     {
                         int branchErrorsCount_281 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13230,13 +14352,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_281);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 282
                 if (!choiceMatched_28)
                 {
-                    bool matched_282 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Equal", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_282, out int newOffset_282);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_282 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Equal", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_282, out int newOffset_282);
                     if (matched_282)
                     {
                         int branchErrorsCount_282 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13258,13 +14383,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_282);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 283
                 if (!choiceMatched_28)
                 {
-                    bool matched_283 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "NotEqual", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_283, out int newOffset_283);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_283 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "NotEqual", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_283, out int newOffset_283);
                     if (matched_283)
                     {
                         int branchErrorsCount_283 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13286,13 +14414,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_283);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 284
                 if (!choiceMatched_28)
                 {
-                    bool matched_284 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Always", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_284, out int newOffset_284);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_284 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Always", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_284, out int newOffset_284);
                     if (matched_284)
                     {
                         int branchErrorsCount_284 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13314,13 +14445,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_284);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 285
                 if (!choiceMatched_28)
                 {
-                    bool matched_285 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Never", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_285, out int newOffset_285);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_285 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Never", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_285, out int newOffset_285);
                     if (matched_285)
                     {
                         int branchErrorsCount_285 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13342,13 +14476,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_285);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    }
                 }
 
                 // Speculative alternative check 286
                 if (!choiceMatched_28)
                 {
-                    bool matched_286 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_286, out int newOffset_286);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
+                    bool matched_286 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 28, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_286, out int newOffset_286);
                     if (matched_286)
                     {
                         int branchErrorsCount_286 = ctx.RecoveredErrors.Count - baseErrors_28;
@@ -13369,6 +14506,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_28, branchErrorsCount_286);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_28, ctx.RecoveredErrors.Count - baseErrors_28);
                     }
                 }
                 if (!choiceMatched_28 && backupNode_28 != null)
@@ -13398,7 +14539,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_287 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_287, out int newOffset_287);
+                bool matched_287 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_287, out int newOffset_287);
                 if (matched_287)
                 {
                     if (parsedNode_287 != null && (parsedNode_287.Width > 0 || parsedNode_287.Structure == NodeStructure.Eof)) results.Add(parsedNode_287);
@@ -13420,7 +14561,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -13459,7 +14600,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_288 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_288, out int newOffset_288);
+                bool matched_288 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_288, out int newOffset_288);
                 if (matched_288)
                 {
                     if (parsedNode_288 != null && (parsedNode_288.Width > 0 || parsedNode_288.Structure == NodeStructure.Eof)) results.Add(parsedNode_288);
@@ -13479,7 +14620,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ZClip" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 31), (uniqueId: 227)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 31, 227, 5, MatchDFA_AlphaWord_31C3CD1D, "ZClip", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ZClip\"", out var failRes_31))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 31, 227, 5, MatchDFA_AlphaWord_31C3CD1D, "ZClip", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZClip\"", out var failRes_31))
                 return failRes_31;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -13493,7 +14634,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_289 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_289, out int newOffset_289);
+                bool matched_289 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_289, out int newOffset_289);
                 if (matched_289)
                 {
                     if (parsedNode_289 != null && (parsedNode_289.Width > 0 || parsedNode_289.Structure == NodeStructure.Eof)) results.Add(parsedNode_289);
@@ -13525,7 +14666,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -13564,7 +14705,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_290 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_290, out int newOffset_290);
+                bool matched_290 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_290, out int newOffset_290);
                 if (matched_290)
                 {
                     if (parsedNode_290 != null && (parsedNode_290.Width > 0 || parsedNode_290.Structure == NodeStructure.Eof)) results.Add(parsedNode_290);
@@ -13584,7 +14725,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Cull" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 32), (uniqueId: 231)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 32, 231, 5, MatchDFA_AlphaWord_31C3CD1D, "Cull", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Cull\"", out var failRes_32))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 32, 231, 5, MatchDFA_AlphaWord_31C3CD1D, "Cull", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Cull\"", out var failRes_32))
                 return failRes_32;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -13598,7 +14739,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_291 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_291, out int newOffset_291);
+                bool matched_291 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_291, out int newOffset_291);
                 if (matched_291)
                 {
                     if (parsedNode_291 != null && (parsedNode_291.Width > 0 || parsedNode_291.Structure == NodeStructure.Eof)) results.Add(parsedNode_291);
@@ -13622,7 +14763,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_292 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_292, out int newOffset_292);
+                bool matched_292 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_292, out int newOffset_292);
                 if (matched_292)
                 {
                     if (parsedNode_292 != null && (parsedNode_292.Width > 0 || parsedNode_292.Structure == NodeStructure.Eof)) results.Add(parsedNode_292);
@@ -13654,8 +14795,7 @@ public enum NodeType
                 // Speculative alternative check 293
                 if (!choiceMatched_33)
                 {
-                    bool matched_293 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 33, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_293, out int newOffset_293);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    bool matched_293 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 33, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_293, out int newOffset_293);
                     if (matched_293)
                     {
                         int branchErrorsCount_293 = ctx.RecoveredErrors.Count - baseErrors_33;
@@ -13677,13 +14817,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_33, branchErrorsCount_293);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    }
                 }
 
                 // Speculative alternative check 294
                 if (!choiceMatched_33)
                 {
-                    bool matched_294 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 33, 5, MatchDFA_AlphaWord_31C3CD1D, "Back", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_294, out int newOffset_294);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    bool matched_294 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 33, 5, MatchDFA_AlphaWord_31C3CD1D, "Back", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_294, out int newOffset_294);
                     if (matched_294)
                     {
                         int branchErrorsCount_294 = ctx.RecoveredErrors.Count - baseErrors_33;
@@ -13705,13 +14848,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_33, branchErrorsCount_294);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    }
                 }
 
                 // Speculative alternative check 295
                 if (!choiceMatched_33)
                 {
-                    bool matched_295 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 33, 5, MatchDFA_AlphaWord_31C3CD1D, "Front", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_295, out int newOffset_295);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    bool matched_295 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 33, 5, MatchDFA_AlphaWord_31C3CD1D, "Front", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_295, out int newOffset_295);
                     if (matched_295)
                     {
                         int branchErrorsCount_295 = ctx.RecoveredErrors.Count - baseErrors_33;
@@ -13733,13 +14879,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_33, branchErrorsCount_295);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    }
                 }
 
                 // Speculative alternative check 296
                 if (!choiceMatched_33)
                 {
-                    bool matched_296 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 33, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_296, out int newOffset_296);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
+                    bool matched_296 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 33, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_296, out int newOffset_296);
                     if (matched_296)
                     {
                         int branchErrorsCount_296 = ctx.RecoveredErrors.Count - baseErrors_33;
@@ -13760,6 +14909,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_33, branchErrorsCount_296);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_33, ctx.RecoveredErrors.Count - baseErrors_33);
                     }
                 }
                 if (!choiceMatched_33 && backupNode_33 != null)
@@ -13789,7 +14942,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_297 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_297, out int newOffset_297);
+                bool matched_297 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_297, out int newOffset_297);
                 if (matched_297)
                 {
                     if (parsedNode_297 != null && (parsedNode_297.Width > 0 || parsedNode_297.Structure == NodeStructure.Eof)) results.Add(parsedNode_297);
@@ -13811,7 +14964,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -13850,7 +15003,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_298 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_298, out int newOffset_298);
+                bool matched_298 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_298, out int newOffset_298);
                 if (matched_298)
                 {
                     if (parsedNode_298 != null && (parsedNode_298.Width > 0 || parsedNode_298.Structure == NodeStructure.Eof)) results.Add(parsedNode_298);
@@ -13870,7 +15023,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Offset" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 34), (uniqueId: 237)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 34, 237, 5, MatchDFA_AlphaWord_31C3CD1D, "Offset", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Offset\"", out var failRes_34))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 34, 237, 5, MatchDFA_AlphaWord_31C3CD1D, "Offset", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Offset\"", out var failRes_34))
                 return failRes_34;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -13884,7 +15037,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_299 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_299, out int newOffset_299);
+                bool matched_299 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_299, out int newOffset_299);
                 if (matched_299)
                 {
                     if (parsedNode_299 != null && (parsedNode_299.Width > 0 || parsedNode_299.Structure == NodeStructure.Eof)) results.Add(parsedNode_299);
@@ -13908,7 +15061,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_300 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_300, out int newOffset_300);
+                bool matched_300 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_300, out int newOffset_300);
                 if (matched_300)
                 {
                     if (parsedNode_300 != null && (parsedNode_300.Width > 0 || parsedNode_300.Structure == NodeStructure.Eof)) results.Add(parsedNode_300);
@@ -13940,8 +15093,7 @@ public enum NodeType
                 // Speculative alternative check 301
                 if (!choiceMatched_35)
                 {
-                    bool matched_301 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 35, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_301, out int newOffset_301);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    bool matched_301 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 35, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_301, out int newOffset_301);
                     if (matched_301)
                     {
                         int branchErrorsCount_301 = ctx.RecoveredErrors.Count - baseErrors_35;
@@ -13963,13 +15115,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_35, branchErrorsCount_301);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    }
                 }
 
                 // Speculative alternative check 302
                 if (!choiceMatched_35)
                 {
-                    bool matched_302 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 35, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_302, out int newOffset_302);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    bool matched_302 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 35, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_302, out int newOffset_302);
                     if (matched_302)
                     {
                         int branchErrorsCount_302 = ctx.RecoveredErrors.Count - baseErrors_35;
@@ -13990,6 +15145,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_35, branchErrorsCount_302);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
                     }
                 }
                 if (!choiceMatched_35 && backupNode_35 != null)
@@ -14019,7 +15178,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_303 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_303, out int newOffset_303);
+                bool matched_303 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_303, out int newOffset_303);
                 if (matched_303)
                 {
                     if (parsedNode_303 != null && (parsedNode_303.Width > 0 || parsedNode_303.Structure == NodeStructure.Eof)) results.Add(parsedNode_303);
@@ -14043,7 +15202,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_304 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_304, out int newOffset_304);
+                bool matched_304 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_304, out int newOffset_304);
                 if (matched_304)
                 {
                     if (parsedNode_304 != null && (parsedNode_304.Width > 0 || parsedNode_304.Structure == NodeStructure.Eof)) results.Add(parsedNode_304);
@@ -14063,7 +15222,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 243)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 243, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 243, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -14077,7 +15236,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_305 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_305, out int newOffset_305);
+                bool matched_305 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_305, out int newOffset_305);
                 if (matched_305)
                 {
                     if (parsedNode_305 != null && (parsedNode_305.Width > 0 || parsedNode_305.Structure == NodeStructure.Eof)) results.Add(parsedNode_305);
@@ -14101,7 +15260,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_306 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_306, out int newOffset_306);
+                bool matched_306 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_306, out int newOffset_306);
                 if (matched_306)
                 {
                     if (parsedNode_306 != null && (parsedNode_306.Width > 0 || parsedNode_306.Structure == NodeStructure.Eof)) results.Add(parsedNode_306);
@@ -14133,8 +15292,7 @@ public enum NodeType
                 // Speculative alternative check 307
                 if (!choiceMatched_35)
                 {
-                    bool matched_307 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 35, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_307, out int newOffset_307);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    bool matched_307 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 35, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_307, out int newOffset_307);
                     if (matched_307)
                     {
                         int branchErrorsCount_307 = ctx.RecoveredErrors.Count - baseErrors_35;
@@ -14156,13 +15314,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_35, branchErrorsCount_307);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    }
                 }
 
                 // Speculative alternative check 308
                 if (!choiceMatched_35)
                 {
-                    bool matched_308 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 35, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_308, out int newOffset_308);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    bool matched_308 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 35, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_308, out int newOffset_308);
                     if (matched_308)
                     {
                         int branchErrorsCount_308 = ctx.RecoveredErrors.Count - baseErrors_35;
@@ -14183,6 +15344,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_35, branchErrorsCount_308);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
                     }
                 }
                 if (!choiceMatched_35 && backupNode_35 != null)
@@ -14212,7 +15377,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_309 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_309, out int newOffset_309);
+                bool matched_309 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_309, out int newOffset_309);
                 if (matched_309)
                 {
                     if (parsedNode_309 != null && (parsedNode_309.Width > 0 || parsedNode_309.Structure == NodeStructure.Eof)) results.Add(parsedNode_309);
@@ -14234,7 +15399,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -14273,7 +15438,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_310 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_310, out int newOffset_310);
+                bool matched_310 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_310, out int newOffset_310);
                 if (matched_310)
                 {
                     if (parsedNode_310 != null && (parsedNode_310.Width > 0 || parsedNode_310.Structure == NodeStructure.Eof)) results.Add(parsedNode_310);
@@ -14293,7 +15458,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ColorMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 36), (uniqueId: 249)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 36, 249, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ColorMask\"", out var failRes_36))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 36, 249, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ColorMask\"", out var failRes_36))
                 return failRes_36;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -14307,7 +15472,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_311 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_311, out int newOffset_311);
+                bool matched_311 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_311, out int newOffset_311);
                 if (matched_311)
                 {
                     if (parsedNode_311 != null && (parsedNode_311.Width > 0 || parsedNode_311.Structure == NodeStructure.Eof)) results.Add(parsedNode_311);
@@ -14331,7 +15496,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_312 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_312, out int newOffset_312);
+                bool matched_312 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_312, out int newOffset_312);
                 if (matched_312)
                 {
                     if (parsedNode_312 != null && (parsedNode_312.Width > 0 || parsedNode_312.Structure == NodeStructure.Eof)) results.Add(parsedNode_312);
@@ -14363,8 +15528,7 @@ public enum NodeType
                 // Speculative alternative check 313
                 if (!choiceMatched_37)
                 {
-                    bool matched_313 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 37, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_313, out int newOffset_313);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_37, ctx.RecoveredErrors.Count - baseErrors_37);
+                    bool matched_313 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 37, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_313, out int newOffset_313);
                     if (matched_313)
                     {
                         int branchErrorsCount_313 = ctx.RecoveredErrors.Count - baseErrors_37;
@@ -14386,13 +15550,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_37, branchErrorsCount_313);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_37, ctx.RecoveredErrors.Count - baseErrors_37);
+                    }
                 }
 
                 // Speculative alternative check 314
                 if (!choiceMatched_37)
                 {
-                    bool matched_314 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 37, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_314, out int newOffset_314);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_37, ctx.RecoveredErrors.Count - baseErrors_37);
+                    bool matched_314 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 37, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_314, out int newOffset_314);
                     if (matched_314)
                     {
                         int branchErrorsCount_314 = ctx.RecoveredErrors.Count - baseErrors_37;
@@ -14414,13 +15581,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_37, branchErrorsCount_314);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_37, ctx.RecoveredErrors.Count - baseErrors_37);
+                    }
                 }
 
                 // Speculative alternative check 315
                 if (!choiceMatched_37)
                 {
-                    bool matched_315 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 37, 8, MatchDFA_RGBA_2375E537, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_315, out int newOffset_315);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_37, ctx.RecoveredErrors.Count - baseErrors_37);
+                    bool matched_315 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 37, 8, MatchDFA_RGBA_2375E537, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_315, out int newOffset_315);
                     if (matched_315)
                     {
                         int branchErrorsCount_315 = ctx.RecoveredErrors.Count - baseErrors_37;
@@ -14441,6 +15611,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_37, branchErrorsCount_315);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_37, ctx.RecoveredErrors.Count - baseErrors_37);
                     }
                 }
                 if (!choiceMatched_37 && backupNode_37 != null)
@@ -14470,7 +15644,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_316 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_316, out int newOffset_316);
+                bool matched_316 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_316, out int newOffset_316);
                 if (matched_316)
                 {
                     if (parsedNode_316 != null && (parsedNode_316.Width > 0 || parsedNode_316.Structure == NodeStructure.Eof)) results.Add(parsedNode_316);
@@ -14496,25 +15670,26 @@ public enum NodeType
                 int optErrors_17 = ctx.RecoveredErrors.Count;
                 int startOffset_317 = currentOffset;
       
-        bool matched_319 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_319, out int newOffset_319);
+        bool matched_319 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_319, out int newOffset_319);
         if (matched_319) {
            currentOffset = newOffset_319;
         }
       
       int savedOffsetBefInner_317 = currentOffset;
-      bool matched_318 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 17, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_318, out int newOffset_318);
+      bool matched_318 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 17, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_318, out int newOffset_318);
       bool matched_317 = matched_318;
       int newOffset_317 = newOffset_318;
       GreenNode parsedNode_317 = parsedNode_318;
       if (matched_317) {
           currentOffset = newOffset_317;
           
-        bool matched_320 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_320, out int newOffset_320);
+        bool matched_320 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 17, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_320, out int newOffset_320);
         if (matched_320) {
            currentOffset = newOffset_320;
         }
       
           newOffset_317 = currentOffset;
+          
           currentOffset = startOffset_317;
       } else {
           currentOffset = startOffset_317;
@@ -14541,7 +15716,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -14580,7 +15755,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_321 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_321, out int newOffset_321);
+                bool matched_321 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_321, out int newOffset_321);
                 if (matched_321)
                 {
                     if (parsedNode_321 != null && (parsedNode_321.Width > 0 || parsedNode_321.Structure == NodeStructure.Eof)) results.Add(parsedNode_321);
@@ -14600,7 +15775,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "AlphaToMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 38), (uniqueId: 256)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 38, 256, 5, MatchDFA_AlphaWord_31C3CD1D, "AlphaToMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"AlphaToMask\"", out var failRes_38))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 38, 256, 5, MatchDFA_AlphaWord_31C3CD1D, "AlphaToMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"AlphaToMask\"", out var failRes_38))
                 return failRes_38;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -14614,7 +15789,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_322 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_322, out int newOffset_322);
+                bool matched_322 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_322, out int newOffset_322);
                 if (matched_322)
                 {
                     if (parsedNode_322 != null && (parsedNode_322.Width > 0 || parsedNode_322.Structure == NodeStructure.Eof)) results.Add(parsedNode_322);
@@ -14646,7 +15821,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -14685,7 +15860,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_323 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_323, out int newOffset_323);
+                bool matched_323 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_323, out int newOffset_323);
                 if (matched_323)
                 {
                     if (parsedNode_323 != null && (parsedNode_323.Width > 0 || parsedNode_323.Structure == NodeStructure.Eof)) results.Add(parsedNode_323);
@@ -14719,7 +15894,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_324 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_324, out int newOffset_324);
+                bool matched_324 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_324, out int newOffset_324);
                 if (matched_324)
                 {
                     if (parsedNode_324 != null && (parsedNode_324.Width > 0 || parsedNode_324.Structure == NodeStructure.Eof)) results.Add(parsedNode_324);
@@ -14743,7 +15918,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_325 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_325, out int newOffset_325);
+                bool matched_325 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_325, out int newOffset_325);
                 if (matched_325)
                 {
                     if (parsedNode_325 != null && (parsedNode_325.Width > 0 || parsedNode_325.Structure == NodeStructure.Eof)) results.Add(parsedNode_325);
@@ -14763,7 +15938,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 263)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 263, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 263, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -14777,7 +15952,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_326 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_326, out int newOffset_326);
+                bool matched_326 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_326, out int newOffset_326);
                 if (matched_326)
                 {
                     if (parsedNode_326 != null && (parsedNode_326.Width > 0 || parsedNode_326.Structure == NodeStructure.Eof)) results.Add(parsedNode_326);
@@ -14801,7 +15976,7 @@ public enum NodeType
               {
                   int startOffset_60 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -14811,7 +15986,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_327 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilCompBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_327, out int newOffset_327);
+                        bool matched_327 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilCompBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_327, out int newOffset_327);
                         if (matched_327 && newOffset_327 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14829,7 +16004,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_328 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilPassBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_328, out int newOffset_328);
+                        bool matched_328 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilPassBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_328, out int newOffset_328);
                         if (matched_328 && newOffset_328 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14847,7 +16022,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_329 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilFailBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_329, out int newOffset_329);
+                        bool matched_329 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilFailBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_329, out int newOffset_329);
                         if (matched_329 && newOffset_329 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14865,7 +16040,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_330 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilZFailBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_330, out int newOffset_330);
+                        bool matched_330 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilZFailBack, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_330, out int newOffset_330);
                         if (matched_330 && newOffset_330 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14883,7 +16058,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_331 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilCompFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_331, out int newOffset_331);
+                        bool matched_331 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilCompFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_331, out int newOffset_331);
                         if (matched_331 && newOffset_331 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14901,7 +16076,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_332 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilPassFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_332, out int newOffset_332);
+                        bool matched_332 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilPassFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_332, out int newOffset_332);
                         if (matched_332 && newOffset_332 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14919,7 +16094,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_333 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilFailFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_333, out int newOffset_333);
+                        bool matched_333 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilFailFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_333, out int newOffset_333);
                         if (matched_333 && newOffset_333 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14937,7 +16112,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_334 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilZFailFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_334, out int newOffset_334);
+                        bool matched_334 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilZFailFront, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_334, out int newOffset_334);
                         if (matched_334 && newOffset_334 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14955,7 +16130,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_335 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilRef, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_335, out int newOffset_335);
+                        bool matched_335 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilRef, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_335, out int newOffset_335);
                         if (matched_335 && newOffset_335 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14973,7 +16148,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_336 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilReadMask, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_336, out int newOffset_336);
+                        bool matched_336 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilReadMask, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_336, out int newOffset_336);
                         if (matched_336 && newOffset_336 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -14991,7 +16166,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_337 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilWriteMask, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_337, out int newOffset_337);
+                        bool matched_337 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilWriteMask, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_337, out int newOffset_337);
                         if (matched_337 && newOffset_337 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -15009,7 +16184,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_338 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilComp, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_338, out int newOffset_338);
+                        bool matched_338 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilComp, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_338, out int newOffset_338);
                         if (matched_338 && newOffset_338 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -15027,7 +16202,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_339 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilPass, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_339, out int newOffset_339);
+                        bool matched_339 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilPass, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_339, out int newOffset_339);
                         if (matched_339 && newOffset_339 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -15045,7 +16220,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_340 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilFail, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_340, out int newOffset_340);
+                        bool matched_340 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilFail, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_340, out int newOffset_340);
                         if (matched_340 && newOffset_340 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -15063,7 +16238,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_60_branch = ctx.RecoveredErrors.Count;
-                        bool matched_341 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilZFail, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_341, out int newOffset_341);
+                        bool matched_341 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 60, ParseStencilZFail, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_341, out int newOffset_341);
                         if (matched_341 && newOffset_341 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -15103,7 +16278,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_342 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_342, out int newOffset_342);
+                bool matched_342 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_342, out int newOffset_342);
                 if (matched_342)
                 {
                     if (parsedNode_342 != null && (parsedNode_342.Width > 0 || parsedNode_342.Structure == NodeStructure.Eof)) results.Add(parsedNode_342);
@@ -15123,7 +16298,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 267)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 267, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 267, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -15137,7 +16312,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_343 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_343, out int newOffset_343);
+                bool matched_343 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_343, out int newOffset_343);
                 if (matched_343)
                 {
                     if (parsedNode_343 != null && (parsedNode_343.Width > 0 || parsedNode_343.Structure == NodeStructure.Eof)) results.Add(parsedNode_343);
@@ -15159,7 +16334,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -15198,7 +16373,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_344 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_344, out int newOffset_344);
+                bool matched_344 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_344, out int newOffset_344);
                 if (matched_344)
                 {
                     if (parsedNode_344 != null && (parsedNode_344.Width > 0 || parsedNode_344.Structure == NodeStructure.Eof)) results.Add(parsedNode_344);
@@ -15218,7 +16393,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "CompBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 50), (uniqueId: 270)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 50, 270, 5, MatchDFA_AlphaWord_31C3CD1D, "CompBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"CompBack\"", out var failRes_50))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 50, 270, 5, MatchDFA_AlphaWord_31C3CD1D, "CompBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"CompBack\"", out var failRes_50))
                 return failRes_50;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -15232,7 +16407,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_345 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_345, out int newOffset_345);
+                bool matched_345 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_345, out int newOffset_345);
                 if (matched_345)
                 {
                     if (parsedNode_345 != null && (parsedNode_345.Width > 0 || parsedNode_345.Structure == NodeStructure.Eof)) results.Add(parsedNode_345);
@@ -15264,7 +16439,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -15303,7 +16478,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_346 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_346, out int newOffset_346);
+                bool matched_346 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_346, out int newOffset_346);
                 if (matched_346)
                 {
                     if (parsedNode_346 != null && (parsedNode_346.Width > 0 || parsedNode_346.Structure == NodeStructure.Eof)) results.Add(parsedNode_346);
@@ -15323,7 +16498,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "PassBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 51), (uniqueId: 274)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 51, 274, 5, MatchDFA_AlphaWord_31C3CD1D, "PassBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"PassBack\"", out var failRes_51))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 51, 274, 5, MatchDFA_AlphaWord_31C3CD1D, "PassBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"PassBack\"", out var failRes_51))
                 return failRes_51;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -15337,7 +16512,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_347 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_347, out int newOffset_347);
+                bool matched_347 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_347, out int newOffset_347);
                 if (matched_347)
                 {
                     if (parsedNode_347 != null && (parsedNode_347.Width > 0 || parsedNode_347.Structure == NodeStructure.Eof)) results.Add(parsedNode_347);
@@ -15369,7 +16544,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -15408,7 +16583,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_348 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_348, out int newOffset_348);
+                bool matched_348 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_348, out int newOffset_348);
                 if (matched_348)
                 {
                     if (parsedNode_348 != null && (parsedNode_348.Width > 0 || parsedNode_348.Structure == NodeStructure.Eof)) results.Add(parsedNode_348);
@@ -15440,8 +16615,7 @@ public enum NodeType
                 // Speculative alternative check 349
                 if (!choiceMatched_40)
                 {
-                    bool matched_349 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 40, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_349, out int newOffset_349);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_349 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 40, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_349, out int newOffset_349);
                     if (matched_349)
                     {
                         int branchErrorsCount_349 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15463,13 +16637,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_349);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 350
                 if (!choiceMatched_40)
                 {
-                    bool matched_350 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Keep", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_350, out int newOffset_350);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_350 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Keep", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_350, out int newOffset_350);
                     if (matched_350)
                     {
                         int branchErrorsCount_350 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15491,13 +16668,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_350);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 351
                 if (!choiceMatched_40)
                 {
-                    bool matched_351 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Zero", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_351, out int newOffset_351);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_351 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Zero", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_351, out int newOffset_351);
                     if (matched_351)
                     {
                         int branchErrorsCount_351 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15519,13 +16699,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_351);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 352
                 if (!choiceMatched_40)
                 {
-                    bool matched_352 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Replace", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_352, out int newOffset_352);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_352 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Replace", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_352, out int newOffset_352);
                     if (matched_352)
                     {
                         int branchErrorsCount_352 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15547,13 +16730,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_352);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 353
                 if (!choiceMatched_40)
                 {
-                    bool matched_353 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "IncrSat", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_353, out int newOffset_353);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_353 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "IncrSat", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_353, out int newOffset_353);
                     if (matched_353)
                     {
                         int branchErrorsCount_353 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15575,13 +16761,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_353);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 354
                 if (!choiceMatched_40)
                 {
-                    bool matched_354 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "DecrSat", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_354, out int newOffset_354);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_354 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "DecrSat", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_354, out int newOffset_354);
                     if (matched_354)
                     {
                         int branchErrorsCount_354 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15603,13 +16792,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_354);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 355
                 if (!choiceMatched_40)
                 {
-                    bool matched_355 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Invert", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_355, out int newOffset_355);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_355 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "Invert", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_355, out int newOffset_355);
                     if (matched_355)
                     {
                         int branchErrorsCount_355 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15631,13 +16823,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_355);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 356
                 if (!choiceMatched_40)
                 {
-                    bool matched_356 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "IncrWrap", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_356, out int newOffset_356);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_356 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "IncrWrap", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_356, out int newOffset_356);
                     if (matched_356)
                     {
                         int branchErrorsCount_356 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15659,13 +16854,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_356);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    }
                 }
 
                 // Speculative alternative check 357
                 if (!choiceMatched_40)
                 {
-                    bool matched_357 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "DecrWrap", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_357, out int newOffset_357);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
+                    bool matched_357 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 40, 5, MatchDFA_AlphaWord_31C3CD1D, "DecrWrap", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_357, out int newOffset_357);
                     if (matched_357)
                     {
                         int branchErrorsCount_357 = ctx.RecoveredErrors.Count - baseErrors_40;
@@ -15686,6 +16884,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_40, branchErrorsCount_357);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_40, ctx.RecoveredErrors.Count - baseErrors_40);
                     }
                 }
                 if (!choiceMatched_40 && backupNode_40 != null)
@@ -15715,7 +16917,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_358 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_358, out int newOffset_358);
+                bool matched_358 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_358, out int newOffset_358);
                 if (matched_358)
                 {
                     if (parsedNode_358 != null && (parsedNode_358.Width > 0 || parsedNode_358.Structure == NodeStructure.Eof)) results.Add(parsedNode_358);
@@ -15737,7 +16939,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -15776,7 +16978,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_359 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_359, out int newOffset_359);
+                bool matched_359 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_359, out int newOffset_359);
                 if (matched_359)
                 {
                     if (parsedNode_359 != null && (parsedNode_359.Width > 0 || parsedNode_359.Structure == NodeStructure.Eof)) results.Add(parsedNode_359);
@@ -15796,7 +16998,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "FailBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 52), (uniqueId: 281)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 52, 281, 5, MatchDFA_AlphaWord_31C3CD1D, "FailBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"FailBack\"", out var failRes_52))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 52, 281, 5, MatchDFA_AlphaWord_31C3CD1D, "FailBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"FailBack\"", out var failRes_52))
                 return failRes_52;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -15810,7 +17012,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_360 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_360, out int newOffset_360);
+                bool matched_360 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_360, out int newOffset_360);
                 if (matched_360)
                 {
                     if (parsedNode_360 != null && (parsedNode_360.Width > 0 || parsedNode_360.Structure == NodeStructure.Eof)) results.Add(parsedNode_360);
@@ -15842,7 +17044,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -15881,7 +17083,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_361 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_361, out int newOffset_361);
+                bool matched_361 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_361, out int newOffset_361);
                 if (matched_361)
                 {
                     if (parsedNode_361 != null && (parsedNode_361.Width > 0 || parsedNode_361.Structure == NodeStructure.Eof)) results.Add(parsedNode_361);
@@ -15901,7 +17103,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ZFailBack" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 53), (uniqueId: 285)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 53, 285, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFailBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ZFailBack\"", out var failRes_53))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 53, 285, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFailBack", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZFailBack\"", out var failRes_53))
                 return failRes_53;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -15915,7 +17117,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_362 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_362, out int newOffset_362);
+                bool matched_362 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_362, out int newOffset_362);
                 if (matched_362)
                 {
                     if (parsedNode_362 != null && (parsedNode_362.Width > 0 || parsedNode_362.Structure == NodeStructure.Eof)) results.Add(parsedNode_362);
@@ -15947,7 +17149,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -15986,7 +17188,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_363 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_363, out int newOffset_363);
+                bool matched_363 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_363, out int newOffset_363);
                 if (matched_363)
                 {
                     if (parsedNode_363 != null && (parsedNode_363.Width > 0 || parsedNode_363.Structure == NodeStructure.Eof)) results.Add(parsedNode_363);
@@ -16006,7 +17208,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "CompFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 54), (uniqueId: 289)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 54, 289, 5, MatchDFA_AlphaWord_31C3CD1D, "CompFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"CompFront\"", out var failRes_54))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 54, 289, 5, MatchDFA_AlphaWord_31C3CD1D, "CompFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"CompFront\"", out var failRes_54))
                 return failRes_54;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16020,7 +17222,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_364 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_364, out int newOffset_364);
+                bool matched_364 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_364, out int newOffset_364);
                 if (matched_364)
                 {
                     if (parsedNode_364 != null && (parsedNode_364.Width > 0 || parsedNode_364.Structure == NodeStructure.Eof)) results.Add(parsedNode_364);
@@ -16052,7 +17254,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16091,7 +17293,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_365 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_365, out int newOffset_365);
+                bool matched_365 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_365, out int newOffset_365);
                 if (matched_365)
                 {
                     if (parsedNode_365 != null && (parsedNode_365.Width > 0 || parsedNode_365.Structure == NodeStructure.Eof)) results.Add(parsedNode_365);
@@ -16111,7 +17313,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "PassFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 55), (uniqueId: 293)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 55, 293, 5, MatchDFA_AlphaWord_31C3CD1D, "PassFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"PassFront\"", out var failRes_55))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 55, 293, 5, MatchDFA_AlphaWord_31C3CD1D, "PassFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"PassFront\"", out var failRes_55))
                 return failRes_55;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16125,7 +17327,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_366 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_366, out int newOffset_366);
+                bool matched_366 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_366, out int newOffset_366);
                 if (matched_366)
                 {
                     if (parsedNode_366 != null && (parsedNode_366.Width > 0 || parsedNode_366.Structure == NodeStructure.Eof)) results.Add(parsedNode_366);
@@ -16157,7 +17359,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16196,7 +17398,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_367 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_367, out int newOffset_367);
+                bool matched_367 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_367, out int newOffset_367);
                 if (matched_367)
                 {
                     if (parsedNode_367 != null && (parsedNode_367.Width > 0 || parsedNode_367.Structure == NodeStructure.Eof)) results.Add(parsedNode_367);
@@ -16216,7 +17418,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "FailFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 56), (uniqueId: 297)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 56, 297, 5, MatchDFA_AlphaWord_31C3CD1D, "FailFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"FailFront\"", out var failRes_56))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 56, 297, 5, MatchDFA_AlphaWord_31C3CD1D, "FailFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"FailFront\"", out var failRes_56))
                 return failRes_56;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16230,7 +17432,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_368 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_368, out int newOffset_368);
+                bool matched_368 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_368, out int newOffset_368);
                 if (matched_368)
                 {
                     if (parsedNode_368 != null && (parsedNode_368.Width > 0 || parsedNode_368.Structure == NodeStructure.Eof)) results.Add(parsedNode_368);
@@ -16262,7 +17464,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16301,7 +17503,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_369 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_369, out int newOffset_369);
+                bool matched_369 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_369, out int newOffset_369);
                 if (matched_369)
                 {
                     if (parsedNode_369 != null && (parsedNode_369.Width > 0 || parsedNode_369.Structure == NodeStructure.Eof)) results.Add(parsedNode_369);
@@ -16321,7 +17523,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ZFailFront" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 57), (uniqueId: 301)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 57, 301, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFailFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ZFailFront\"", out var failRes_57))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 57, 301, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFailFront", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZFailFront\"", out var failRes_57))
                 return failRes_57;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16335,7 +17537,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_370 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_370, out int newOffset_370);
+                bool matched_370 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_370, out int newOffset_370);
                 if (matched_370)
                 {
                     if (parsedNode_370 != null && (parsedNode_370.Width > 0 || parsedNode_370.Structure == NodeStructure.Eof)) results.Add(parsedNode_370);
@@ -16367,7 +17569,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16406,7 +17608,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_371 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_371, out int newOffset_371);
+                bool matched_371 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_371, out int newOffset_371);
                 if (matched_371)
                 {
                     if (parsedNode_371 != null && (parsedNode_371.Width > 0 || parsedNode_371.Structure == NodeStructure.Eof)) results.Add(parsedNode_371);
@@ -16426,7 +17628,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Ref" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 41), (uniqueId: 305)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 41, 305, 5, MatchDFA_AlphaWord_31C3CD1D, "Ref", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Ref\"", out var failRes_41))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 41, 305, 5, MatchDFA_AlphaWord_31C3CD1D, "Ref", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Ref\"", out var failRes_41))
                 return failRes_41;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16440,7 +17642,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_372 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_372, out int newOffset_372);
+                bool matched_372 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_372, out int newOffset_372);
                 if (matched_372)
                 {
                     if (parsedNode_372 != null && (parsedNode_372.Width > 0 || parsedNode_372.Structure == NodeStructure.Eof)) results.Add(parsedNode_372);
@@ -16472,7 +17674,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16511,7 +17713,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_373 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_373, out int newOffset_373);
+                bool matched_373 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_373, out int newOffset_373);
                 if (matched_373)
                 {
                     if (parsedNode_373 != null && (parsedNode_373.Width > 0 || parsedNode_373.Structure == NodeStructure.Eof)) results.Add(parsedNode_373);
@@ -16543,8 +17745,7 @@ public enum NodeType
                 // Speculative alternative check 374
                 if (!choiceMatched_39)
                 {
-                    bool matched_374 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 39, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_374, out int newOffset_374);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_39, ctx.RecoveredErrors.Count - baseErrors_39);
+                    bool matched_374 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 39, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_374, out int newOffset_374);
                     if (matched_374)
                     {
                         int branchErrorsCount_374 = ctx.RecoveredErrors.Count - baseErrors_39;
@@ -16566,13 +17767,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_39, branchErrorsCount_374);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_39, ctx.RecoveredErrors.Count - baseErrors_39);
+                    }
                 }
 
                 // Speculative alternative check 375
                 if (!choiceMatched_39)
                 {
-                    bool matched_375 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 39, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_375, out int newOffset_375);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_39, ctx.RecoveredErrors.Count - baseErrors_39);
+                    bool matched_375 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 39, 7, MatchDFA_Digit_2BC193AE, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_375, out int newOffset_375);
                     if (matched_375)
                     {
                         int branchErrorsCount_375 = ctx.RecoveredErrors.Count - baseErrors_39;
@@ -16593,6 +17797,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_39, branchErrorsCount_375);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_39, ctx.RecoveredErrors.Count - baseErrors_39);
                     }
                 }
                 if (!choiceMatched_39 && backupNode_39 != null)
@@ -16622,7 +17830,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_376 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_376, out int newOffset_376);
+                bool matched_376 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_376, out int newOffset_376);
                 if (matched_376)
                 {
                     if (parsedNode_376 != null && (parsedNode_376.Width > 0 || parsedNode_376.Structure == NodeStructure.Eof)) results.Add(parsedNode_376);
@@ -16644,7 +17852,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16683,7 +17891,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_377 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_377, out int newOffset_377);
+                bool matched_377 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_377, out int newOffset_377);
                 if (matched_377)
                 {
                     if (parsedNode_377 != null && (parsedNode_377.Width > 0 || parsedNode_377.Structure == NodeStructure.Eof)) results.Add(parsedNode_377);
@@ -16703,7 +17911,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ReadMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 43), (uniqueId: 312)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 43, 312, 5, MatchDFA_AlphaWord_31C3CD1D, "ReadMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ReadMask\"", out var failRes_43))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 43, 312, 5, MatchDFA_AlphaWord_31C3CD1D, "ReadMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ReadMask\"", out var failRes_43))
                 return failRes_43;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16717,7 +17925,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_378 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_378, out int newOffset_378);
+                bool matched_378 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_378, out int newOffset_378);
                 if (matched_378)
                 {
                     if (parsedNode_378 != null && (parsedNode_378.Width > 0 || parsedNode_378.Structure == NodeStructure.Eof)) results.Add(parsedNode_378);
@@ -16749,7 +17957,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16788,7 +17996,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_379 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_379, out int newOffset_379);
+                bool matched_379 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_379, out int newOffset_379);
                 if (matched_379)
                 {
                     if (parsedNode_379 != null && (parsedNode_379.Width > 0 || parsedNode_379.Structure == NodeStructure.Eof)) results.Add(parsedNode_379);
@@ -16808,7 +18016,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "WriteMask" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 44), (uniqueId: 316)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 44, 316, 5, MatchDFA_AlphaWord_31C3CD1D, "WriteMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"WriteMask\"", out var failRes_44))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 44, 316, 5, MatchDFA_AlphaWord_31C3CD1D, "WriteMask", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"WriteMask\"", out var failRes_44))
                 return failRes_44;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16822,7 +18030,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_380 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_380, out int newOffset_380);
+                bool matched_380 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_380, out int newOffset_380);
                 if (matched_380)
                 {
                     if (parsedNode_380 != null && (parsedNode_380.Width > 0 || parsedNode_380.Structure == NodeStructure.Eof)) results.Add(parsedNode_380);
@@ -16854,7 +18062,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16893,7 +18101,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_381 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_381, out int newOffset_381);
+                bool matched_381 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_381, out int newOffset_381);
                 if (matched_381)
                 {
                     if (parsedNode_381 != null && (parsedNode_381.Width > 0 || parsedNode_381.Structure == NodeStructure.Eof)) results.Add(parsedNode_381);
@@ -16913,7 +18121,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Comp" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 45), (uniqueId: 320)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 45, 320, 5, MatchDFA_AlphaWord_31C3CD1D, "Comp", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Comp\"", out var failRes_45))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 45, 320, 5, MatchDFA_AlphaWord_31C3CD1D, "Comp", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Comp\"", out var failRes_45))
                 return failRes_45;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -16927,7 +18135,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_382 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_382, out int newOffset_382);
+                bool matched_382 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_382, out int newOffset_382);
                 if (matched_382)
                 {
                     if (parsedNode_382 != null && (parsedNode_382.Width > 0 || parsedNode_382.Structure == NodeStructure.Eof)) results.Add(parsedNode_382);
@@ -16959,7 +18167,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -16998,7 +18206,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_383 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_383, out int newOffset_383);
+                bool matched_383 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_383, out int newOffset_383);
                 if (matched_383)
                 {
                     if (parsedNode_383 != null && (parsedNode_383.Width > 0 || parsedNode_383.Structure == NodeStructure.Eof)) results.Add(parsedNode_383);
@@ -17018,7 +18226,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Pass" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 46), (uniqueId: 324)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 46, 324, 5, MatchDFA_AlphaWord_31C3CD1D, "Pass", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Pass\"", out var failRes_46))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 46, 324, 5, MatchDFA_AlphaWord_31C3CD1D, "Pass", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Pass\"", out var failRes_46))
                 return failRes_46;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17032,7 +18240,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_384 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_384, out int newOffset_384);
+                bool matched_384 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_384, out int newOffset_384);
                 if (matched_384)
                 {
                     if (parsedNode_384 != null && (parsedNode_384.Width > 0 || parsedNode_384.Structure == NodeStructure.Eof)) results.Add(parsedNode_384);
@@ -17064,7 +18272,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17103,7 +18311,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_385 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_385, out int newOffset_385);
+                bool matched_385 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_385, out int newOffset_385);
                 if (matched_385)
                 {
                     if (parsedNode_385 != null && (parsedNode_385.Width > 0 || parsedNode_385.Structure == NodeStructure.Eof)) results.Add(parsedNode_385);
@@ -17123,7 +18331,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Fail" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 48), (uniqueId: 328)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 48, 328, 5, MatchDFA_AlphaWord_31C3CD1D, "Fail", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Fail\"", out var failRes_48))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 48, 328, 5, MatchDFA_AlphaWord_31C3CD1D, "Fail", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Fail\"", out var failRes_48))
                 return failRes_48;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17137,7 +18345,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_386 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_386, out int newOffset_386);
+                bool matched_386 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_386, out int newOffset_386);
                 if (matched_386)
                 {
                     if (parsedNode_386 != null && (parsedNode_386.Width > 0 || parsedNode_386.Structure == NodeStructure.Eof)) results.Add(parsedNode_386);
@@ -17169,7 +18377,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17208,7 +18416,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_387 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_387, out int newOffset_387);
+                bool matched_387 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_387, out int newOffset_387);
                 if (matched_387)
                 {
                     if (parsedNode_387 != null && (parsedNode_387.Width > 0 || parsedNode_387.Structure == NodeStructure.Eof)) results.Add(parsedNode_387);
@@ -17228,7 +18436,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ZFail" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 49), (uniqueId: 332)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 49, 332, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFail", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ZFail\"", out var failRes_49))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 49, 332, 5, MatchDFA_AlphaWord_31C3CD1D, "ZFail", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ZFail\"", out var failRes_49))
                 return failRes_49;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17242,7 +18450,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_388 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_388, out int newOffset_388);
+                bool matched_388 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_388, out int newOffset_388);
                 if (matched_388)
                 {
                     if (parsedNode_388 != null && (parsedNode_388.Width > 0 || parsedNode_388.Structure == NodeStructure.Eof)) results.Add(parsedNode_388);
@@ -17274,7 +18482,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17313,7 +18521,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_389 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_389, out int newOffset_389);
+                bool matched_389 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_389, out int newOffset_389);
                 if (matched_389)
                 {
                     if (parsedNode_389 != null && (parsedNode_389.Width > 0 || parsedNode_389.Structure == NodeStructure.Eof)) results.Add(parsedNode_389);
@@ -17333,7 +18541,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "ColorMaterial" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 62), (uniqueId: 336)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 62, 336, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorMaterial", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"ColorMaterial\"", out var failRes_62))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 62, 336, 5, MatchDFA_AlphaWord_31C3CD1D, "ColorMaterial", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"ColorMaterial\"", out var failRes_62))
                 return failRes_62;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17347,7 +18555,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_390 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_390, out int newOffset_390);
+                bool matched_390 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_390, out int newOffset_390);
                 if (matched_390)
                 {
                     if (parsedNode_390 != null && (parsedNode_390.Width > 0 || parsedNode_390.Structure == NodeStructure.Eof)) results.Add(parsedNode_390);
@@ -17371,7 +18579,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_391 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_391, out int newOffset_391);
+                bool matched_391 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_391, out int newOffset_391);
                 if (matched_391)
                 {
                     if (parsedNode_391 != null && (parsedNode_391.Width > 0 || parsedNode_391.Structure == NodeStructure.Eof)) results.Add(parsedNode_391);
@@ -17403,8 +18611,7 @@ public enum NodeType
                 // Speculative alternative check 392
                 if (!choiceMatched_63)
                 {
-                    bool matched_392 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 63, 5, MatchDFA_AlphaWord_31C3CD1D, "AmbientAndDiffuse", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_392, out int newOffset_392);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_63, ctx.RecoveredErrors.Count - baseErrors_63);
+                    bool matched_392 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 63, 5, MatchDFA_AlphaWord_31C3CD1D, "AmbientAndDiffuse", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_392, out int newOffset_392);
                     if (matched_392)
                     {
                         int branchErrorsCount_392 = ctx.RecoveredErrors.Count - baseErrors_63;
@@ -17426,13 +18633,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_63, branchErrorsCount_392);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_63, ctx.RecoveredErrors.Count - baseErrors_63);
+                    }
                 }
 
                 // Speculative alternative check 393
                 if (!choiceMatched_63)
                 {
-                    bool matched_393 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 63, 5, MatchDFA_AlphaWord_31C3CD1D, "Emission", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_393, out int newOffset_393);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_63, ctx.RecoveredErrors.Count - baseErrors_63);
+                    bool matched_393 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 63, 5, MatchDFA_AlphaWord_31C3CD1D, "Emission", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_393, out int newOffset_393);
                     if (matched_393)
                     {
                         int branchErrorsCount_393 = ctx.RecoveredErrors.Count - baseErrors_63;
@@ -17453,6 +18663,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_63, branchErrorsCount_393);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_63, ctx.RecoveredErrors.Count - baseErrors_63);
                     }
                 }
                 if (!choiceMatched_63 && backupNode_63 != null)
@@ -17482,7 +18696,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_394 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_394, out int newOffset_394);
+                bool matched_394 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_394, out int newOffset_394);
                 if (matched_394)
                 {
                     if (parsedNode_394 != null && (parsedNode_394.Width > 0 || parsedNode_394.Structure == NodeStructure.Eof)) results.Add(parsedNode_394);
@@ -17504,7 +18718,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17543,7 +18757,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_395 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_395, out int newOffset_395);
+                bool matched_395 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_395, out int newOffset_395);
                 if (matched_395)
                 {
                     if (parsedNode_395 != null && (parsedNode_395.Width > 0 || parsedNode_395.Structure == NodeStructure.Eof)) results.Add(parsedNode_395);
@@ -17563,7 +18777,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Lighting" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 64), (uniqueId: 342)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 64, 342, 5, MatchDFA_AlphaWord_31C3CD1D, "Lighting", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Lighting\"", out var failRes_64))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 64, 342, 5, MatchDFA_AlphaWord_31C3CD1D, "Lighting", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Lighting\"", out var failRes_64))
                 return failRes_64;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17577,7 +18791,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_396 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_396, out int newOffset_396);
+                bool matched_396 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_396, out int newOffset_396);
                 if (matched_396)
                 {
                     if (parsedNode_396 != null && (parsedNode_396.Width > 0 || parsedNode_396.Structure == NodeStructure.Eof)) results.Add(parsedNode_396);
@@ -17609,7 +18823,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17648,7 +18862,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_397 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_397, out int newOffset_397);
+                bool matched_397 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_397, out int newOffset_397);
                 if (matched_397)
                 {
                     if (parsedNode_397 != null && (parsedNode_397.Width > 0 || parsedNode_397.Structure == NodeStructure.Eof)) results.Add(parsedNode_397);
@@ -17668,7 +18882,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Conservative" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 65), (uniqueId: 346)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 65, 346, 5, MatchDFA_AlphaWord_31C3CD1D, "Conservative", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Conservative\"", out var failRes_65))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 65, 346, 5, MatchDFA_AlphaWord_31C3CD1D, "Conservative", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Conservative\"", out var failRes_65))
                 return failRes_65;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17682,7 +18896,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_398 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_398, out int newOffset_398);
+                bool matched_398 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_398, out int newOffset_398);
                 if (matched_398)
                 {
                     if (parsedNode_398 != null && (parsedNode_398.Width > 0 || parsedNode_398.Structure == NodeStructure.Eof)) results.Add(parsedNode_398);
@@ -17714,7 +18928,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17753,7 +18967,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_399 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_399, out int newOffset_399);
+                bool matched_399 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_399, out int newOffset_399);
                 if (matched_399)
                 {
                     if (parsedNode_399 != null && (parsedNode_399.Width > 0 || parsedNode_399.Structure == NodeStructure.Eof)) results.Add(parsedNode_399);
@@ -17773,7 +18987,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "AlphaTest" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 66), (uniqueId: 350)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 66, 350, 5, MatchDFA_AlphaWord_31C3CD1D, "AlphaTest", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"AlphaTest\"", out var failRes_66))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 66, 350, 5, MatchDFA_AlphaWord_31C3CD1D, "AlphaTest", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"AlphaTest\"", out var failRes_66))
                 return failRes_66;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -17787,7 +19001,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_400 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_400, out int newOffset_400);
+                bool matched_400 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_400, out int newOffset_400);
                 if (matched_400)
                 {
                     if (parsedNode_400 != null && (parsedNode_400.Width > 0 || parsedNode_400.Structure == NodeStructure.Eof)) results.Add(parsedNode_400);
@@ -17811,7 +19025,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_401 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_401, out int newOffset_401);
+                bool matched_401 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_401, out int newOffset_401);
                 if (matched_401)
                 {
                     if (parsedNode_401 != null && (parsedNode_401.Width > 0 || parsedNode_401.Structure == NodeStructure.Eof)) results.Add(parsedNode_401);
@@ -17843,8 +19057,7 @@ public enum NodeType
                 // Speculative alternative check 402
                 if (!choiceMatched_67)
                 {
-                    bool matched_402 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 67, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_402, out int newOffset_402);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_67, ctx.RecoveredErrors.Count - baseErrors_67);
+                    bool matched_402 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 67, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_402, out int newOffset_402);
                     if (matched_402)
                     {
                         int branchErrorsCount_402 = ctx.RecoveredErrors.Count - baseErrors_67;
@@ -17866,13 +19079,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_67, branchErrorsCount_402);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_67, ctx.RecoveredErrors.Count - baseErrors_67);
+                    }
                 }
 
                 // Speculative alternative check 403
                 if (!choiceMatched_67)
                 {
-                    bool matched_403 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 67, ParseAlphaTestMode, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_403, out int newOffset_403);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_67, ctx.RecoveredErrors.Count - baseErrors_67);
+                    bool matched_403 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 67, ParseAlphaTestMode, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_403, out int newOffset_403);
                     if (matched_403)
                     {
                         int branchErrorsCount_403 = ctx.RecoveredErrors.Count - baseErrors_67;
@@ -17893,6 +19109,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_67, branchErrorsCount_403);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_67, ctx.RecoveredErrors.Count - baseErrors_67);
                     }
                 }
                 if (!choiceMatched_67 && backupNode_67 != null)
@@ -17922,7 +19142,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_404 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_404, out int newOffset_404);
+                bool matched_404 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_404, out int newOffset_404);
                 if (matched_404)
                 {
                     if (parsedNode_404 != null && (parsedNode_404.Width > 0 || parsedNode_404.Structure == NodeStructure.Eof)) results.Add(parsedNode_404);
@@ -17944,7 +19164,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -17993,7 +19213,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_405 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_405, out int newOffset_405);
+                bool matched_405 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_405, out int newOffset_405);
                 if (matched_405)
                 {
                     if (parsedNode_405 != null && (parsedNode_405.Width > 0 || parsedNode_405.Structure == NodeStructure.Eof)) results.Add(parsedNode_405);
@@ -18025,8 +19245,7 @@ public enum NodeType
                 // Speculative alternative check 406
                 if (!choiceMatched_35)
                 {
-                    bool matched_406 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 35, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_406, out int newOffset_406);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    bool matched_406 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 35, ParsePropertyReference, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_406, out int newOffset_406);
                     if (matched_406)
                     {
                         int branchErrorsCount_406 = ctx.RecoveredErrors.Count - baseErrors_35;
@@ -18048,13 +19267,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_35, branchErrorsCount_406);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    }
                 }
 
                 // Speculative alternative check 407
                 if (!choiceMatched_35)
                 {
-                    bool matched_407 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 35, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_407, out int newOffset_407);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
+                    bool matched_407 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 35, 6, MatchDFA_Digit_Digit_eE_Digit_Dig_FF12FCC6, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_407, out int newOffset_407);
                     if (matched_407)
                     {
                         int branchErrorsCount_407 = ctx.RecoveredErrors.Count - baseErrors_35;
@@ -18075,6 +19297,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_35, branchErrorsCount_407);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_35, ctx.RecoveredErrors.Count - baseErrors_35);
                     }
                 }
                 if (!choiceMatched_35 && backupNode_35 != null)
@@ -18104,7 +19330,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_408 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_408, out int newOffset_408);
+                bool matched_408 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_408, out int newOffset_408);
                 if (matched_408)
                 {
                     if (parsedNode_408 != null && (parsedNode_408.Width > 0 || parsedNode_408.Structure == NodeStructure.Eof)) results.Add(parsedNode_408);
@@ -18126,7 +19352,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -18165,7 +19391,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_409 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_409, out int newOffset_409);
+                bool matched_409 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_409, out int newOffset_409);
                 if (matched_409)
                 {
                     if (parsedNode_409 != null && (parsedNode_409.Width > 0 || parsedNode_409.Structure == NodeStructure.Eof)) results.Add(parsedNode_409);
@@ -18199,7 +19425,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_410 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_410, out int newOffset_410);
+                bool matched_410 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_410, out int newOffset_410);
                 if (matched_410)
                 {
                     if (parsedNode_410 != null && (parsedNode_410.Width > 0 || parsedNode_410.Structure == NodeStructure.Eof)) results.Add(parsedNode_410);
@@ -18223,7 +19449,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_411 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_411, out int newOffset_411);
+                bool matched_411 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_411, out int newOffset_411);
                 if (matched_411)
                 {
                     if (parsedNode_411 != null && (parsedNode_411.Width > 0 || parsedNode_411.Structure == NodeStructure.Eof)) results.Add(parsedNode_411);
@@ -18243,7 +19469,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 363)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 363, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 363, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -18257,7 +19483,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_412 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_412, out int newOffset_412);
+                bool matched_412 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_412, out int newOffset_412);
                 if (matched_412)
                 {
                     if (parsedNode_412 != null && (parsedNode_412.Width > 0 || parsedNode_412.Structure == NodeStructure.Eof)) results.Add(parsedNode_412);
@@ -18292,7 +19518,7 @@ public enum NodeType
                     {
                         int optListErrors_76_branch = ctx.RecoveredErrors.Count;
                         int savedOffset_413 = currentOffset;
-                        bool matched_413 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateMode, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_413, out int newOffset_413);
+                        bool matched_413 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateMode, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_413, out int newOffset_413);
                         bool isBranchMatched_413 = false;
                         if (matched_413 && newOffset_413 > savedOffset_413)
                         {
@@ -18317,7 +19543,7 @@ public enum NodeType
                     {
                         int optListErrors_76_branch = ctx.RecoveredErrors.Count;
                         int savedOffset_414 = currentOffset;
-                        bool matched_414 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateColor, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_414, out int newOffset_414);
+                        bool matched_414 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateColor, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_414, out int newOffset_414);
                         bool isBranchMatched_414 = false;
                         if (matched_414 && newOffset_414 > savedOffset_414)
                         {
@@ -18342,7 +19568,7 @@ public enum NodeType
                     {
                         int optListErrors_76_branch = ctx.RecoveredErrors.Count;
                         int savedOffset_415 = currentOffset;
-                        bool matched_415 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateDensity, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_415, out int newOffset_415);
+                        bool matched_415 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateDensity, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_415, out int newOffset_415);
                         bool isBranchMatched_415 = false;
                         if (matched_415 && newOffset_415 > savedOffset_415)
                         {
@@ -18367,7 +19593,7 @@ public enum NodeType
                     {
                         int optListErrors_76_branch = ctx.RecoveredErrors.Count;
                         int savedOffset_416 = currentOffset;
-                        bool matched_416 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateRange, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_416, out int newOffset_416);
+                        bool matched_416 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 76, ParseFogStateRange, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_416, out int newOffset_416);
                         bool isBranchMatched_416 = false;
                         if (matched_416 && newOffset_416 > savedOffset_416)
                         {
@@ -18402,7 +19628,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_417 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_417, out int newOffset_417);
+                bool matched_417 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_417, out int newOffset_417);
                 if (matched_417)
                 {
                     if (parsedNode_417 != null && (parsedNode_417.Width > 0 || parsedNode_417.Structure == NodeStructure.Eof)) results.Add(parsedNode_417);
@@ -18422,7 +19648,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 367)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 367, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 367, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -18436,7 +19662,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_418 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_418, out int newOffset_418);
+                bool matched_418 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_418, out int newOffset_418);
                 if (matched_418)
                 {
                     if (parsedNode_418 != null && (parsedNode_418.Width > 0 || parsedNode_418.Structure == NodeStructure.Eof)) results.Add(parsedNode_418);
@@ -18458,7 +19684,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -18497,7 +19723,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_419 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_419, out int newOffset_419);
+                bool matched_419 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_419, out int newOffset_419);
                 if (matched_419)
                 {
                     if (parsedNode_419 != null && (parsedNode_419.Width > 0 || parsedNode_419.Structure == NodeStructure.Eof)) results.Add(parsedNode_419);
@@ -18517,7 +19743,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Mode" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 70), (uniqueId: 370)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 70, 370, 5, MatchDFA_AlphaWord_31C3CD1D, "Mode", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Mode\"", out var failRes_70))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 70, 370, 5, MatchDFA_AlphaWord_31C3CD1D, "Mode", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Mode\"", out var failRes_70))
                 return failRes_70;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -18531,7 +19757,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_420 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_420, out int newOffset_420);
+                bool matched_420 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_420, out int newOffset_420);
                 if (matched_420)
                 {
                     if (parsedNode_420 != null && (parsedNode_420.Width > 0 || parsedNode_420.Structure == NodeStructure.Eof)) results.Add(parsedNode_420);
@@ -18563,7 +19789,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -18602,7 +19828,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_421 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_421, out int newOffset_421);
+                bool matched_421 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_421, out int newOffset_421);
                 if (matched_421)
                 {
                     if (parsedNode_421 != null && (parsedNode_421.Width > 0 || parsedNode_421.Structure == NodeStructure.Eof)) results.Add(parsedNode_421);
@@ -18634,8 +19860,7 @@ public enum NodeType
                 // Speculative alternative check 422
                 if (!choiceMatched_68)
                 {
-                    bool matched_422 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_422, out int newOffset_422);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    bool matched_422 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_422, out int newOffset_422);
                     if (matched_422)
                     {
                         int branchErrorsCount_422 = ctx.RecoveredErrors.Count - baseErrors_68;
@@ -18657,13 +19882,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_68, branchErrorsCount_422);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    }
                 }
 
                 // Speculative alternative check 423
                 if (!choiceMatched_68)
                 {
-                    bool matched_423 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Global", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_423, out int newOffset_423);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    bool matched_423 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Global", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_423, out int newOffset_423);
                     if (matched_423)
                     {
                         int branchErrorsCount_423 = ctx.RecoveredErrors.Count - baseErrors_68;
@@ -18685,13 +19913,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_68, branchErrorsCount_423);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    }
                 }
 
                 // Speculative alternative check 424
                 if (!choiceMatched_68)
                 {
-                    bool matched_424 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Linear", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_424, out int newOffset_424);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    bool matched_424 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Linear", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_424, out int newOffset_424);
                     if (matched_424)
                     {
                         int branchErrorsCount_424 = ctx.RecoveredErrors.Count - baseErrors_68;
@@ -18713,13 +19944,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_68, branchErrorsCount_424);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    }
                 }
 
                 // Speculative alternative check 425
                 if (!choiceMatched_68)
                 {
-                    bool matched_425 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Exp2", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_425, out int newOffset_425);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    bool matched_425 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Exp2", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_425, out int newOffset_425);
                     if (matched_425)
                     {
                         int branchErrorsCount_425 = ctx.RecoveredErrors.Count - baseErrors_68;
@@ -18741,13 +19975,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_68, branchErrorsCount_425);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    }
                 }
 
                 // Speculative alternative check 426
                 if (!choiceMatched_68)
                 {
-                    bool matched_426 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Exp", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_426, out int newOffset_426);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
+                    bool matched_426 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 68, 5, MatchDFA_AlphaWord_31C3CD1D, "Exp", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_426, out int newOffset_426);
                     if (matched_426)
                     {
                         int branchErrorsCount_426 = ctx.RecoveredErrors.Count - baseErrors_68;
@@ -18768,6 +20005,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_68, branchErrorsCount_426);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_68, ctx.RecoveredErrors.Count - baseErrors_68);
                     }
                 }
                 if (!choiceMatched_68 && backupNode_68 != null)
@@ -18797,7 +20038,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_427 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_427, out int newOffset_427);
+                bool matched_427 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_427, out int newOffset_427);
                 if (matched_427)
                 {
                     if (parsedNode_427 != null && (parsedNode_427.Width > 0 || parsedNode_427.Structure == NodeStructure.Eof)) results.Add(parsedNode_427);
@@ -18819,7 +20060,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -18858,7 +20099,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_428 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_428, out int newOffset_428);
+                bool matched_428 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_428, out int newOffset_428);
                 if (matched_428)
                 {
                     if (parsedNode_428 != null && (parsedNode_428.Width > 0 || parsedNode_428.Structure == NodeStructure.Eof)) results.Add(parsedNode_428);
@@ -18892,7 +20133,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_429 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_429, out int newOffset_429);
+                bool matched_429 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_429, out int newOffset_429);
                 if (matched_429)
                 {
                     if (parsedNode_429 != null && (parsedNode_429.Width > 0 || parsedNode_429.Structure == NodeStructure.Eof)) results.Add(parsedNode_429);
@@ -18924,7 +20165,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -18963,7 +20204,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_430 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_430, out int newOffset_430);
+                bool matched_430 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_430, out int newOffset_430);
                 if (matched_430)
                 {
                     if (parsedNode_430 != null && (parsedNode_430.Width > 0 || parsedNode_430.Structure == NodeStructure.Eof)) results.Add(parsedNode_430);
@@ -18983,7 +20224,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Density" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 74), (uniqueId: 381)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 74, 381, 5, MatchDFA_AlphaWord_31C3CD1D, "Density", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Density\"", out var failRes_74))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 74, 381, 5, MatchDFA_AlphaWord_31C3CD1D, "Density", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Density\"", out var failRes_74))
                 return failRes_74;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -18997,7 +20238,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_431 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_431, out int newOffset_431);
+                bool matched_431 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_431, out int newOffset_431);
                 if (matched_431)
                 {
                     if (parsedNode_431 != null && (parsedNode_431.Width > 0 || parsedNode_431.Structure == NodeStructure.Eof)) results.Add(parsedNode_431);
@@ -19021,7 +20262,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_432 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_432, out int newOffset_432);
+                bool matched_432 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_432, out int newOffset_432);
                 if (matched_432)
                 {
                     if (parsedNode_432 != null && (parsedNode_432.Width > 0 || parsedNode_432.Structure == NodeStructure.Eof)) results.Add(parsedNode_432);
@@ -19055,7 +20296,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_433 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_433, out int newOffset_433);
+                bool matched_433 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_433, out int newOffset_433);
                 if (matched_433)
                 {
                     if (parsedNode_433 != null && (parsedNode_433.Width > 0 || parsedNode_433.Structure == NodeStructure.Eof)) results.Add(parsedNode_433);
@@ -19077,7 +20318,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -19116,7 +20357,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_434 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_434, out int newOffset_434);
+                bool matched_434 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_434, out int newOffset_434);
                 if (matched_434)
                 {
                     if (parsedNode_434 != null && (parsedNode_434.Width > 0 || parsedNode_434.Structure == NodeStructure.Eof)) results.Add(parsedNode_434);
@@ -19136,7 +20377,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Range" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 69), (uniqueId: 387)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 69, 387, 5, MatchDFA_AlphaWord_31C3CD1D, "Range", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Range\"", out var failRes_69))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 69, 387, 5, MatchDFA_AlphaWord_31C3CD1D, "Range", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Range\"", out var failRes_69))
                 return failRes_69;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -19150,7 +20391,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_435 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_435, out int newOffset_435);
+                bool matched_435 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_435, out int newOffset_435);
                 if (matched_435)
                 {
                     if (parsedNode_435 != null && (parsedNode_435.Width > 0 || parsedNode_435.Structure == NodeStructure.Eof)) results.Add(parsedNode_435);
@@ -19174,7 +20415,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_436 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_436, out int newOffset_436);
+                bool matched_436 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_436, out int newOffset_436);
                 if (matched_436)
                 {
                     if (parsedNode_436 != null && (parsedNode_436.Width > 0 || parsedNode_436.Structure == NodeStructure.Eof)) results.Add(parsedNode_436);
@@ -19208,7 +20449,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_437 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_437, out int newOffset_437);
+                bool matched_437 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_437, out int newOffset_437);
                 if (matched_437)
                 {
                     if (parsedNode_437 != null && (parsedNode_437.Width > 0 || parsedNode_437.Structure == NodeStructure.Eof)) results.Add(parsedNode_437);
@@ -19232,7 +20473,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_438 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_438, out int newOffset_438);
+                bool matched_438 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_438, out int newOffset_438);
                 if (matched_438)
                 {
                     if (parsedNode_438 != null && (parsedNode_438.Width > 0 || parsedNode_438.Structure == NodeStructure.Eof)) results.Add(parsedNode_438);
@@ -19252,7 +20493,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "," (id: 10), (uniqueId: 393)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 393, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \",\"", out var failRes_10))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 10, 393, ',', ",", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: ,", out var failRes_10))
                 return failRes_10;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -19266,7 +20507,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_439 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_439, out int newOffset_439);
+                bool matched_439 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_439, out int newOffset_439);
                 if (matched_439)
                 {
                     if (parsedNode_439 != null && (parsedNode_439.Width > 0 || parsedNode_439.Structure == NodeStructure.Eof)) results.Add(parsedNode_439);
@@ -19290,7 +20531,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_440 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_440, out int newOffset_440);
+                bool matched_440 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_440, out int newOffset_440);
                 if (matched_440)
                 {
                     if (parsedNode_440 != null && (parsedNode_440.Width > 0 || parsedNode_440.Structure == NodeStructure.Eof)) results.Add(parsedNode_440);
@@ -19324,7 +20565,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_441 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_441, out int newOffset_441);
+                bool matched_441 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_441, out int newOffset_441);
                 if (matched_441)
                 {
                     if (parsedNode_441 != null && (parsedNode_441.Width > 0 || parsedNode_441.Structure == NodeStructure.Eof)) results.Add(parsedNode_441);
@@ -19346,7 +20587,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -19385,7 +20626,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_442 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_442, out int newOffset_442);
+                bool matched_442 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_442, out int newOffset_442);
                 if (matched_442)
                 {
                     if (parsedNode_442 != null && (parsedNode_442.Width > 0 || parsedNode_442.Structure == NodeStructure.Eof)) results.Add(parsedNode_442);
@@ -19405,7 +20646,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "SeparateSpecular" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 77), (uniqueId: 399)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 77, 399, 5, MatchDFA_AlphaWord_31C3CD1D, "SeparateSpecular", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"SeparateSpecular\"", out var failRes_77))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 77, 399, 5, MatchDFA_AlphaWord_31C3CD1D, "SeparateSpecular", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"SeparateSpecular\"", out var failRes_77))
                 return failRes_77;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -19419,7 +20660,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_443 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_443, out int newOffset_443);
+                bool matched_443 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_443, out int newOffset_443);
                 if (matched_443)
                 {
                     if (parsedNode_443 != null && (parsedNode_443.Width > 0 || parsedNode_443.Structure == NodeStructure.Eof)) results.Add(parsedNode_443);
@@ -19451,7 +20692,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -19490,7 +20731,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_444 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_444, out int newOffset_444);
+                bool matched_444 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_444, out int newOffset_444);
                 if (matched_444)
                 {
                     if (parsedNode_444 != null && (parsedNode_444.Width > 0 || parsedNode_444.Structure == NodeStructure.Eof)) results.Add(parsedNode_444);
@@ -19522,8 +20763,7 @@ public enum NodeType
                 // Speculative alternative check 445
                 if (!choiceMatched_86)
                 {
-                    bool matched_445 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 86, 9, MatchDFA_CGINCLUDE_Space_S_ENDCG_53D4CFDD, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_445, out int newOffset_445);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_86, ctx.RecoveredErrors.Count - baseErrors_86);
+                    bool matched_445 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 86, 9, MatchDFA_CGINCLUDE_Space_S_ENDCG_53D4CFDD, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_445, out int newOffset_445);
                     if (matched_445)
                     {
                         int branchErrorsCount_445 = ctx.RecoveredErrors.Count - baseErrors_86;
@@ -19545,13 +20785,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_86, branchErrorsCount_445);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_86, ctx.RecoveredErrors.Count - baseErrors_86);
+                    }
                 }
 
                 // Speculative alternative check 446
                 if (!choiceMatched_86)
                 {
-                    bool matched_446 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 86, 10, MatchDFA_HLSLINCLUDE_Space_S_ENDH_7FC652EB, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_446, out int newOffset_446);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_86, ctx.RecoveredErrors.Count - baseErrors_86);
+                    bool matched_446 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 86, 10, MatchDFA_HLSLINCLUDE_Space_S_ENDH_7FC652EB, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_446, out int newOffset_446);
                     if (matched_446)
                     {
                         int branchErrorsCount_446 = ctx.RecoveredErrors.Count - baseErrors_86;
@@ -19573,13 +20816,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_86, branchErrorsCount_446);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_86, ctx.RecoveredErrors.Count - baseErrors_86);
+                    }
                 }
 
                 // Speculative alternative check 447
                 if (!choiceMatched_86)
                 {
-                    bool matched_447 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 86, 11, MatchDFA_GLSLINCLUDE_Space_S_ENDG_21903329, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_447, out int newOffset_447);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_86, ctx.RecoveredErrors.Count - baseErrors_86);
+                    bool matched_447 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 86, 11, MatchDFA_GLSLINCLUDE_Space_S_ENDG_21903329, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_447, out int newOffset_447);
                     if (matched_447)
                     {
                         int branchErrorsCount_447 = ctx.RecoveredErrors.Count - baseErrors_86;
@@ -19600,6 +20846,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_86, branchErrorsCount_447);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_86, ctx.RecoveredErrors.Count - baseErrors_86);
                     }
                 }
                 if (!choiceMatched_86 && backupNode_86 != null)
@@ -19629,7 +20879,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_448 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_448, out int newOffset_448);
+                bool matched_448 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_448, out int newOffset_448);
                 if (matched_448)
                 {
                     if (parsedNode_448 != null && (parsedNode_448.Width > 0 || parsedNode_448.Structure == NodeStructure.Eof)) results.Add(parsedNode_448);
@@ -19651,7 +20901,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -19690,7 +20940,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_449 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_449, out int newOffset_449);
+                bool matched_449 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_449, out int newOffset_449);
                 if (matched_449)
                 {
                     if (parsedNode_449 != null && (parsedNode_449.Width > 0 || parsedNode_449.Structure == NodeStructure.Eof)) results.Add(parsedNode_449);
@@ -19722,8 +20972,7 @@ public enum NodeType
                 // Speculative alternative check 450
                 if (!choiceMatched_85)
                 {
-                    bool matched_450 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 12, MatchDFA_CGPROGRAM_Space_S_ENDCG_54E361B9, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_450, out int newOffset_450);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    bool matched_450 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 12, MatchDFA_CGPROGRAM_Space_S_ENDCG_54E361B9, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_450, out int newOffset_450);
                     if (matched_450)
                     {
                         int branchErrorsCount_450 = ctx.RecoveredErrors.Count - baseErrors_85;
@@ -19745,13 +20994,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_85, branchErrorsCount_450);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    }
                 }
 
                 // Speculative alternative check 451
                 if (!choiceMatched_85)
                 {
-                    bool matched_451 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 13, MatchDFA_HLSLPROGRAM_Space_S_ENDH_7777DDC7, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_451, out int newOffset_451);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    bool matched_451 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 13, MatchDFA_HLSLPROGRAM_Space_S_ENDH_7777DDC7, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_451, out int newOffset_451);
                     if (matched_451)
                     {
                         int branchErrorsCount_451 = ctx.RecoveredErrors.Count - baseErrors_85;
@@ -19773,13 +21025,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_85, branchErrorsCount_451);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    }
                 }
 
                 // Speculative alternative check 452
                 if (!choiceMatched_85)
                 {
-                    bool matched_452 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 14, MatchDFA_GLSLPROGRAM_Space_S_ENDG_1941BE05, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_452, out int newOffset_452);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    bool matched_452 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 14, MatchDFA_GLSLPROGRAM_Space_S_ENDG_1941BE05, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_452, out int newOffset_452);
                     if (matched_452)
                     {
                         int branchErrorsCount_452 = ctx.RecoveredErrors.Count - baseErrors_85;
@@ -19801,13 +21056,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_85, branchErrorsCount_452);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    }
                 }
 
                 // Speculative alternative check 453
                 if (!choiceMatched_85)
                 {
-                    bool matched_453 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 9, MatchDFA_CGINCLUDE_Space_S_ENDCG_53D4CFDD, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_453, out int newOffset_453);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    bool matched_453 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 9, MatchDFA_CGINCLUDE_Space_S_ENDCG_53D4CFDD, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_453, out int newOffset_453);
                     if (matched_453)
                     {
                         int branchErrorsCount_453 = ctx.RecoveredErrors.Count - baseErrors_85;
@@ -19829,13 +21087,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_85, branchErrorsCount_453);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    }
                 }
 
                 // Speculative alternative check 454
                 if (!choiceMatched_85)
                 {
-                    bool matched_454 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 10, MatchDFA_HLSLINCLUDE_Space_S_ENDH_7FC652EB, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_454, out int newOffset_454);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    bool matched_454 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 10, MatchDFA_HLSLINCLUDE_Space_S_ENDH_7FC652EB, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_454, out int newOffset_454);
                     if (matched_454)
                     {
                         int branchErrorsCount_454 = ctx.RecoveredErrors.Count - baseErrors_85;
@@ -19857,13 +21118,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_85, branchErrorsCount_454);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    }
                 }
 
                 // Speculative alternative check 455
                 if (!choiceMatched_85)
                 {
-                    bool matched_455 = SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 11, MatchDFA_GLSLINCLUDE_Space_S_ENDG_21903329, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_455, out int newOffset_455);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
+                    bool matched_455 = ParserExtensions.SpeculativeMatchDfa(text, SyntaxGreenNode.CreateTerminal, 85, 11, MatchDFA_GLSLINCLUDE_Space_S_ENDG_21903329, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_455, out int newOffset_455);
                     if (matched_455)
                     {
                         int branchErrorsCount_455 = ctx.RecoveredErrors.Count - baseErrors_85;
@@ -19884,6 +21148,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_85, branchErrorsCount_455);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_85, ctx.RecoveredErrors.Count - baseErrors_85);
                     }
                 }
                 if (!choiceMatched_85 && backupNode_85 != null)
@@ -19913,7 +21181,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_456 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_456, out int newOffset_456);
+                bool matched_456 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_456, out int newOffset_456);
                 if (matched_456)
                 {
                     if (parsedNode_456 != null && (parsedNode_456.Width > 0 || parsedNode_456.Structure == NodeStructure.Eof)) results.Add(parsedNode_456);
@@ -19935,7 +21203,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -19974,7 +21242,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_457 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_457, out int newOffset_457);
+                bool matched_457 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_457, out int newOffset_457);
                 if (matched_457)
                 {
                     if (parsedNode_457 != null && (parsedNode_457.Width > 0 || parsedNode_457.Structure == NodeStructure.Eof)) results.Add(parsedNode_457);
@@ -20008,7 +21276,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_458 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_458, out int newOffset_458);
+                bool matched_458 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_458, out int newOffset_458);
                 if (matched_458)
                 {
                     if (parsedNode_458 != null && (parsedNode_458.Width > 0 || parsedNode_458.Structure == NodeStructure.Eof)) results.Add(parsedNode_458);
@@ -20032,7 +21300,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_459 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_459, out int newOffset_459);
+                bool matched_459 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_459, out int newOffset_459);
                 if (matched_459)
                 {
                     if (parsedNode_459 != null && (parsedNode_459.Width > 0 || parsedNode_459.Structure == NodeStructure.Eof)) results.Add(parsedNode_459);
@@ -20052,7 +21320,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 412)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 412, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 412, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -20066,7 +21334,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_460 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_460, out int newOffset_460);
+                bool matched_460 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_460, out int newOffset_460);
                 if (matched_460)
                 {
                     if (parsedNode_460 != null && (parsedNode_460.Width > 0 || parsedNode_460.Structure == NodeStructure.Eof)) results.Add(parsedNode_460);
@@ -20090,7 +21358,7 @@ public enum NodeType
             {
                 int startOffset_91 = currentOffset;
                 int optErrors_91 = ctx.RecoveredErrors.Count;
-                bool matched_461 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 91, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_461, out int newOffset_461);
+                bool matched_461 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 91, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_461, out int newOffset_461);
                 if (matched_461)
                 {
                     if (parsedNode_461 != null && (parsedNode_461.Width > 0 || parsedNode_461.Structure == NodeStructure.Eof)) results.Add(parsedNode_461);
@@ -20114,7 +21382,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_462 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_462, out int newOffset_462);
+                bool matched_462 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_462, out int newOffset_462);
                 if (matched_462)
                 {
                     if (parsedNode_462 != null && (parsedNode_462.Width > 0 || parsedNode_462.Structure == NodeStructure.Eof)) results.Add(parsedNode_462);
@@ -20134,7 +21402,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 416)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 416, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 416, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -20148,7 +21416,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_463 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_463, out int newOffset_463);
+                bool matched_463 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_463, out int newOffset_463);
                 if (matched_463)
                 {
                     if (parsedNode_463 != null && (parsedNode_463.Width > 0 || parsedNode_463.Structure == NodeStructure.Eof)) results.Add(parsedNode_463);
@@ -20170,7 +21438,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -20209,7 +21477,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_464 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_464, out int newOffset_464);
+                bool matched_464 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_464, out int newOffset_464);
                 if (matched_464)
                 {
                     if (parsedNode_464 != null && (parsedNode_464.Width > 0 || parsedNode_464.Structure == NodeStructure.Eof)) results.Add(parsedNode_464);
@@ -20243,7 +21511,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_465 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_465, out int newOffset_465);
+                bool matched_465 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_465, out int newOffset_465);
                 if (matched_465)
                 {
                     if (parsedNode_465 != null && (parsedNode_465.Width > 0 || parsedNode_465.Structure == NodeStructure.Eof)) results.Add(parsedNode_465);
@@ -20275,7 +21543,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -20314,7 +21582,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_466 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_466, out int newOffset_466);
+                bool matched_466 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_466, out int newOffset_466);
                 if (matched_466)
                 {
                     if (parsedNode_466 != null && (parsedNode_466.Width > 0 || parsedNode_466.Structure == NodeStructure.Eof)) results.Add(parsedNode_466);
@@ -20348,7 +21616,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_467 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_467, out int newOffset_467);
+                bool matched_467 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_467, out int newOffset_467);
                 if (matched_467)
                 {
                     if (parsedNode_467 != null && (parsedNode_467.Width > 0 || parsedNode_467.Structure == NodeStructure.Eof)) results.Add(parsedNode_467);
@@ -20372,7 +21640,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_468 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_468, out int newOffset_468);
+                bool matched_468 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_468, out int newOffset_468);
                 if (matched_468)
                 {
                     if (parsedNode_468 != null && (parsedNode_468.Width > 0 || parsedNode_468.Structure == NodeStructure.Eof)) results.Add(parsedNode_468);
@@ -20392,7 +21660,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "{" (id: 59), (uniqueId: 426)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 426, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"{\"", out var failRes_59))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 59, 426, '{', "{", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: {", out var failRes_59))
                 return failRes_59;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -20406,7 +21674,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_469 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_469, out int newOffset_469);
+                bool matched_469 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_469, out int newOffset_469);
                 if (matched_469)
                 {
                     if (parsedNode_469 != null && (parsedNode_469.Width > 0 || parsedNode_469.Structure == NodeStructure.Eof)) results.Add(parsedNode_469);
@@ -20430,7 +21698,7 @@ public enum NodeType
             {
                 int startOffset_105 = currentOffset;
                 int optErrors_105 = ctx.RecoveredErrors.Count;
-                bool matched_470 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 105, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_470, out int newOffset_470);
+                bool matched_470 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 105, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_470, out int newOffset_470);
                 if (matched_470)
                 {
                     if (parsedNode_470 != null && (parsedNode_470.Width > 0 || parsedNode_470.Structure == NodeStructure.Eof)) results.Add(parsedNode_470);
@@ -20454,7 +21722,7 @@ public enum NodeType
             {
                 int startOffset_106 = currentOffset;
                 int optErrors_106 = ctx.RecoveredErrors.Count;
-                bool matched_471 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 106, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_471, out int newOffset_471);
+                bool matched_471 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 106, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_471, out int newOffset_471);
                 if (matched_471)
                 {
                     if (parsedNode_471 != null && (parsedNode_471.Width > 0 || parsedNode_471.Structure == NodeStructure.Eof)) results.Add(parsedNode_471);
@@ -20478,12 +21746,12 @@ public enum NodeType
               {
                   int startOffset_107 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       int beforeIterOffset = currentOffset;
                       int loopErrors_107 = ctx.RecoveredErrors.Count;
-                      bool matched_472 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 107, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_472, out int newOffset_472);
+                      bool matched_472 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 107, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_472, out int newOffset_472);
                       if (matched_472 && newOffset_472 > beforeIterOffset)
                       {
                           loopResults.Add(parsedNode_472);
@@ -20503,7 +21771,7 @@ public enum NodeType
                   }
                   else
                   {
-                      if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 107, 430, "Expected at least one occurrence in loop", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
+                      if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 107, 430, "Expected at least one occurrence of RenderState", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
                         return failRes;
                   }
               }
@@ -20519,7 +21787,7 @@ public enum NodeType
               {
                   int startOffset_108 = currentOffset;
                   int startLoopOffset = currentOffset;
-                  var loopResults = new List<GreenNode>();
+                  var loopResults = new List<GreenNode>(8);
                   while (currentOffset < text.Length)
                   {
                       bool matchedBranch = false;
@@ -20529,7 +21797,7 @@ public enum NodeType
                       {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_108_branch = ctx.RecoveredErrors.Count;
-                        bool matched_473 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseSubShaderBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_473, out int newOffset_473);
+                        bool matched_473 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseSubShaderBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_473, out int newOffset_473);
                         if (matched_473 && newOffset_473 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -20547,7 +21815,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_108_branch = ctx.RecoveredErrors.Count;
-                        bool matched_474 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_474, out int newOffset_474);
+                        bool matched_474 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseTagsBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_474, out int newOffset_474);
                         if (matched_474 && newOffset_474 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -20565,7 +21833,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_108_branch = ctx.RecoveredErrors.Count;
-                        bool matched_475 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_475, out int newOffset_475);
+                        bool matched_475 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseLODDecl, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_475, out int newOffset_475);
                         if (matched_475 && newOffset_475 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -20583,7 +21851,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_108_branch = ctx.RecoveredErrors.Count;
-                        bool matched_476 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_476, out int newOffset_476);
+                        bool matched_476 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseRenderState, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_476, out int newOffset_476);
                         if (matched_476 && newOffset_476 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -20601,7 +21869,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_108_branch = ctx.RecoveredErrors.Count;
-                        bool matched_477 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseIncludeBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_477, out int newOffset_477);
+                        bool matched_477 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseIncludeBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_477, out int newOffset_477);
                         if (matched_477 && newOffset_477 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -20619,7 +21887,7 @@ public enum NodeType
                     {
                         int beforeBranchOffset = currentOffset;
                         int loopErrors_108_branch = ctx.RecoveredErrors.Count;
-                        bool matched_478 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseProgramBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_478, out int newOffset_478);
+                        bool matched_478 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 108, ParseProgramBlock, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_478, out int newOffset_478);
                         if (matched_478 && newOffset_478 > beforeBranchOffset)
                         {
                             matchedBranch = true;
@@ -20649,7 +21917,7 @@ public enum NodeType
                   }
                   else
                   {
-                      if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 108, 431, "Expected at least one occurrence in loop", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
+                      if (!ParserExtensions.TryRecover(text, this, SyntaxGreenNode.CreateTerminal, currentOffset, 108, 431, "Expected at least one occurrence of SubShaderBlock or TagsBlock or LODDecl or RenderState or include_block or program_block", ref localMaxOffset, results, lastStructuralResultsCount, ref currentOffset, ref panicked, hasCommitted || isRoot, ctx, out var failRes))
                         return failRes;
                   }
               }
@@ -20665,7 +21933,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_479 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_479, out int newOffset_479);
+                bool matched_479 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_479, out int newOffset_479);
                 if (matched_479)
                 {
                     if (parsedNode_479 != null && (parsedNode_479.Width > 0 || parsedNode_479.Structure == NodeStructure.Eof)) results.Add(parsedNode_479);
@@ -20685,7 +21953,7 @@ public enum NodeType
             try {
                   
             // Literal Rule: "}" (id: 61), (uniqueId: 433)
-            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 433, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal \"}\"", out var failRes_61))
+            if (!ParserExtensions.MatchAndAddCharacter(text, this, SyntaxGreenNode.CreateTerminal, 61, 433, '}', "}", false, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected literal: }", out var failRes_61))
                 return failRes_61;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -20699,7 +21967,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_480 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_480, out int newOffset_480);
+                bool matched_480 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_480, out int newOffset_480);
                 if (matched_480)
                 {
                     if (parsedNode_480 != null && (parsedNode_480.Width > 0 || parsedNode_480.Structure == NodeStructure.Eof)) results.Add(parsedNode_480);
@@ -20721,7 +21989,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -20760,7 +22028,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_481 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_481, out int newOffset_481);
+                bool matched_481 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_481, out int newOffset_481);
                 if (matched_481)
                 {
                     if (parsedNode_481 != null && (parsedNode_481.Width > 0 || parsedNode_481.Structure == NodeStructure.Eof)) results.Add(parsedNode_481);
@@ -20780,7 +22048,7 @@ public enum NodeType
             try {
                   
             // CaseInsensitiveLiteralMatch Rule: "Fallback" /[a-zA-Z_][a-zA-Z0-9_]*/ (id: 109), (uniqueId: 436)
-            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 109, 436, 5, MatchDFA_AlphaWord_31C3CD1D, "Fallback", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal \"Fallback\"", out var failRes_109))
+            if (!ParserExtensions.MatchAndAddDfaStrict(text, this, SyntaxGreenNode.CreateTerminal, 109, 436, 5, MatchDFA_AlphaWord_31C3CD1D, "Fallback", true, ref currentOffset, ref hasCommitted, ref localMaxOffset, results, lastStructuralResultsCount, ref panicked, isRoot, ctx, "Expected case-insensitive strict literal : \"Fallback\"", out var failRes_109))
                 return failRes_109;
             } finally {
                 ctx.ActiveRuleStack.RemoveAt(ctx.ActiveRuleStack.Count - 1);
@@ -20794,7 +22062,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_482 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_482, out int newOffset_482);
+                bool matched_482 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_482, out int newOffset_482);
                 if (matched_482)
                 {
                     if (parsedNode_482 != null && (parsedNode_482.Width > 0 || parsedNode_482.Structure == NodeStructure.Eof)) results.Add(parsedNode_482);
@@ -20818,7 +22086,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_483 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_483, out int newOffset_483);
+                bool matched_483 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_483, out int newOffset_483);
                 if (matched_483)
                 {
                     if (parsedNode_483 != null && (parsedNode_483.Width > 0 || parsedNode_483.Structure == NodeStructure.Eof)) results.Add(parsedNode_483);
@@ -20850,8 +22118,7 @@ public enum NodeType
                 // Speculative alternative check 484
                 if (!choiceMatched_110)
                 {
-                    bool matched_484 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 110, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_484, out int newOffset_484);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_110, ctx.RecoveredErrors.Count - baseErrors_110);
+                    bool matched_484 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 110, ParseString, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_484, out int newOffset_484);
                     if (matched_484)
                     {
                         int branchErrorsCount_484 = ctx.RecoveredErrors.Count - baseErrors_110;
@@ -20873,13 +22140,16 @@ public enum NodeType
                             ctx.RecoveredErrors.RemoveRange(baseErrors_110, branchErrorsCount_484);
                         }
                     }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_110, ctx.RecoveredErrors.Count - baseErrors_110);
+                    }
                 }
 
                 // Speculative alternative check 485
                 if (!choiceMatched_110)
                 {
-                    bool matched_485 = SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 110, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_485, out int newOffset_485);
-                    ctx.RecoveredErrors.RemoveRange(baseErrors_110, ctx.RecoveredErrors.Count - baseErrors_110);
+                    bool matched_485 = ParserExtensions.SpeculativeMatchDfaStrict(text, SyntaxGreenNode.CreateTerminal, 110, 5, MatchDFA_AlphaWord_31C3CD1D, "Off", false, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_485, out int newOffset_485);
                     if (matched_485)
                     {
                         int branchErrorsCount_485 = ctx.RecoveredErrors.Count - baseErrors_110;
@@ -20900,6 +22170,10 @@ public enum NodeType
                             }
                             ctx.RecoveredErrors.RemoveRange(baseErrors_110, branchErrorsCount_485);
                         }
+                    }
+                    else
+                    {
+                        ctx.RecoveredErrors.RemoveRange(baseErrors_110, ctx.RecoveredErrors.Count - baseErrors_110);
                     }
                 }
                 if (!choiceMatched_110 && backupNode_110 != null)
@@ -20929,7 +22203,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_486 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_486, out int newOffset_486);
+                bool matched_486 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_486, out int newOffset_486);
                 if (matched_486)
                 {
                     if (parsedNode_486 != null && (parsedNode_486.Width > 0 || parsedNode_486.Structure == NodeStructure.Eof)) results.Add(parsedNode_486);
@@ -20951,7 +22225,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -20990,7 +22264,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_487 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_487, out int newOffset_487);
+                bool matched_487 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_487, out int newOffset_487);
                 if (matched_487)
                 {
                     if (parsedNode_487 != null && (parsedNode_487.Width > 0 || parsedNode_487.Structure == NodeStructure.Eof)) results.Add(parsedNode_487);
@@ -21024,7 +22298,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_488 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_488, out int newOffset_488);
+                bool matched_488 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_488, out int newOffset_488);
                 if (matched_488)
                 {
                     if (parsedNode_488 != null && (parsedNode_488.Width > 0 || parsedNode_488.Structure == NodeStructure.Eof)) results.Add(parsedNode_488);
@@ -21048,7 +22322,7 @@ public enum NodeType
             {
                 int startOffset_6 = currentOffset;
                 int optErrors_6 = ctx.RecoveredErrors.Count;
-                bool matched_489 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_489, out int newOffset_489);
+                bool matched_489 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 6, ParseLeadingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_489, out int newOffset_489);
                 if (matched_489)
                 {
                     if (parsedNode_489 != null && (parsedNode_489.Width > 0 || parsedNode_489.Structure == NodeStructure.Eof)) results.Add(parsedNode_489);
@@ -21082,7 +22356,7 @@ public enum NodeType
             {
                 int startOffset_8 = currentOffset;
                 int optErrors_8 = ctx.RecoveredErrors.Count;
-                bool matched_490 = SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_490, out int newOffset_490);
+                bool matched_490 = ParserExtensions.SpeculativeParseElement(text, SyntaxGreenNode.CreateTerminal, 8, ParseTrailingTriva, memo, currentOffset, ref localMaxOffset, ctx, out GreenNode parsedNode_490, out int newOffset_490);
                 if (matched_490)
                 {
                     if (parsedNode_490 != null && (parsedNode_490.Width > 0 || parsedNode_490.Structure == NodeStructure.Eof)) results.Add(parsedNode_490);
@@ -21104,7 +22378,7 @@ public enum NodeType
                 NewOffset = currentOffset,
                 DependencyLimit = localMaxOffset,
                 RuleId = ruleId,
-                RecoveredErrors = ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength)
+                RecoveredErrors = ctx.RecoveredErrors.Count > initialErrorsLength ? ctx.RecoveredErrors.GetRange(initialErrorsLength, ctx.RecoveredErrors.Count - initialErrorsLength) : null
             };
             memo.Set(ruleId, offset, nextRes);
             return nextRes;
@@ -21114,7 +22388,7 @@ public enum NodeType
 
 public class ShaderBodyNode : SyntaxRedNode
     {
-        public ShaderBodyNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ShaderBodyNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode shaderName => Children.OfType<StringNode>().FirstOrDefault();
@@ -21130,7 +22404,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class LeadingTrivaNode : SyntaxRedNode
     {
-        public LeadingTrivaNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public LeadingTrivaNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
 
@@ -21140,7 +22414,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class TrailingTrivaNode : SyntaxRedNode
     {
-        public TrailingTrivaNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public TrailingTrivaNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
 
@@ -21150,7 +22424,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StringNode : SyntaxRedNode
     {
-        public StringNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StringNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
 
@@ -21160,7 +22434,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class PropertiesBlockNode : SyntaxRedNode
     {
-        public PropertiesBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public PropertiesBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<PropertyNode> properties => Children.OfType<PropertyNode>().ToList();
@@ -21174,7 +22448,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class PropertyNode : SyntaxRedNode
     {
-        public PropertyNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public PropertyNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<AttributeNode> attributes => Children.OfType<AttributeNode>().ToList();
@@ -21220,7 +22494,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class AttributeNode : SyntaxRedNode
     {
-        public AttributeNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public AttributeNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode name => Children.OfType<RedNode>().FirstOrDefault();
@@ -21236,7 +22510,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class AttributeArgsNode : SyntaxRedNode
     {
-        public AttributeArgsNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public AttributeArgsNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<RedNode> args => Children.OfType<RedNode>().ToList();
@@ -21250,7 +22524,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class RangeTypeNode : SyntaxRedNode
     {
-        public RangeTypeNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public RangeTypeNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode min => Children.OfType<RedNode>().FirstOrDefault();
@@ -21274,7 +22548,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class VectorLiteralNode : SyntaxRedNode
     {
-        public VectorLiteralNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public VectorLiteralNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode x => Children.OfType<RedNode>().FirstOrDefault();
@@ -21314,7 +22588,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class TextureDefaultNode : SyntaxRedNode
     {
-        public TextureDefaultNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public TextureDefaultNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode texName => Children.OfType<StringNode>().FirstOrDefault();
@@ -21336,7 +22610,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class SubShaderBlockNode : SyntaxRedNode
     {
-        public SubShaderBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public SubShaderBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<RedNode> contents => Children.OfType<RedNode>().ToList();
@@ -21350,7 +22624,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class PassBlockNode : SyntaxRedNode
     {
-        public PassBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public PassBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<RedNode> contents => Children.OfType<RedNode>().ToList();
@@ -21364,7 +22638,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class TagsBlockNode : SyntaxRedNode
     {
-        public TagsBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public TagsBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<RedNode> entries => Children.OfType<RedNode>().ToList();
@@ -21378,7 +22652,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class TagEntryNode : SyntaxRedNode
     {
-        public TagEntryNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public TagEntryNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode key => Children.OfType<StringNode>().FirstOrDefault();
@@ -21402,7 +22676,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class NameDeclNode : SyntaxRedNode
     {
-        public NameDeclNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public NameDeclNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode value => Children.OfType<StringNode>().FirstOrDefault();
@@ -21418,7 +22692,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class LODDeclNode : SyntaxRedNode
     {
-        public LODDeclNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public LODDeclNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode value => Children.OfType<RedNode>().FirstOrDefault();
@@ -21434,7 +22708,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class RenderStateNode : SyntaxRedNode
     {
-        public RenderStateNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public RenderStateNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public BlendCommandNode BlendCommand => FindChild<BlendCommandNode>();
@@ -21490,7 +22764,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendCommandNode : SyntaxRedNode
     {
-        public BlendCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -21507,7 +22781,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendArgsNode : SyntaxRedNode
     {
-        public BlendArgsNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendArgsNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode rtIndex => Children.OfType<RedNode>().FirstOrDefault();
@@ -21539,7 +22813,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendFactorNode : SyntaxRedNode
     {
-        public BlendFactorNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendFactorNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -21556,7 +22830,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class PropertyReferenceNode : SyntaxRedNode
     {
-        public PropertyReferenceNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public PropertyReferenceNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode name => Children.OfType<RedNode>().FirstOrDefault();
@@ -21572,7 +22846,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendAlphaNode : SyntaxRedNode
     {
-        public BlendAlphaNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendAlphaNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public BlendFactorNode srcAlpha => Children.OfType<BlendFactorNode>().FirstOrDefault();
@@ -21596,7 +22870,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendOpCommandNode : SyntaxRedNode
     {
-        public BlendOpCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendOpCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode rtIndex => Children.OfType<RedNode>().FirstOrDefault();
@@ -21620,7 +22894,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendOperationNode : SyntaxRedNode
     {
-        public BlendOperationNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendOperationNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -21634,7 +22908,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class BlendOpAlphaNode : SyntaxRedNode
     {
-        public BlendOpAlphaNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public BlendOpAlphaNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public BlendOperationNode opAlpha => Children.OfType<BlendOperationNode>().FirstOrDefault();
@@ -21650,7 +22924,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ZWriteCommandNode : SyntaxRedNode
     {
-        public ZWriteCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ZWriteCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public OneOffValueNode value => Children.OfType<OneOffValueNode>().FirstOrDefault();
@@ -21666,7 +22940,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class OneOffValueNode : SyntaxRedNode
     {
-        public OneOffValueNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public OneOffValueNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -21683,7 +22957,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ZTestCommandNode : SyntaxRedNode
     {
-        public ZTestCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ZTestCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public CompareFunctionNode func => Children.OfType<CompareFunctionNode>().FirstOrDefault();
@@ -21699,7 +22973,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class CompareFunctionNode : SyntaxRedNode
     {
-        public CompareFunctionNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public CompareFunctionNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -21716,7 +22990,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ZClipCommandNode : SyntaxRedNode
     {
-        public ZClipCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ZClipCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public OneOffValueNode value => Children.OfType<OneOffValueNode>().FirstOrDefault();
@@ -21732,7 +23006,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class CullCommandNode : SyntaxRedNode
     {
-        public CullCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public CullCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode mode => Children.OfType<RedNode>().FirstOrDefault();
@@ -21748,7 +23022,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class OffsetCommandNode : SyntaxRedNode
     {
-        public OffsetCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public OffsetCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode factor => Children.OfType<RedNode>().FirstOrDefault();
@@ -21772,7 +23046,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ColorMaskCommandNode : SyntaxRedNode
     {
-        public ColorMaskCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ColorMaskCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode mask => Children.OfType<RedNode>().FirstOrDefault();
@@ -21796,7 +23070,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class AlphaToMaskCommandNode : SyntaxRedNode
     {
-        public AlphaToMaskCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public AlphaToMaskCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public OneOffValueNode value => Children.OfType<OneOffValueNode>().FirstOrDefault();
@@ -21812,7 +23086,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilBlockNode : SyntaxRedNode
     {
-        public StencilBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<RedNode> states => Children.OfType<RedNode>().ToList();
@@ -21826,7 +23100,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilCompBackNode : SyntaxRedNode
     {
-        public StencilCompBackNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilCompBackNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public CompareFunctionNode func => Children.OfType<CompareFunctionNode>().FirstOrDefault();
@@ -21842,7 +23116,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilPassBackNode : SyntaxRedNode
     {
-        public StencilPassBackNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilPassBackNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -21858,7 +23132,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilOpValueNode : SyntaxRedNode
     {
-        public StencilOpValueNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilOpValueNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -21875,7 +23149,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilFailBackNode : SyntaxRedNode
     {
-        public StencilFailBackNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilFailBackNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -21891,7 +23165,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilZFailBackNode : SyntaxRedNode
     {
-        public StencilZFailBackNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilZFailBackNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -21907,7 +23181,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilCompFrontNode : SyntaxRedNode
     {
-        public StencilCompFrontNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilCompFrontNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public CompareFunctionNode func => Children.OfType<CompareFunctionNode>().FirstOrDefault();
@@ -21923,7 +23197,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilPassFrontNode : SyntaxRedNode
     {
-        public StencilPassFrontNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilPassFrontNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -21939,7 +23213,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilFailFrontNode : SyntaxRedNode
     {
-        public StencilFailFrontNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilFailFrontNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -21955,7 +23229,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilZFailFrontNode : SyntaxRedNode
     {
-        public StencilZFailFrontNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilZFailFrontNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -21971,7 +23245,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilRefNode : SyntaxRedNode
     {
-        public StencilRefNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilRefNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilValueNode val => Children.OfType<StencilValueNode>().FirstOrDefault();
@@ -21987,7 +23261,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilValueNode : SyntaxRedNode
     {
-        public StencilValueNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilValueNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -22004,7 +23278,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilReadMaskNode : SyntaxRedNode
     {
-        public StencilReadMaskNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilReadMaskNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilValueNode val => Children.OfType<StencilValueNode>().FirstOrDefault();
@@ -22020,7 +23294,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilWriteMaskNode : SyntaxRedNode
     {
-        public StencilWriteMaskNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilWriteMaskNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilValueNode val => Children.OfType<StencilValueNode>().FirstOrDefault();
@@ -22036,7 +23310,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilCompNode : SyntaxRedNode
     {
-        public StencilCompNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilCompNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public CompareFunctionNode func => Children.OfType<CompareFunctionNode>().FirstOrDefault();
@@ -22052,7 +23326,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilPassNode : SyntaxRedNode
     {
-        public StencilPassNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilPassNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -22068,7 +23342,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilFailNode : SyntaxRedNode
     {
-        public StencilFailNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilFailNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -22084,7 +23358,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class StencilZFailNode : SyntaxRedNode
     {
-        public StencilZFailNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public StencilZFailNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StencilOpValueNode op => Children.OfType<StencilOpValueNode>().FirstOrDefault();
@@ -22100,7 +23374,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ColorMaterialCommandNode : SyntaxRedNode
     {
-        public ColorMaterialCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ColorMaterialCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode value => Children.OfType<RedNode>().FirstOrDefault();
@@ -22116,7 +23390,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class LightingCommandNode : SyntaxRedNode
     {
-        public LightingCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public LightingCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public OneOffValueNode value => Children.OfType<OneOffValueNode>().FirstOrDefault();
@@ -22132,7 +23406,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ConservativeCommandNode : SyntaxRedNode
     {
-        public ConservativeCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ConservativeCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public OneOffValueNode value => Children.OfType<OneOffValueNode>().FirstOrDefault();
@@ -22148,7 +23422,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class AlphaTestCommandNode : SyntaxRedNode
     {
-        public AlphaTestCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public AlphaTestCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode mode => Children.OfType<RedNode>().FirstOrDefault();
@@ -22164,7 +23438,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class AlphaTestModeNode : SyntaxRedNode
     {
-        public AlphaTestModeNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public AlphaTestModeNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public CompareFunctionNode func => Children.OfType<CompareFunctionNode>().FirstOrDefault();
@@ -22188,7 +23462,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FogBlockNode : SyntaxRedNode
     {
-        public FogBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FogBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode states => Children.OfType<RedNode>().FirstOrDefault();
@@ -22204,7 +23478,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FogStateModeNode : SyntaxRedNode
     {
-        public FogStateModeNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FogStateModeNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public FogModeNode mode => Children.OfType<FogModeNode>().FirstOrDefault();
@@ -22220,7 +23494,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FogModeNode : SyntaxRedNode
     {
-        public FogModeNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FogModeNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -22234,7 +23508,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FogStateColorNode : SyntaxRedNode
     {
-        public FogStateColorNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FogStateColorNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public VectorLiteralNode color => Children.OfType<VectorLiteralNode>().FirstOrDefault();
@@ -22250,7 +23524,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FogStateDensityNode : SyntaxRedNode
     {
-        public FogStateDensityNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FogStateDensityNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode density => Children.OfType<RedNode>().FirstOrDefault();
@@ -22266,7 +23540,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FogStateRangeNode : SyntaxRedNode
     {
-        public FogStateRangeNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FogStateRangeNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode min => Children.OfType<RedNode>().FirstOrDefault();
@@ -22290,7 +23564,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class SeparateSpecularCommandNode : SyntaxRedNode
     {
-        public SeparateSpecularCommandNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public SeparateSpecularCommandNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public OneOffValueNode value => Children.OfType<OneOffValueNode>().FirstOrDefault();
@@ -22306,7 +23580,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class IncludeBlockNode : SyntaxRedNode
     {
-        public IncludeBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public IncludeBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -22320,7 +23594,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class ProgramBlockNode : SyntaxRedNode
     {
-        public ProgramBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public ProgramBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public LeadingTrivaNode LeadingTriva => FindChild<LeadingTrivaNode>();
@@ -22334,7 +23608,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class GrabPassNode : SyntaxRedNode
     {
-        public GrabPassNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public GrabPassNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode textureName => Children.OfType<StringNode>().FirstOrDefault();
@@ -22350,7 +23624,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class UsePassNode : SyntaxRedNode
     {
-        public UsePassNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public UsePassNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode passName => Children.OfType<StringNode>().FirstOrDefault();
@@ -22366,7 +23640,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class CategoryBlockNode : SyntaxRedNode
     {
-        public CategoryBlockNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public CategoryBlockNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public List<RedNode> contents => Children.OfType<RedNode>().ToList();
@@ -22380,7 +23654,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class FallbackDeclNode : SyntaxRedNode
     {
-        public FallbackDeclNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public FallbackDeclNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public RedNode value => Children.OfType<RedNode>().FirstOrDefault();
@@ -22396,7 +23670,7 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class CustomEditorDeclNode : SyntaxRedNode
     {
-        public CustomEditorDeclNode(GreenNode green, SyntaxRedNode parent, int offset) : base(green, parent, offset)
+        public CustomEditorDeclNode(GreenNode green, RedNode parent, int offset) : base(green, parent, offset)
         {
         }
         public StringNode value => Children.OfType<StringNode>().FirstOrDefault();
@@ -23272,10 +24546,9 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class SyntaxVisitor
     {
-        public virtual void Visit(SyntaxRedNode node)
+        public virtual void Visit(RedNode node)
         {
-            if (node == null) return;
-            node.Accept(this);
+            if (node is SyntaxRedNode syntaxNode) syntaxNode.Accept(this);
         }
 
         public virtual void VisitDefault(SyntaxRedNode node)
@@ -23649,10 +24922,10 @@ public class ShaderBodyNode : SyntaxRedNode
 
     public class SyntaxRewriter
     {
-        public virtual SyntaxRedNode Visit(SyntaxRedNode node)
+        public virtual SyntaxRedNode Visit(RedNode node)
         {
-            if (node == null) return null;
-            return node.Accept(this);
+            if (node is SyntaxRedNode syntaxNode) return syntaxNode.Accept(this);
+            return null;
         }
 
         public virtual SyntaxRedNode VisitDefault(SyntaxRedNode node)
@@ -23687,8 +24960,8 @@ public class ShaderBodyNode : SyntaxRedNode
             if (anyChanged)
             {
                 int totalWidth = newChildren.Sum(c => c?.Width ?? 0);
-                var newGreen = SyntaxGreenNode.Create(ShaderBody.GetNodeType(node), node.Structure, newChildren, node.RuleId, totalWidth);
-                return SyntaxRedNode.CreateRedNode(newGreen, null, 0);
+                var newGreen = SyntaxGreenNode.Create(ShaderBodyParser.GetNodeType(node.Green), node.Green.Structure, newChildren, node.RuleId, totalWidth);
+                return (SyntaxRedNode)newGreen.CreateRedNode(null, 0);
             }
             return node;
         }

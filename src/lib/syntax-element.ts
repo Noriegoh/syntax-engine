@@ -2187,6 +2187,8 @@ export class SyntaxElement {
       const newErrors = ctx.recoveredErrors.slice(initialErrorsLength);
       if (newErrors.length > 0) {
         res.recoveredErrors = newErrors.map((err: any) => ({ ...err }));
+      } else {
+        res.recoveredErrors = undefined;
       }
     }
 
@@ -2378,6 +2380,8 @@ export class SyntaxElement {
               } else {
                 break; // Recovered to a parent rule, exit this loop
               }
+            } else {
+              localMaxOffset = Math.max(localMaxOffset, text.length);
             }
           }
 
@@ -2387,6 +2391,7 @@ export class SyntaxElement {
 
           const err = this.fail(errorMsgToUse, currentOffset, rule.id, ctx);
           localMaxOffset = Math.max(localMaxOffset, err.dependencyLimit);
+          err.dependencyLimit = localMaxOffset;
           return err;
         }
       } finally {
@@ -3183,15 +3188,17 @@ export class SyntaxElement {
 
     const recoveryMemo = new Map<string, ParseResult>();
 
+    let maxScanDep = offset;
     let i = offset;
     while (i < text.length) {
       for (const fRule of filteredCandidates) {
         const res = this.evaluateRuleSpeculative(fRule, text, i, recoveryMemo, speculativeCtx);
+        if (res.dependencyLimit > maxScanDep) maxScanDep = res.dependencyLimit;
         if (res.success && (res.newOffset > i || (fRule.type === 'eof' && i === text.length))) {
           return {
             newOffset: i,
             matchedRule: fRule,
-            dependencyLimit: res.dependencyLimit,
+            dependencyLimit: Math.max(maxScanDep, res.dependencyLimit),
             expectedRules
           };
         }

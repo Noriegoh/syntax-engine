@@ -109,6 +109,30 @@ export class SpatialCSTIndex extends Map<string, ParseResult> {
     this.lastDiscardedNodes = [];
   }
 
+  evictTainted(): void {
+    const nextNodesByOffset = new Map<number, Map<number, CSTNode>>();
+    let nextTotalNodes = 0;
+
+    for (const [startOffset, ruleMap] of this.nodesByOffset.entries()) {
+      for (const [ruleId, node] of ruleMap.entries()) {
+        const res = node.result;
+        if (res.error || (res.recoveredErrors && res.recoveredErrors.length > 0)) {
+          continue;
+        }
+        let nextRuleMap = nextNodesByOffset.get(startOffset);
+        if (!nextRuleMap) {
+          nextRuleMap = new Map<number, CSTNode>();
+          nextNodesByOffset.set(startOffset, nextRuleMap);
+        }
+        nextRuleMap.set(ruleId, node);
+        nextTotalNodes++;
+      }
+    }
+
+    this.nodesByOffset = nextNodesByOffset;
+    this.totalNodes = nextTotalNodes;
+  }
+
   override get size(): number {
     return this.totalNodes;
   }
@@ -463,6 +487,12 @@ export class IncrementalParser {
       this.lastText = newText;
       this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };
       this.lastContext = ctx;
+
+      if (!res || res.error || !res.ast || res.newOffset < newText.length || (res.recoveredErrors && res.recoveredErrors.length > 0)) {
+        this.failedParseEnd = this.lastResult.newOffset;
+      } else {
+        this.failedParseEnd = -1;
+      }
       
       const finalResult = this.lastResult.ast ? ({ ...this.lastResult, ast: new RedNode(this.lastResult.ast, null, 0) } as any) : this.lastResult;
       
@@ -491,26 +521,30 @@ export class IncrementalParser {
       }
     }
 
-    // Entries in the failed tail were explored against broken text and survive
-    // edits that do not overlap them. An edit at or before the failure point
-    // can repair that tail, so drop the memo then; an edit after it cannot
-    // affect the failure, so the prefix cache stays valid (no full rescan per
-    // keystroke while typing more code after an error).
+    // Entries in the failed tail (or produced via recovery/failure) can under-report
+    // dependencyLimit or encode context-dependent truncation, and survive edits that
+    // do not overlap them. An edit at or before the failure point can repair that
+    // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+    // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
     if (this.failedParseEnd >= 0) {
       const editStart = edits && edits.length > 0
         ? Math.min(...edits.map(e => e.editOffset))
         : findDiff(this.lastText, newText).editOffset;
       if (editStart <= this.failedParseEnd) {
-        this.memo.clear();
+        this.memo.evictTainted();
       }
     }
 
     // --- INCREMENTAL PARSE BY CONVERGENCE ---
     // Only perform convergence check in Convergence or Both modes
     const performConvergenceCheck = this.options.mode === IncrementalMode.Convergence || this.options.mode === IncrementalMode.Both;
-    // Only converge from a complete previous parse: a partial/error tree has no
-    // trustworthy suffix to keep.
-    const lastParseComplete = !!this.lastResult && this.lastResult.newOffset === this.lastText.length;
+    // Only converge from a complete, error-free previous parse: a partial or
+    // recovered error tree has no trustworthy suffix to keep (e.g., error_nodes
+    // embed lookahead snippets from following siblings).
+    const lastParseComplete = !!this.lastResult &&
+      !this.lastResult.error &&
+      (!this.lastResult.recoveredErrors || this.lastResult.recoveredErrors.length === 0) &&
+      this.lastResult.newOffset === this.lastText.length;
     if (performConvergenceCheck && lastParseComplete && this.lastResult && this.lastResult.ast) {
       // Span of the changed text. A patch is only sound when the re-parsed node
       // fully contains it: otherwise the untouched suffix starts inside (or right
@@ -572,7 +606,7 @@ export class IncrementalParser {
         // it was attached to (removing the space in "ZWrite On" made
         // "ZWriteOn" parse cleanly), and a patch that adds nothing buys
         // nothing anyway.
-        if (result && !result.error && result.newOffset > candidateStart && result.newOffset === candidateEnd + delta) {
+        if (result && !result.error && (!result.recoveredErrors || result.recoveredErrors.length === 0) && result.newOffset > candidateStart && result.newOffset === candidateEnd + delta) {
           const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
           const replaceRes = replaceInGreenTree(
             oldRoot,
@@ -624,10 +658,10 @@ export class IncrementalParser {
     this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };
     this.lastContext = ctx;
 
-    if (!res || res.error || !res.ast || res.newOffset < newText.length) {
+    if (!res || res.error || !res.ast || res.newOffset < newText.length || (res.recoveredErrors && res.recoveredErrors.length > 0)) {
       // Remember where the parse stopped: an edit at or before this point can
-      // repair the failed tail, so it must drop the memo then (see below). An
-      // edit after it cannot affect the failure, so the prefix stays cached.
+      // repair the failed tail, so it must evict tainted memo entries then (see above). An
+      // edit after it cannot affect the failure, so everything stays cached.
       this.failedParseEnd = this.lastResult.newOffset;
     } else {
       this.failedParseEnd = -1;

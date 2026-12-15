@@ -188,23 +188,69 @@ ambiguous targets for the same reason.
 have consumed all of its text (`newOffset == lastText.length`); a partial or
 error tree has no trustworthy suffix to keep.
 
-**A failed parse remembers its failed tail instead of clearing everything.**
-Failure entries cached at offsets outside the next edit survive it, so undoing
-the mistake kept failing against stale results. Clearing the whole memo would
-be correct but rescans the document on every syntax error. Instead the parser
-records where the failed parse stopped: the next edit drops the memo only when
-it starts at or before that offset (it can repair the failed tail); an edit
-after it cannot affect the failure, so the prefix cache stays valid. Verified:
-restoring the space now matches a fresh parse, while continued typing after an
-error keeps the prefix. Location: `spatial-index.ts`
-`IncrementalParser.parse`, and the C# mirror in `csharp-core.txt`.
+**A failed or recovered parse evicts tainted memo entries instead of clearing everything.**
+Failure and panic-recovery entries cached at offsets outside the next edit
+can survive `applyEdit` and break subsequent parses (for example, undoing a
+mistake kept failing against stale memo entries). There are three root causes:
 
-Discarding only the failed tail (entries at/after the failure offset) was
-tested and does **not** work: recovery caches successful-looking entries that
-end before the failure point, so a position-based discard leaves them behind
-and the next parse still fails. A sound refinement would tag entries added
-during a parse and roll them back on failure (a memo transaction); that is a
-bigger design and is not implemented.
+1. *Under-reported `dependencyLimit`*: when panic recovery (`attemptRecovery` /
+   `TryRecover`) scans forward and fails, its lookahead reaches `text.length`;
+   unless that scan extent is propagated back to `err.dependencyLimit` (and
+   `localMaxOffset`), `applyEdit` misses edits past `failedParseEnd` that
+   would allow recovery to succeed.
+2. *Context-sensitive truncation*: recovery synchronizes against
+   `ctx.activeRuleStack` and can `break` out of a child element early on a
+   parent's follow token, caching a truncated subtree under a context-free
+   `(ruleId, offset)` key.
+3. *Speculative branch leftovers*: failed branches in choices, optionals, and
+   loops write child entries into the shared memo before rolling back
+   `recoveredErrors`.
+
+**Options**
+
+1. *Evict only tainted entries + propagate recovery `dependencyLimit` (chosen).*
+   Keep tracking `failedParseEnd`: when an edit starts at or before it, call
+   `evictTainted()` instead of `memo.clear()`, dropping only entries where
+   `res.error` is set or `res.recoveredErrors` is non-empty. Also propagate the
+   recovery scan extent into `dependencyLimit` and clear `res.recoveredErrors`
+   on clean sibling nodes so they do not inherit prior errors from `ctx`.
+   - Pros: preserves the entire clean prefix memo across errors (edits at or
+     before `failedParseEnd` no longer rescan from offset 0); tiny diff in
+     both TS and C#.
+   - Cons / caveats: `ctx.forceRecover` is set on committed parent rules for
+     normal subsequent rules, so it **cannot** be used as a taint marker.
+     Also, speculative branch leftovers whose local sub-parse looked clean
+     remain cached if `editStart > entry.dependencyLimit`, though in practice
+     such leftovers are disjoint from the repaired error region unless
+     context-sensitive truncation cached a shortened rule.
+   - Location: `spatial-index.ts` (`SpatialCSTIndex.evictTainted`,
+     `IncrementalParser.parse`), `syntax-element.ts` (`SyntaxElement.parse`,
+     `parseInternal`, `attemptRecovery`), and the C# mirror in
+     `csharp-core.txt` (`EvictTainted`, `TryRecover`, `IncrementalParser.Parse`).
+2. *Transactional memo overlay (`TransactionalMemo` selective commit).*
+   Execute parses (or speculative branches / recovery) against an overlay and
+   either discard or tag-and-roll-back entries written during failed or
+   recovered parses.
+   - Pros: exact prevention of speculative leftovers; zero stale entries left
+     by failed attempts.
+   - Cons: every parse step pays overlay lookup/write overhead on the hot
+     path, and `Both` mode's `lastDiscardedNodes` / C# memory model must account
+     for uncommitted writes; still needs context-sensitive or follow-set checks
+     for truncated-but-succeeding recovery nodes unless recovery itself skips
+     writing to the persistent memo.
+3. *Exact `dependencyLimit` + isolated recovery & speculative rollback.*
+   Propagate exact high-water marks through every choice/loop/recovery path,
+   run `attemptRecovery` against a throwaway/read-only memo, and key or reject
+   memo reuse when `activeRuleStack` truncation occurred.
+   - Pros: eliminates the root causes without any post-error eviction pass.
+   - Cons: invasive across every combinator and the C# emitter (`codegen-cs.ts`),
+     requires passing or hashing caller sync context in memo keys or disabling
+     memoization under active recovery stacks.
+4. *Clear the whole memo on `editStart <= failedParseEnd` (previous).* Correct,
+   but forces a full document rescan on every edit at or before an error.
+   Discarding all entries by position at/after `failedParseEnd` was also tested
+   earlier and does **not** work because recovery can cache entries ending before
+   the failure point.
 
 ## Convergence candidate selection
 
