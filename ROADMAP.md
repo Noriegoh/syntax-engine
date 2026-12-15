@@ -64,7 +64,22 @@ conformance gates new targets.
       results must equal a fresh parse (shape, offsets, error text).
       `fuzz_incremental.ts` (`npm run test:fuzz`) checks all three memo modes.
 - [x] Fuzz harness over the default grammar (random edit scripts).
-- [ ] Finish error-recovery parity between TS and C# payloads.
+- [ ] Finish error-recovery parity between the TS and C# payloads.
+      Measured on the default shader grammar with `Blend SrcAlpha Nope`:
+      both sides agree on the error offset (296), the recovered offset (300)
+      and the `got 'Nope'` token, but
+      - TS reports the failure in `BlendFactor` (the deepest element); C#
+        reports `BlendArgs`. C# recovery requires a committed prefix
+        (`shouldRecover = hasCommitted`), so it fires one level higher.
+      - TS's `expectedRules` payload is the accumulated exploration state at
+        the offset (56 entries, including trivia and stringified pattern
+        objects); C# emits the canonical static `RuleExpectations` subset
+        (10 entries).
+      Next step: decide the canonical payload shape (the static table), make
+      TS emit it, then align where recovery fires or document it as a
+      deliberate difference. Probe: regenerate `generated.cs`, parse the same
+      text with both engines, diff offset/message/expected lists. The shader
+      grammar is the stress case.
 - [ ] Document invariants as they are discovered (see `AGENTS.md`).
 
 ## Phase 2 - Performance
