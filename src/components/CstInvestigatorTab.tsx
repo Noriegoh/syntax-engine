@@ -1,6 +1,106 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Search, Layers, MousePointer } from 'lucide-react';
 import { cn } from '../lib/utils';
+
+const LINE_HEIGHT = 22;
+
+interface CodeLineProps {
+  line: string;
+  lineIdx: number;
+  lineStart: number;
+  /** Offsets clipped to this line, or -1 when outside it. */
+  hoveredOffset: number;
+  pinnedOffset: number;
+  rangeStart: number;
+  rangeEnd: number;
+  setHoveredOffset: (val: number | null) => void;
+  setPinnedOffset: (val: number | null) => void;
+}
+
+/**
+ * One line of the character matrix. Memoized so a hover only re-renders the
+ * line it is on (each line receives offsets clipped to its own range), instead
+ * of rebuilding every span in the document.
+ */
+const CodeLine: React.FC<CodeLineProps> = React.memo(({
+  line,
+  lineIdx,
+  lineStart,
+  hoveredOffset,
+  pinnedOffset,
+  rangeStart,
+  rangeEnd,
+  setHoveredOffset,
+  setPinnedOffset,
+}) => {
+  const chars = Array.from(line);
+
+  return (
+    <div
+      className="flex hover:bg-white/[0.02] py-[1.5px] leading-relaxed transition-all min-h-[22px]"
+      // Skips layout/paint for lines outside the viewport on large documents.
+      style={{ contentVisibility: 'auto', containIntrinsicSize: `auto ${LINE_HEIGHT}px` }}
+    >
+      {/* Line Gutter */}
+      <div className="w-8 shrink-0 text-[10px] font-mono text-slate-600 border-r border-white/5 pr-2 select-none text-right">
+        {lineIdx + 1}
+      </div>
+      <div className="flex pl-2.5 font-mono text-[12.5px] flex-wrap">
+        {chars.map((char, charIdx) => {
+          const charOffset = lineStart + charIdx;
+          const isCharHovered = charOffset === hoveredOffset;
+          const isPinned = charOffset === pinnedOffset;
+          const isInInvestigateRange = charOffset >= rangeStart && charOffset < rangeEnd;
+
+          return (
+            <span
+              key={charIdx}
+              onMouseEnter={() => setHoveredOffset(charOffset)}
+              onMouseLeave={() => setHoveredOffset(null)}
+              onClick={() => {
+                if (pinnedOffset === charOffset) {
+                  setPinnedOffset(null);
+                } else {
+                  setPinnedOffset(charOffset);
+                }
+              }}
+              className={cn(
+                "cursor-crosshair font-mono px-[0.5px] rounded transition-all select-none",
+                isPinned
+                  ? "bg-amber-500/40 text-amber-100 ring-2 ring-amber-500 outline-none font-bold"
+                  : isCharHovered
+                  ? "bg-indigo-500/30 text-indigo-100 outline outline-1 outline-indigo-500 font-bold scale-[1.05] relative z-10 shadow-lg"
+                  : isInInvestigateRange
+                  ? "bg-emerald-500/25 text-emerald-200 border-b-2 border-emerald-400"
+                  : "text-slate-300 hover:bg-white/10"
+              )}
+            >
+              {char === ' ' ? '\u00A0' : char}
+            </span>
+          );
+        })}
+        {line.length === 0 && (
+          <span
+            onMouseEnter={() => setHoveredOffset(lineStart)}
+            onMouseLeave={() => setHoveredOffset(null)}
+            onClick={() => {
+              if (pinnedOffset === lineStart) setPinnedOffset(null);
+              else setPinnedOffset(lineStart);
+            }}
+            className={cn(
+              "text-slate-600/35 italic text-[10px] select-none cursor-crosshair pl-1 transition-all rounded",
+              pinnedOffset === lineStart ? "bg-amber-500/20 text-amber-300" :
+              hoveredOffset === lineStart ? "bg-white/10 text-slate-400" : ""
+            )}
+          >
+            ¶
+          </span>
+        )}
+      </div>
+    </div>
+  );
+});
+CodeLine.displayName = 'CodeLine';
 
 interface CstInvestigatorTabProps {
   debouncedTestInput: string;
@@ -28,12 +128,49 @@ export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
   setSelectedCstNode,
 }) => {
   const code = debouncedTestInput || "";
-  const lines = code.split("\n");
-  let absoluteOffset = 0;
+  const lines = useMemo(() => code.split("\n"), [code]);
+  const lineStarts = useMemo(() => {
+    const starts = new Array<number>(lines.length);
+    let offset = 0;
+    for (let i = 0; i < lines.length; i++) {
+      starts[i] = offset;
+      offset += lines[i].length + 1; // including \n
+    }
+    return starts;
+  }, [lines]);
 
   // Highlight ranges of nodes hovered in investigator sidebar
   const extraHighlightStart = investigateHoveredNode?.offset ?? investigateHoveredNode?.start ?? -1;
   const extraHighlightEnd = extraHighlightStart + (investigateHoveredNode?.width ?? (investigateHoveredNode?.end && extraHighlightStart >= 0 ? investigateHoveredNode.end - extraHighlightStart : 0));
+
+  const currentOffset = pinnedOffset ?? debouncedInvestigateOffset;
+
+  // The CST walk is the expensive part of this tab; only redo it when the
+  // offset or the tree actually changes, not on every hover re-render.
+  const matching = useMemo(() => {
+    if (currentOffset === null || !parseResult) return [];
+    const found: any[] = [];
+    const findMatching = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      const start = typeof node.offset === 'number' ? node.offset : node.start;
+      const width = typeof node.width === 'number' ? node.width : (typeof node.end === 'number' && typeof start === 'number' ? node.end - start : undefined);
+      if (typeof start !== 'number' || typeof width !== 'number') return;
+      const end = start + width;
+      if (currentOffset >= start && currentOffset < end) {
+        found.push({ ...node, _computedStart: start, _computedWidth: width });
+        const val = node.value;
+        if (Array.isArray(val)) {
+          for (const child of val) {
+            findMatching(child);
+          }
+        } else if (val && typeof val === 'object') {
+          findMatching(val);
+        }
+      }
+    };
+    findMatching(parseResult);
+    return found;
+  }, [parseResult, currentOffset]);
 
   return (
     <div className="h-full flex flex-col md:flex-row overflow-hidden text-slate-300 bg-[#0e0e11]/80 backdrop-blur-xl">
@@ -63,69 +200,27 @@ export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
 
         <div className="flex-1 p-3 overflow-auto custom-scrollbar font-mono bg-black/20 select-none">
           {lines.map((line, lineIdx) => {
-            const chars = Array.from(line);
-            const lineStartOffset = absoluteOffset;
-            absoluteOffset += line.length + 1; // including \n
+            const lineStart = lineStarts[lineIdx];
+            const lineEnd = lineStart + line.length;
+            const clipOffset = (offset: number | null) =>
+              offset !== null && offset >= lineStart && offset <= lineEnd ? offset : -1;
+            const rangeStart = extraHighlightStart >= 0 ? Math.max(extraHighlightStart, lineStart) : -1;
+            const rangeEnd = extraHighlightEnd >= 0 ? Math.min(extraHighlightEnd, lineEnd) : -1;
+            const hasRange = rangeStart >= 0 && rangeEnd > rangeStart;
 
             return (
-              <div key={lineIdx} className="flex hover:bg-white/[0.02] py-[1.5px] leading-relaxed transition-all min-h-[22px]">
-                {/* Line Gutter */}
-                <div className="w-8 shrink-0 text-[10px] font-mono text-slate-600 border-r border-white/5 pr-2 select-none text-right">
-                  {lineIdx + 1}
-                </div>
-                <div className="flex pl-2.5 font-mono text-[12.5px] flex-wrap">
-                  {chars.map((char, charIdx) => {
-                    const charOffset = lineStartOffset + charIdx;
-                    const isCharHovered = charOffset === hoveredOffset;
-                    const isPinned = charOffset === pinnedOffset;
-                    const isInInvestigateRange = charOffset >= extraHighlightStart && charOffset < extraHighlightEnd;
-
-                    return (
-                      <span
-                        key={charIdx}
-                        onMouseEnter={() => setHoveredOffset(charOffset)}
-                        onMouseLeave={() => setHoveredOffset(null)}
-                        onClick={() => {
-                          if (pinnedOffset === charOffset) {
-                            setPinnedOffset(null);
-                          } else {
-                            setPinnedOffset(charOffset);
-                          }
-                        }}
-                        className={cn(
-                          "cursor-crosshair font-mono px-[0.5px] rounded transition-all select-none",
-                          isPinned 
-                            ? "bg-amber-500/40 text-amber-100 ring-2 ring-amber-500 outline-none font-bold"
-                            : isCharHovered 
-                            ? "bg-indigo-500/30 text-indigo-100 outline outline-1 outline-indigo-500 font-bold scale-[1.05] relative z-10 shadow-lg"
-                            : isInInvestigateRange
-                            ? "bg-emerald-500/25 text-emerald-200 border-b-2 border-emerald-400"
-                            : "text-slate-300 hover:bg-white/10"
-                        )}
-                      >
-                        {char === ' ' ? '\u00A0' : char}
-                      </span>
-                    );
-                  })}
-                  {line.length === 0 && (
-                    <span 
-                      onMouseEnter={() => setHoveredOffset(lineStartOffset)}
-                      onMouseLeave={() => setHoveredOffset(null)}
-                      onClick={() => {
-                        if (pinnedOffset === lineStartOffset) setPinnedOffset(null);
-                        else setPinnedOffset(lineStartOffset);
-                      }}
-                      className={cn(
-                        "text-slate-600/35 italic text-[10px] select-none cursor-crosshair pl-1 transition-all rounded",
-                        pinnedOffset === lineStartOffset ? "bg-amber-500/20 text-amber-300" :
-                        hoveredOffset === lineStartOffset ? "bg-white/10 text-slate-400" : ""
-                      )}
-                    >
-                      ¶
-                    </span>
-                  )}
-                </div>
-              </div>
+              <CodeLine
+                key={lineIdx}
+                line={line}
+                lineIdx={lineIdx}
+                lineStart={lineStart}
+                hoveredOffset={clipOffset(hoveredOffset)}
+                pinnedOffset={clipOffset(pinnedOffset)}
+                rangeStart={hasRange ? rangeStart : -1}
+                rangeEnd={hasRange ? rangeEnd : -1}
+                setHoveredOffset={setHoveredOffset}
+                setPinnedOffset={setPinnedOffset}
+              />
             );
           })}
         </div>
@@ -145,7 +240,6 @@ export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
 
         <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2 mt-2">
           {(() => {
-            const currentOffset = pinnedOffset ?? debouncedInvestigateOffset;
             if (currentOffset === null) {
               return (
                 <div className="h-full flex flex-col items-center justify-center p-6 text-slate-500/60 font-mono text-[11px] text-center italic leading-relaxed border border-dashed border-white/5 rounded-xl m-2 bg-black/10 select-none">
@@ -153,31 +247,6 @@ export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
                   <span>Hover over the code matrix to trace matching rules!</span>
                 </div>
               );
-            }
-
-            // Recursive rule gatherer
-            const matching: any[] = [];
-            const findMatching = (node: any) => {
-              if (!node || typeof node !== 'object') return;
-              const start = typeof node.offset === 'number' ? node.offset : node.start;
-              const width = typeof node.width === 'number' ? node.width : (typeof node.end === 'number' && typeof start === 'number' ? node.end - start : undefined);
-              if (typeof start !== 'number' || typeof width !== 'number') return;
-              const end = start + width;
-              if (currentOffset >= start && currentOffset < end) {
-                matching.push({ ...node, _computedStart: start, _computedWidth: width });
-                const val = node.value;
-                if (Array.isArray(val)) {
-                  for (const child of val) {
-                    findMatching(child);
-                  }
-                } else if (val && typeof val === 'object') {
-                  findMatching(val);
-                }
-              }
-            };
-
-            if (parseResult) {
-              findMatching(parseResult);
             }
 
             if (matching.length === 0) {

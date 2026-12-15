@@ -86,6 +86,9 @@ tests to guard regressions.
       1200 nodes by default, with "Show 2× more" / "Show all" controls.
 - [ ] Profile the playground on large grammars and documents with a React
       profiler and record baseline numbers.
+- [ ] Code-split the production bundle (currently one ~2 MB chunk / ~573 KB
+      gzip): lazy-load heavy tabs and modals (C# export, query, scopes,
+      investigator, performance) and split vendor chunks.
 
 Before moving to multi-target codegen, the C# codegen knowledge (architecture,
 invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.

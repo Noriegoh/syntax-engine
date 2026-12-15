@@ -222,6 +222,25 @@ mounts tens of thousands of DOM nodes and freezes the panel.
 3. *True virtualization.* Hard under zoom/pan transforms and variable node
    sizes; revisit if the limit proves insufficient.
 
+## Investigate tab rendering
+
+**Context.** The tab renders one span per character and walks the whole CST on
+every render, so hovering re-rendered the entire document and re-walked the
+tree each time.
+
+**Chosen.** Three independent fixes in `CstInvestigatorTab.tsx`:
+
+1. Each line is a memoized `CodeLine` that receives offsets *clipped to its
+   own range* (-1 when outside), so a hover only re-renders the line it is on.
+2. `content-visibility: auto` (with `contain-intrinsic-size`) skips
+   layout/paint for off-screen lines without changing the DOM structure.
+3. The CST walk that builds the rule stack is memoized on
+   `[parseResult, currentOffset]` instead of running per render.
+
+**Alternative for 1.** Keep one flat list and wrap every span - memo cannot
+help because the hovered offset prop changes for all of them. Splitting per
+line makes the prop change local.
+
 ## Green node cache lifetime
 
 - C# uses `WeakReference` entries plus periodic pruning (`codegen-cs.ts`
