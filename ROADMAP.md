@@ -72,11 +72,14 @@ conformance gates new targets.
 Two independent tracks. C# optimization only starts once Phase 0/1 give it
 tests to guard regressions.
 
-### Workbench UI performance
+### Workbench UI performance (active)
 
 - [ ] Profile the playground on large grammars and documents.
 - [ ] Reduce re-renders (memoized selectors, split contexts).
 - [ ] Virtualize/limit CST tree rendering.
+
+Before moving to multi-target codegen, the C# codegen knowledge (architecture,
+invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 
 ### C# runtime performance
 

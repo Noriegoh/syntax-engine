@@ -1,0 +1,123 @@
+# Codegen guide: the C# target and porting notes
+
+Durable summary of how the C# target is built, which bugs it hit, and what
+was measured. Written before adding more targets so the knowledge survives
+context loss. Pairs with `AGENTS.md` (engine invariants) and
+`DESIGN-NOTES.md` (decisions and alternatives).
+
+## File map
+
+| File | Role |
+| --- | --- |
+| `src/lib/codegen-core.ts` | Target-neutral codegen: element collection, `ICodeGenerator`/`BaseCodeGenerator`, NFA construction, DFA minimization, DFA transition compilation, regex ids, `sanitize`/`escapeString`. |
+| `src/lib/codegen-cs.ts` | C# emitter (~2.2k lines): DFA methods, strongly-typed node classes, `CSharpCodeGenerator`, `generateFullCSharp`, `generateModularCSharp`, the `ParseRule` switch, `RuleExpectations` table, green cache, options. |
+| `src/lib/csharp-core.txt` | Hand-written C# runtime template (~2.2k lines), imported as raw text and spliced into the output: `GreenNode` + cache, `SpatialCSTIndex`, `ParserContext`/`ParserOptions`, `IncrementalParser` (with the convergence check), `CSTQuery`, `RedNode`, `ParserExtensions` (speculation helpers, `MatchLiteral`, trivia). |
+| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx` and verifies every called DFA method is declared. |
+| `generated.cs` | Build artifact. Never hand-edit or commit manual changes. |
+| `benchmarks/csharp/` | Runtime benchmarks (full parse, incremental edits, error-heavy input, option toggles). |
+
+## Pipeline
+
+```
+SyntaxElement grammar
+  -> collectElements(root)                  (codegen-core)
+  -> per-element red/green node classes     (codegen-cs)
+  -> per-element flattened parser methods   (codegen-cs)
+  -> DFA methods from each RegExp           (codegen-core builds DFA, codegen-cs emits C#)
+  -> ParseRule switch (rules + elements)    (codegen-cs)
+  -> RuleExpectations table                (codegen-cs)
+  -> spliced into csharp-core.txt template  (codegen-cs)
+  -> generated.cs
+```
+
+The TS engine (`src/lib/syntax-element.ts` + `spatial-index.ts`) is the
+reference. When its semantics change, `csharp-core.txt` and `codegen-cs.ts`
+must be checked for the mirror of that change.
+
+## Invariants the C# target must preserve
+
+1. **Green node identity is content, not rule id.** The cache key excludes
+   `ruleId`, so never dispatch on it. Match by the element type name
+   (`TypeObject` in C#). See `AGENTS.md`.
+2. **Element ids and rule ids are separate spaces.** `ParseRule(int)` serves
+   both the recovery scan (rule ids) and convergence/re-parse (element ids).
+   Element cases are offset by `RuleIdSpace.ElementCaseBase` (1,000,000);
+   rule cases are deduplicated separately. If ids ever approach the base,
+   split into two switches.
+3. **Error text is canonical.** `error_node` text comes only from the failed
+   rule plus its static next siblings, never from accumulated exploration
+   state, and never contains absolute offsets. The C# mirror is the generated
+   `RuleExpectations` table; wording changes must touch the TS runtime
+   (`describeRulePatterns`) and the emitter together.
+4. **DFA fallbacks are guarded.** Transitions covering >30k chars must be
+   emitted with the complement of the state's ranges, not an unguarded
+   `state = target`. `char` is 16-bit, so clamp ranges to the BMP.
+5. **Quantifiers come from `regexp-tree`'s `kind`** (`*`, `+`, `?`, `Range`),
+   not `value`.
+6. **Consumed trivia must stay in the tree.** When a speculation wrapper
+   consumes lead/trail trivia, fold those nodes into the returned node
+   (zero-width trivia are skipped). Otherwise the parent width exceeds its
+   children.
+7. **Incremental result == fresh parse.** `fuzz_incremental.ts` compares tree
+   shape, offsets and error text for every memo mode. The C# convergence check
+   mirrors the TS one: deepest candidate only, and the candidate must fully
+   contain the edited span.
+
+## Bug log (root cause -> fix)
+
+| Symptom | Root cause | Fix |
+| --- | --- | --- |
+| Generated C# had 643 unique compile errors in 16 groups | Usings emitted after namespace members; unqualified `Speculative*`/`MatchLiteral`; `SyntaxGreenNode` ctor; abstract `SyntaxRedNode` instantiated; `RedNode` vs `SyntaxRedNode`; `GetNodeType` pattern-matching the red node; `VisitDefault` referencing a grammar-specific type | Emitter and template fixes; the generated project now builds with 0 errors / 0 warnings |
+| `Parse(parser, string)` crashed on first use | The string overload used a null `_lastText` | Initialize from the string document |
+| `[^"\\]` matched `"` | >30k-char fallback transition was emitted unguarded, accepting any char | Guard with the complement set; clamp to the BMP |
+| Every DFA accepted the empty string | NFA read `quantifier.value`; `regexp-tree` stores `{ kind: '+' }` | Map `kind` to `from`/`to`; concatenate required copies then optional stages |
+| Invalid-token input diverged from TS (`}` dispatched to `ParseUsePass`) | Element ids and rule ids are independent counters and collided in `ParseRule` | Offset element cases by `RuleIdSpace.ElementCaseBase` |
+| `Category` block lost the rest of the element after recovery | `panicked = true` skipped the remaining rules | Continue at the recovered offset (`panicked = false`) |
+| Parent width larger than its children after a speculative parse | Wrapper consumed lead/trail trivia but dropped their nodes | Fold trivia into the returned node, skipping zero-width |
+| C# error messages differed from TS | No shared expectation data; grammar-specific names missing | `RuleExpectations` table, real element names, description-based refinement, `got` token, aligned fallback wording |
+| Incremental tree diverged from fresh parse | Convergence patched by `ruleId` (shared node carried another rule's id) | Match by type name / `TypeObject`; containment check; deepest candidate only |
+
+## Performance log
+
+Measured on the shader grammar (`benchmarks/csharp`). Numbers are
+approximate and methodology-dependent.
+
+- **Thread-local green node cache** (was one global cache behind a lock,
+  31% of `dotnet-trace` samples): full parse ~35-50% faster, edits ~50-60%
+  faster, allocations ~35% lower.
+- **Lazy recovery data:** nullable `ParseResult.RecoveredErrors`, payload
+  built only when recovery actually reports, list-based dedupe instead of a
+  per-call `HashSet`.
+- **Pre-sized loop result lists.**
+- **`ParserOptions` toggles:** `EnableRecovery`, `PopulateExpectedRules`,
+  `EnableDfaCache` (all default true). They are correctness/feature switches,
+  not measured wins; toggles measured within noise on the benchmark.
+- **Reverted:** in-place `ApplyEdit` (slower than rebuilding: 13.2 vs
+  11.3 ms/edit), DFA cache pre-sizing (no gain), including `ruleId` in the
+  green cache key (less sharing; the old fast path had been patching the
+  wrong node).
+- **Benchmark methodology matters:** global warm-up plus best-of-10-rounds
+  reporting. Tiered JIT and CPU frequency drift make averages
+  non-comparable across scenarios.
+
+## Porting checklist for a new target
+
+1. Reuse `codegen-core.ts` for element collection and NFA/DFA construction;
+   implement only the target emitter and runtime template.
+2. Mirror the invariants above - especially node identity, id spaces,
+   canonical error text, guarded DFA fallback, and quantifiers.
+3. Ship a compile check for the generated source and a conformance harness
+   that compares token streams/tree with the TS engine on the same grammar
+   and inputs.
+4. Add a benchmark project with global warm-up and best-of-rounds reporting.
+5. Keep generated output a build artifact; never hand-edit it.
+6. Update this guide, `AGENTS.md` and `DESIGN-NOTES.md` with new caveats.
+
+## Verification commands
+
+```powershell
+npx tsc --noEmit                  # type check
+npm run test:fuzz                # incremental == fresh parse
+node run_node_test_v2.js         # regenerate generated.cs, verify DFAs
+dotnet run -c Release --project benchmarks/csharp
+```

@@ -25,11 +25,11 @@ editors and AI agents.
   each attempt costs roughly a full parse (measured: 1,864 re-parses / 711ms
   for one edit before this was fixed).
 - **Incremental results must match a fresh parse.** After an edit, compare the
-  incremental tree against a full parse (`IncrementalMode.None`): shape and
-  offsets must be identical. Known exception: `error_node` message text can
-  differ, because error recovery accumulates context-dependent expected paths
-  that a re-parsed subtree does not see. Treat shape/offset as the invariant,
-  message text as best-effort.
+  incremental tree against a full parse (`IncrementalMode.None`): shape,
+  offsets and `error_node` text must be identical. `fuzz_incremental.ts`
+  enforces this for every memo mode. Error text is canonical precisely so it
+  can match (see the next bullet); if a case disagrees, fix the message
+  derivation rather than relaxing the comparison.
 - **Error messages embedded in the tree must be canonical.** `error_node` text
   is built only from the failed rule's own patterns and its static next
   siblings - never from accumulated exploration state, and never with absolute
@@ -43,13 +43,14 @@ editors and AI agents.
 - `src/lib/csharp-core.txt` (runtime) and `src/lib/codegen-cs.ts` (emitter)
   mirror the TypeScript engine. Semantic changes to `spatial-index.ts` or
   `syntax-element.ts` (convergence loop, `ReplaceInGreenTree`, node caching)
-  must be synced there too.
+  must be synced there too. `CODEGEN-GUIDE.md` records the codegen
+  architecture, invariants, bug log and performance history.
 - `generated.cs` is a build artifact of `run_node_test_v2.js`; don't hand-edit
   or commit manual changes to it.
-- The generated C# does not currently compile cleanly (using-directives after
-  namespace members, missing grammar-specific members). When validating C#
-  changes, compare the error set before/after instead of expecting a clean
-  build.
+- The generated C# now compiles with 0 errors / 0 warnings and produces token
+  streams identical to the TS engine on the conformance inputs. When
+  validating C# changes, regenerate and build the generated project (see
+  `CODEGEN-GUIDE.md`) instead of assuming a broken build.
 
 ## Checking your work
 
