@@ -974,9 +974,14 @@ export default function App() {
   }, [rootElement]);
 
   useEffect(() => {
+    // Parsing the test input is only useful when its panel is visible; while the
+    // designer tab is open, grammar edits would otherwise trigger a full parse.
+    // activeTab stays in the deps, so entering the playground parses then.
+    if (activeTab !== 'playground') return;
+
     if (rootElement) {
       const startTime = performance.now();
-      const isPerformanceActive = activeTab === 'playground' && cstViewMode === 'performance';
+      const isPerformanceActive = cstViewMode === 'performance';
       const context: any = { 
         maxOffset: -1, 
         maxError: null, 

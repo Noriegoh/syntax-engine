@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { EditorView, hoverTooltip, Decoration, DecorationSet, ViewPlugin } from '@codemirror/view';
 import { EditorSelection } from '@codemirror/state';
 
@@ -226,8 +226,17 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
     return false;
   };
 
+  // The extension package must keep a stable identity: CodeMirror reconfigures
+  // itself whenever the extensions array changes, and a fresh function on every
+  // render made that happen on each keystroke and hover. Callbacks read the
+  // latest values through refs instead of closing over them.
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const handlersRef = useRef({ handleGoToDefinition, checkIsDefinition });
+  handlersRef.current = { handleGoToDefinition, checkIsDefinition };
+
   // Generates complete package of CodeMirror extensions
-  const getRichExtensions = () => {
+  const getRichExtensions = useCallback(() => {
     const list: any[] = [];
 
     // Ref registry plugin
@@ -259,8 +268,8 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
           const word = view.state.sliceDoc(start, end);
 
           // 1. Option-defined tooltips
-          if (options.getCustomTooltip) {
-            const data = options.getCustomTooltip(word, pos, view);
+          if (optionsRef.current.getCustomTooltip) {
+            const data = optionsRef.current.getCustomTooltip(word, pos, view);
             if (data) {
               return {
                 pos: start,
@@ -283,8 +292,8 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
           }
 
           // 2. Builtin suggestions matching
-          if (options.builtinSuggestions) {
-            const suggestion = options.builtinSuggestions.find((s) => s.label === word);
+          if (optionsRef.current.builtinSuggestions) {
+            const suggestion = optionsRef.current.builtinSuggestions.find((s) => s.label === word);
             if (suggestion) {
               return {
                 pos: start,
@@ -307,7 +316,7 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
 
           // 3. Fallback variable definition checking
           const docText = view.state.doc.toString();
-          if (checkIsDefinition(word, docText, pos)) {
+          if (handlersRef.current.checkIsDefinition(word, docText, pos)) {
             return {
               pos: start,
               end: end,
@@ -350,7 +359,7 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
               if (start === end) return;
               const word = view.state.sliceDoc(start, end);
 
-              handleGoToDefinition(word, pos, view, event);
+              handlersRef.current.handleGoToDefinition(word, pos, view, event);
             } catch (_) {
               // ignore
             }
@@ -454,7 +463,7 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
 
                   if (start < end) {
                     const word = state.sliceDoc(start, end);
-                    if (checkIsDefinition(word, state.doc.toString(), this.mousePos)) {
+                    if (handlersRef.current.checkIsDefinition(word, state.doc.toString(), this.mousePos)) {
                       nextRange = { start, end };
                       decos.push(
                         Decoration.mark({
@@ -490,7 +499,7 @@ export function useRichEditor(options: UseRichEditorOptions = {}) {
     );
 
     return list;
-  };
+  }, []);
 
   return {
     editorViewRef,

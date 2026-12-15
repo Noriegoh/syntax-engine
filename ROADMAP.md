@@ -74,9 +74,18 @@ tests to guard regressions.
 
 ### Workbench UI performance (active)
 
-- [ ] Profile the playground on large grammars and documents.
-- [ ] Reduce re-renders (memoized selectors, split contexts).
-- [ ] Virtualize/limit CST tree rendering.
+- [x] Reduce re-renders:
+      - CodeMirror extension packages are now identity-stable
+        (`useRichEditor.getRichExtensions`, `TestCodeMirror.customExtensions`)
+        so the editors stop reconfiguring on every keystroke and hover;
+        callbacks read the latest props through refs.
+      - The test-input parse effect only runs while the playground tab is
+        visible (grammar edits on the designer tab no longer re-parse it).
+      - The JSON CST view is memoized instead of rebuilt on every panel render.
+- [x] Limit CST tree rendering: `collectVisiblePaths` caps the visual tree at
+      1200 nodes by default, with "Show 2× more" / "Show all" controls.
+- [ ] Profile the playground on large grammars and documents with a React
+      profiler and record baseline numbers.
 
 Before moving to multi-target codegen, the C# codegen knowledge (architecture,
 invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.

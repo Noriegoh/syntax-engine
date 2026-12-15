@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   PanelLeftOpen, PanelLeftClose, Zap, CheckCircle2, AlertCircle, 
@@ -11,7 +11,7 @@ import ReactJson from 'react-json-view';
 import { cn } from '../lib/utils';
 import { IncrementalMode } from '../lib/engine';
 import { TestCodeMirror } from './TestCodeMirror';
-import { CstVisualizer } from './CstVisualizer';
+import { CstVisualizer, collectVisiblePaths } from './CstVisualizer';
 import { CstQueryTab } from './CstQueryTab';
 import { CstInvestigatorTab } from './CstInvestigatorTab';
 import { CstScopesTab } from './CstScopesTab';
@@ -178,6 +178,30 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [playgroundInputCollapsed, setPlaygroundInputCollapsed] = useState(false);
   const [isRecoveredErrorsExpanded, setIsRecoveredErrorsExpanded] = useState(false);
   const transformComponentRef = useRef<any>(null);
+
+  // Cap the visual tree: rendering an unbounded CST freezes the panel.
+  const [cstNodeLimit, setCstNodeLimit] = useState(1200);
+  const { paths: visibleCstPaths, truncated: cstTruncated } = useMemo(
+    () => collectVisiblePaths(visualizeMode === 'ast' ? astResult : parseResult, cstNodeLimit),
+    [visualizeMode, astResult, parseResult, cstNodeLimit]
+  );
+
+  // react-json-view walks the whole CST on every render; hover/selection state
+  // changes must not rebuild it.
+  const cstJsonView = useMemo(() => (
+    <ReactJson
+      src={visualizeMode === 'ast' ? astResult : parseResult}
+      theme="ocean"
+      style={{ background: 'transparent', fontSize: '11px' }}
+      displayDataTypes={false}
+      displayObjectSize={true}
+      enableClipboard={false}
+      name={false}
+      collapsed={2}
+      iconStyle="square"
+      indentWidth={4}
+    />
+  ), [visualizeMode, astResult, parseResult]);
 
   const startPlaygroundResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -652,18 +676,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             {parseResult ? (
               cstViewMode === 'json' ? (
                 <div className="ast-view-container font-mono text-[12px] h-full overflow-auto p-6 custom-scrollbar">
-                  <ReactJson 
-                    src={visualizeMode === 'ast' ? astResult : parseResult} 
-                    theme="ocean" 
-                    style={{ background: 'transparent', fontSize: '11px' }}
-                    displayDataTypes={false}
-                    displayObjectSize={true}
-                    enableClipboard={false}
-                    name={false}
-                    collapsed={2}
-                    iconStyle="square"
-                    indentWidth={4}
-                  />
+                  {cstJsonView}
                 </div>
               ) : cstViewMode === 'visual' ? (
                 <div className="h-full flex flex-col overflow-hidden relative group/canvas">
@@ -716,12 +729,30 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                           contentStyle={{ width: '100%', height: '100%' }}
                         >
                           <div className="p-16 min-h-full min-w-full flex items-center justify-center bg-transparent">
-                            <CstVisualizer node={visualizeMode === 'ast' ? astResult : parseResult} selectedCstNode={selectedCstNode} setSelectedCstNode={setSelectedCstNode} hoveredCstNode={hoveredCstNode} setHoveredCstNode={setHoveredCstNode} />
+                            <CstVisualizer node={visualizeMode === 'ast' ? astResult : parseResult} selectedCstNode={selectedCstNode} setSelectedCstNode={setSelectedCstNode} hoveredCstNode={hoveredCstNode} setHoveredCstNode={setHoveredCstNode} visiblePaths={visibleCstPaths} />
                           </div>
                         </TransformComponent>
                       </>
                     )}
                   </TransformWrapper>
+
+                  {cstTruncated && (
+                    <div className="absolute bottom-4 left-4 z-50 flex items-center gap-2 bg-black/70 backdrop-blur-md border border-amber-500/30 rounded-lg px-3 py-1.5 text-[10px] text-amber-300 shadow-xl">
+                      <span>Tree limited to {cstNodeLimit} nodes</span>
+                      <button
+                        onClick={() => setCstNodeLimit(limit => limit * 2)}
+                        className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-bold transition-colors cursor-pointer"
+                      >
+                        Show 2× more
+                      </button>
+                      <button
+                        onClick={() => setCstNodeLimit(Infinity)}
+                        className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-slate-200 font-bold transition-colors cursor-pointer"
+                      >
+                        Show all
+                      </button>
+                    </div>
+                  )}
 
                   {/* Floating Node Details Panel */}
                   {(() => {

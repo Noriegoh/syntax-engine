@@ -12,6 +12,54 @@ interface CstVisualizerProps {
   depth?: number;
   isLast?: boolean;
   path?: string;
+  /** Paths allowed to render, produced by collectVisiblePaths. */
+  visiblePaths?: Set<string>;
+}
+
+/** Children of a CST node, mirroring what the visualizer renders. */
+export function getNodeChildren(node: any): any[] {
+  if (!node || typeof node !== 'object') return [];
+  let type = node.type;
+  let value = node.value;
+  if (value === undefined && node.children !== undefined) {
+    value = node.children;
+  } else if (value === undefined && node.data !== undefined) {
+    value = node.data;
+  }
+  if (!type && !value) {
+    const keys = Object.keys(node).filter(k => k !== 'ruleId');
+    if (keys.length === 1) {
+      type = keys[0];
+      value = node[keys[0]];
+    }
+  }
+  if (type === 'error_node') return [];
+  if (Array.isArray(value)) return value.filter(n => n !== null && n !== undefined);
+  if (typeof value === 'object' && value !== null) return [value];
+  return [];
+}
+
+/**
+ * Depth-first paths for the first maxNodes nodes, so a huge CST can render a
+ * bounded subtree. Pure and deterministic (safe under StrictMode double render).
+ */
+export function collectVisiblePaths(root: any, maxNodes: number): { paths: Set<string>; truncated: boolean } {
+  const paths = new Set<string>();
+  let truncated = false;
+  const visit = (node: any, path: string) => {
+    if (truncated || !node) return;
+    if (paths.size >= maxNodes) {
+      truncated = true;
+      return;
+    }
+    paths.add(path);
+    const children = getNodeChildren(node);
+    for (let i = 0; i < children.length && !truncated; i++) {
+      visit(children[i], `${path}-${i}`);
+    }
+  };
+  visit(root, "root");
+  return { paths, truncated };
 }
 
 export const CstVisualizer: React.FC<CstVisualizerProps> = ({
@@ -22,7 +70,8 @@ export const CstVisualizer: React.FC<CstVisualizerProps> = ({
   setHoveredCstNode,
   depth = 0,
   isLast = true,
-  path = "root"
+  path = "root",
+  visiblePaths
 }) => {
   if (!node) return null;
   
@@ -95,15 +144,8 @@ export const CstVisualizer: React.FC<CstVisualizerProps> = ({
   const isLeaf = !isArray && typeof value !== 'object';
   const isSelected = selectedCstNode === node;
   const isHovered = hoveredCstNode === node;
-  
-  // Extract list of children nodes
-  let children: any[] = [];
-  if (isArray) {
-    children = value.filter(n => n !== null && n !== undefined);
-  } else if (typeof value === 'object' && value !== null) {
-    children = [value];
-  }
 
+  const children = getNodeChildren(node);
   const hasChildren = children.length > 0;
 
   return (
@@ -163,6 +205,8 @@ export const CstVisualizer: React.FC<CstVisualizerProps> = ({
       {hasChildren && (
         <div className="flex flex-row items-start justify-center gap-x-8 relative">
           {children.map((child: any, idx: number) => {
+            const childPath = `${path}-${idx}`;
+            if (visiblePaths && !visiblePaths.has(childPath)) return null;
             const isFirst = idx === 0;
             const isLastChild = idx === children.length - 1;
             return (
@@ -188,7 +232,8 @@ export const CstVisualizer: React.FC<CstVisualizerProps> = ({
                   setHoveredCstNode={setHoveredCstNode}
                   depth={depth + 1}
                   isLast={isLastChild}
-                  path={`${path}-${idx}`}
+                  path={childPath}
+                  visiblePaths={visiblePaths}
                 />
               </div>
             );

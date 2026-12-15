@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { ViewPlugin, DecorationSet, Decoration, ViewUpdate, EditorView } from '@codemirror/view';
 import { Range } from '@codemirror/state';
 import { autocompletion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
@@ -353,6 +353,13 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
   className
 }) => {
 
+  // CodeMirror reconfigures when the extensions array identity changes. Keep
+  // the extension package stable and read the latest props through refs.
+  const parserStateRef = useRef(parserState);
+  parserStateRef.current = parserState;
+  const setCursorPositionRef = useRef(setCursorPosition);
+  setCursorPositionRef.current = setCursorPosition;
+
   const customDiagnostics = useMemo(() => {
     const diags: any[] = [];
 
@@ -465,11 +472,11 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
       class {
         decorations: DecorationSet;
         constructor(view: any) {
-          this.decorations = buildCstDecorations(view.state.doc.toString(), parserState);
+          this.decorations = buildCstDecorations(view.state.doc.toString(), parserStateRef.current);
         }
         update(update: ViewUpdate) {
           if (update.docChanged || update.viewportChanged) {
-            this.decorations = buildCstDecorations(update.view.state.doc.toString(), parserState);
+            this.decorations = buildCstDecorations(update.view.state.doc.toString(), parserStateRef.current);
           }
         }
       },
@@ -485,7 +492,7 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
         const lineObj = update.state.doc.lineAt(pos);
         const line = lineObj.number;
         const col = pos - lineObj.from + 1;
-        setCursorPosition({ line, col, offset: pos });
+        setCursorPositionRef.current({ line, col, offset: pos });
       }
     });
 
@@ -511,9 +518,10 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
         };
 
         // 1. Context-sensitive expected rules
-        const offsetByPos = parserState.expectedRulesByOffset || {};
-        const rulesAtCursor = offsetByPos[word.from] || offsetByPos[context.pos] || offsetByPos[parserState.parseError?.offset || -1] || [];
-        const activeExpectedRules = [...rulesAtCursor, ...(parserState.expectedRules || [])];
+        const ps = parserStateRef.current;
+        const offsetByPos = ps.expectedRulesByOffset || {};
+        const rulesAtCursor = offsetByPos[word.from] || offsetByPos[context.pos] || offsetByPos[ps.parseError?.offset || -1] || [];
+        const activeExpectedRules = [...rulesAtCursor, ...(ps.expectedRules || [])];
 
         activeExpectedRules.forEach((item: any) => {
           if (!item) return;
@@ -527,8 +535,8 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
         });
 
         // 2. CST symbols & references
-        if (parserState.symbols) {
-          parserState.symbols.forEach((sym: any) => {
+        if (ps.symbols) {
+          ps.symbols.forEach((sym: any) => {
             if (sym.name) {
               addOption(sym.name, 'variable', sym.kind || 'symbol', 'Defined symbol in code', 2);
             }
@@ -536,8 +544,8 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
         }
 
         // 3. Global terminal literals from grammar
-        if (parserState.terminalLiterals) {
-          parserState.terminalLiterals.forEach((lit: string) => {
+        if (ps.terminalLiterals) {
+          ps.terminalLiterals.forEach((lit: string) => {
             addOption(lit, 'keyword', 'grammar keyword', 'Terminal literal from grammar', 1);
           });
         }
@@ -557,7 +565,7 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
       selectionUpdateListener,
       completionExtension,
     ];
-  }, [parserState, setCursorPosition]);
+  }, []);
 
   const builtinSuggestions = useMemo(() => {
     const list: any[] = [];

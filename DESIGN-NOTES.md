@@ -188,6 +188,40 @@ only the deepest candidate is attempted (see below).
 2. *Only the deepest candidate (chosen).* If it does not converge, fall back
    to a full parse. Location: `spatial-index.ts`, `IncrementalParser.Parse`.
 
+## CodeMirror extension identity
+
+**Context.** `@uiw/react-codemirror` reconfigures the editor whenever the
+`extensions` array identity changes. `TestCodeMirror.customExtensions`
+depended on the `parserState` object (recreated every render) and on
+`setCursorPosition` (a new function every render), and
+`useRichEditor.getRichExtensions` was a new function every render, so every
+keystroke and every CST hover reconfigured CodeMirror.
+
+**Chosen.** Keep the extension packages stable (`useMemo([])` /
+`useCallback([])`) and read the latest values through refs inside the
+extension callbacks. Location: `TestCodeMirror.tsx`, `useRichEditor.tsx`.
+
+**Alternative.** `useMemo` with the full dependency list - correct but still
+reconfigures whenever any parser state changes, which is every parse and
+every hover.
+
+## CST tree node budget
+
+**Context.** `CstVisualizer` renders the whole CST recursively; a large tree
+mounts tens of thousands of DOM nodes and freezes the panel.
+
+**Options**
+
+1. *Precomputed visible-path set (chosen).* `collectVisiblePaths` walks the
+   tree depth-first up to a node limit and returns the allowed paths plus a
+   truncated flag; the visualizer skips paths outside the set. Pure and
+   deterministic (StrictMode double-renders are harmless). Limit defaults to
+   1200 with "Show 2× more" / "Show all" controls.
+2. *Mutable render budget passed down.* Simpler, but mutating during render
+   breaks under StrictMode and concurrent rendering.
+3. *True virtualization.* Hard under zoom/pan transforms and variable node
+   sizes; revisit if the limit proves insufficient.
+
 ## Green node cache lifetime
 
 - C# uses `WeakReference` entries plus periodic pruning (`codegen-cs.ts`
