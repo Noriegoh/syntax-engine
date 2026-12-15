@@ -466,6 +466,24 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
       }
     }
 
+    // New Custom Checking: degenerate lookaheads that can never do their job
+    for (const rule of el.rules) {
+      if (rule.type !== 'not' && rule.type !== 'assert') continue;
+      const patterns = Array.isArray(rule.value) ? rule.value : [rule.value];
+      if (!patterns.every(isValueNullable)) continue;
+      const isNot = rule.type === 'not';
+      diagnostics.push({
+        type: "warning",
+        nodeName: elName,
+        message: isNot
+          ? `Degenerate Not lookahead: its pattern can match empty input, so the rule always fails (a pattern matching nothing is always "present").`
+          : `Degenerate Assert lookahead: its pattern can match empty input, so the rule always succeeds without verifying anything.`,
+        suggestion: isNot
+          ? "Require at least one consumed character in the pattern (e.g. remove an Optional() around it), or use Assert for a presence check."
+          : "Require at least one consumed character in the pattern (e.g. remove an Optional() around it), or use Not to forbid a pattern."
+      });
+    }
+
     // New Custom Checking: Infinite loops inside loops (ZeroOrMore, OneOrMore)
     for (const rule of el.rules) {
       if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore') {

@@ -2874,13 +2874,14 @@ export class SyntaxElement {
         }
       }
       if (allSuccess) {
-        return { success: false, newOffset: currentOffset, dependencyLimit, error: "Encountered forbidden pattern sequence" };
+        const desc = rule.value.map((p: any) => SyntaxElement.getPatternDescription(p)).join(' ');
+        return { success: false, newOffset: currentOffset, dependencyLimit, error: `Forbidden pattern sequence matched: ${desc}` };
       }
       return { success: true, newOffset: currentOffset, dependencyLimit };
     } else {
       const res = this.parsePattern(rule.value, text, scanOffset, memo, rule.id, ctx);
       if (res.success) {
-        return { success: false, newOffset: currentOffset, dependencyLimit: res.dependencyLimit, error: "Encountered forbidden pattern" };
+        return { success: false, newOffset: currentOffset, dependencyLimit: res.dependencyLimit, error: `Forbidden pattern matched: ${SyntaxElement.getPatternDescription(rule.value)}` };
       }
       return { success: true, newOffset: currentOffset, dependencyLimit: res.dependencyLimit };
     }
@@ -2918,13 +2919,14 @@ export class SyntaxElement {
       if (allSuccess) {
         return { success: true, newOffset: currentOffset, dependencyLimit };
       }
-      return { success: false, newOffset: currentOffset, dependencyLimit, error: "Assertion sequence failed" };
+      const desc = rule.value.map((p: any) => SyntaxElement.getPatternDescription(p)).join(' ');
+      return { success: false, newOffset: currentOffset, dependencyLimit, error: `Assertion sequence failed: expected ${desc}` };
     } else {
       const res = this.parsePattern(rule.value, text, scanOffset, memo, rule.id, ctx);
       if (res.success) {
         return { success: true, newOffset: currentOffset, dependencyLimit: res.dependencyLimit };
       }
-      return { success: false, newOffset: currentOffset, dependencyLimit: res.dependencyLimit, error: "Assertion failed" };
+      return { success: false, newOffset: currentOffset, dependencyLimit: res.dependencyLimit, error: `Assertion failed: expected ${SyntaxElement.getPatternDescription(rule.value)}` };
     }
   }
 

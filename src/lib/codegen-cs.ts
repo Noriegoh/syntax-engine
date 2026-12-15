@@ -1793,7 +1793,7 @@ ${choiceChecks.join("\n")}
                     return new ParseResult
                     {
                         Success = false,
-                        Error = "Encountered forbidden lookahead pattern sequence",
+                        Error = "${escapeString(`Forbidden pattern${Array.isArray(rule.value) ? ' sequence' : ''} matched: ${(Array.isArray(rule.value) ? rule.value : [rule.value]).map((p: any) => SyntaxElement.getPatternDescription(p)).join(' ')}`)}",
                         NewOffset = backupOffset_${ruleId},
                         DependencyLimit = localMaxOffset,
                         RuleId = ${ruleId}
@@ -1904,7 +1904,7 @@ ${choiceChecks.join("\n")}
                 if (!${finalMatchCheck})
                 {
                     ${getRemoveErrorsExpr(escErrorsVar)}
-                    ${getTryRecoverExpr(rule, `"Assertion failed: expected positive lookahead pattern sequence"`)}
+                    ${getTryRecoverExpr(rule, `"${escapeString(`Assertion${Array.isArray(rule.value) ? ' sequence' : ''} failed: expected ${(Array.isArray(rule.value) ? rule.value : [rule.value]).map((p: any) => SyntaxElement.getPatternDescription(p)).join(' ')}`)}"`)}
                 }
                 else
                 {

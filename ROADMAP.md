@@ -144,7 +144,19 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 Idea backlog (not committed):
 
 - [ ] Richer field/scope APIs and enum mappings.
-- [ ] More expressive assertions / lookahead / negative matching.
+- [x] More expressive assertions / lookahead / negative matching (messages
+      and validation; capturing lookahead is out of scope, see below):
+      - `Not`/`Assert` failure messages now name the pattern(s), in both the
+        TS engine and the generated C# (`Forbidden pattern matched: <desc>`,
+        `Assertion failed: expected <desc>`).
+      - New diagnostic for degenerate lookaheads: `Not(x)`/`Assert(x)` where
+        `x` can match empty input (the Not can never succeed, the Assert
+        verifies nothing).
+- [ ] Capturing lookahead (e.g. `Peek` that fills an AST field without
+      consuming): blocked by the tree invariant - fields are derived from
+      children, and a captured node with width would make a parent's width
+      smaller than the sum of its children. Needs a field side-channel keyed
+      by rule id, not a tree node.
 - [ ] Custom error messages and recovery hints per element.
 - [ ] Incremental hooks (e.g. fine-grained invalidation hints).
 - [x] Grammar diagnostics expansion (first pass):
