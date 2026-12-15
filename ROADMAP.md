@@ -80,9 +80,12 @@ tests to guard regressions.
 
 ### C# runtime performance
 
-- [ ] Benchmark suite (parse, incremental edit, error-heavy input).
+- [x] Benchmark suite (parse, incremental edit, error-heavy input):
+      `benchmarks/csharp` (`dotnet run -c Release --project benchmarks/csharp`).
 - [ ] Profile hot paths (`GreenNode` cache, memo lookups, recovery scan).
-- [ ] Optimize allocations in the recovery/backtracking paths.
+      No dotnet-trace/counters available - use targeted micro-benchmarks.
+- [ ] Optimize allocations in the recovery/backtracking paths (baseline:
+      ~250 KB per small parse, ~5.7 MB for 60 passes).
 
 ## Phase 3 - CLI tooling
 

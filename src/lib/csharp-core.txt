@@ -1144,6 +1144,10 @@ namespace __NAMESPACE_NAME__
         public ParseResult Parse(IParserRunner parser, string newText)
         {
             var newTextStr = new StringTextDocument(newText);
+            if (_lastText == null)
+            {
+                return Parse(parser, newTextStr, 0, 0, 0);
+            }
             var diff = StringTextDocument.FindDiff(_lastText, newTextStr);
             return Parse(parser, newTextStr, diff.editOffset, diff.removedLength, diff.insertedLength);
         }
