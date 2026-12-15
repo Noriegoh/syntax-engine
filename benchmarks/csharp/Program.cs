@@ -48,21 +48,33 @@ class Program
     static (double msPerOp, double kbPerOp) Measure(int iterations, Action action)
     {
         for (int i = 0; i < Math.Max(1, iterations / 4); i++) action();
+
+        // Report the best round: tiered JIT and CPU frequency drift keep
+        // improving later scenarios, so averages are not comparable across them.
+        int rounds = 10;
+        int perRound = Math.Max(1, iterations / rounds);
         long before = GC.GetAllocatedBytesForCurrentThread();
-        var sw = Stopwatch.StartNew();
-        for (int i = 0; i < iterations; i++) action();
-        sw.Stop();
+        double best = double.MaxValue;
+        for (int r = 0; r < rounds; r++)
+        {
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < perRound; i++) action();
+            sw.Stop();
+            best = Math.Min(best, sw.Elapsed.TotalMilliseconds / perRound);
+        }
         long after = GC.GetAllocatedBytesForCurrentThread();
-        return (sw.Elapsed.TotalMilliseconds / iterations, (after - before) / 1024.0 / iterations);
+        return (best, (after - before) / 1024.0 / (rounds * perRound));
     }
 
-    static void FullParseBench(string name, string text, int iterations)
+    static void FullParseBench(string name, string text, int iterations, Action<ParserOptions> configure = null)
     {
         var parser = new ShaderBodyParser();
         var doc = new StringTextDocument(text);
         var (ms, kb) = Measure(iterations, () =>
         {
-            var res = parser.Parse(doc, 0, new SpatialCSTIndex(), new ParserContext());
+            var ctx = new ParserContext();
+            configure?.Invoke(ctx.Options);
+            var res = parser.Parse(doc, 0, new SpatialCSTIndex(), ctx);
             if (res.NewOffset != text.Length) throw new Exception($"{name}: parse stopped at {res.NewOffset}/{text.Length}");
         });
         Console.WriteLine($"{name,-28} {ms,9:F3} ms/op {kb,10:F1} KB/op");
@@ -119,10 +131,21 @@ class Program
         string large = BuildShader(60, false);
         string errors = BuildShader(12, true);
 
+        // Global warm-up: otherwise the first measured scenario runs on
+        // tier-0 JIT code and looks much slower than later ones.
+        var warmParser = new ShaderBodyParser();
+        foreach (var text in new[] { small, large, errors })
+        {
+            for (int i = 0; i < 5; i++) warmParser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
+        }
+
         Console.WriteLine("Full parse");
         FullParseBench("valid (1 pass)", small, iterations);
+        FullParseBench("  no dfa cache", small, iterations, o => o.EnableDfaCache = false);
+        FullParseBench("  no recovery payload", small, iterations, o => o.PopulateExpectedRules = false);
         FullParseBench("scaling (60 passes)", large, iterations);
         FullParseBench("error-heavy (12 passes)", errors, iterations);
+        FullParseBench("  no recovery payload", errors, iterations, o => o.PopulateExpectedRules = false);
 
         Console.WriteLine("\nIncremental edit");
         IncrementalBench("whitespace edit", small, TypingAt(' ', small.IndexOf("Cull")), edits);
