@@ -693,6 +693,26 @@ export class SyntaxElement {
     return `"${String(pat)}"`;
   }
 
+  /**
+   * Describes the patterns a rule can match, purely from the rule itself.
+   * Deterministic: unlike expected-path context, it never depends on what the
+   * parser explored before reaching this rule.
+   */
+  public static describeRulePatterns(rule: Rule | null | undefined): string[] {
+    if (!rule) return [];
+    if (rule.type === 'choice' && Array.isArray(rule.value)) {
+      return rule.value.map(p => SyntaxElement.getPatternDescription(p));
+    }
+    if (rule.type === 'separatedBy' && rule.value) {
+      const descriptions: string[] = [];
+      if (rule.value.item) descriptions.push(SyntaxElement.getPatternDescription(rule.value.item));
+      if (rule.value.separator) descriptions.push(SyntaxElement.getPatternDescription(rule.value.separator));
+      return descriptions;
+    }
+    if (rule.value === undefined || rule.value === null) return [];
+    return [SyntaxElement.getPatternDescription(rule.value)];
+  }
+
   public static unwrapPattern(p: any): any {
     if (p && typeof p === 'object') {
       if ('__isTokenMarker' in p) {
@@ -2313,12 +2333,15 @@ export class SyntaxElement {
               const matchedRule = r.matchedRule;
 
               let refinedErrorMsg = errorMsgToUse;
-              const expectedList = r.expectedRules || ctx.expectedRulesByOffset?.[currentOffset] || [];
-              if (expectedList.length > 0) {
-                const uniqueDescriptions = Array.from(
-                  new Set(expectedList.map((e: any) => e.description).filter(Boolean))
-                ) as string[];
-
+              // Derive the message from the failed rule and its statically known
+              // following rules only. Accumulated expected-path state depends on
+              // exploration history (memo hits, subtree re-parses), so using it
+              // here makes the message differ between incremental and fresh parses.
+              const expectedForMsg = [rule, ...(rule.nextSiblingRules || [])];
+              const uniqueDescriptions = Array.from(new Set(
+                expectedForMsg.flatMap(r => SyntaxElement.describeRulePatterns(r)).filter(Boolean)
+              )) as string[];
+              if (uniqueDescriptions.length > 0) {
                 const unexpected = getUnexpectedToken(text, currentOffset, matchedOffset);
 
                 if (uniqueDescriptions.length > 1) {
@@ -2330,7 +2353,11 @@ export class SyntaxElement {
                 }
               }
 
-              const msg = `Syntax Error in ${this.name}: ${refinedErrorMsg} at offset ${currentOffset}. Recovered at offset ${matchedOffset}`;
+              const expectedList = r.expectedRules || ctx.expectedRulesByOffset?.[currentOffset] || [];
+              // No absolute offsets in the node text: memoized nodes are shifted on
+              // later edits but their embedded message cannot be, so offsets would
+              // go stale. The error node's position/width already encode them.
+              const msg = `Syntax Error in ${this.name}: ${refinedErrorMsg}`;
               ctx.recoveredErrors.push({ 
                 message: msg, 
                 offset: currentOffset, 

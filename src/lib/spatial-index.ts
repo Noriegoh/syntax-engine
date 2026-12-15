@@ -235,18 +235,76 @@ function getElementById(id: number): SyntaxElement | undefined {
   return undefined;
 }
 
+function getElementByName(name: string): SyntaxElement | undefined {
+  for (const el of SyntaxElement.registry.values()) {
+    if (el.name === name) {
+      return el;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Walks the parse tree along the path containing `targetOffset` and returns the
+ * deepest node that maps to a registered SyntaxElement, so it can be re-parsed.
+ */
+function findTreeCandidate(root: GreenNode, targetOffset: number): { element: SyntaxElement; start: number; end: number } | null {
+  const path: { node: GreenNode; start: number }[] = [];
+  let current: GreenNode | null = root;
+  let currentOffset = 0;
+
+  while (current && targetOffset >= currentOffset && targetOffset <= currentOffset + current.width) {
+    path.push({ node: current, start: currentOffset });
+    let next: GreenNode | null = null;
+    let nextOffset = currentOffset;
+    const value = current.value;
+    if (Array.isArray(value)) {
+      let childOffset = currentOffset;
+      for (const child of value) {
+        if (child instanceof GreenNode) {
+          if (targetOffset >= childOffset && targetOffset <= childOffset + child.width) {
+            next = child;
+            nextOffset = childOffset;
+            break;
+          }
+          childOffset += child.width;
+        }
+      }
+    } else if (value instanceof GreenNode) {
+      next = value;
+    }
+    current = next;
+    currentOffset = nextOffset;
+  }
+
+  for (let i = path.length - 1; i >= 0; i--) {
+    const { node, start } = path[i];
+    // Zero-width nodes (e.g. trivia) are ambiguous targets for replacement, so
+    // require a non-empty span and let the enclosing element be re-parsed instead.
+    if (node.width <= 0) continue;
+    // GreenNode's cache key omits ruleId, so node.ruleId may belong to a structurally
+    // identical node created earlier; the node type is the element's stable name.
+    const element = getElementByName(node.type);
+    if (element) {
+      return { element, start, end: start + node.width };
+    }
+  }
+  return null;
+}
+
 function replaceInGreenTree(
   node: GreenNode,
   currentOffset: number,
   targetStart: number,
-  targetRuleId: number,
   targetWidth: number,
   replacement: GreenNode | null,
   candidateElement: SyntaxElement
 ): { node: GreenNode | null; matched: boolean; widthDelta: number } {
+  // GreenNode's cache key omits ruleId, so node.ruleId may belong to a structurally
+  // identical node created earlier; the node type (element name) is the stable identity.
   const isMatch = currentOffset === targetStart &&
                   node.width === targetWidth &&
-                  (node.ruleId === targetRuleId || node.type === candidateElement.name);
+                  node.type === candidateElement.name;
 
   if (isMatch) {
     const replacementWidth = replacement ? replacement.width : 0;
@@ -267,7 +325,7 @@ function replaceInGreenTree(
 
     for (const child of value) {
       if (child instanceof GreenNode) {
-        const res = replaceInGreenTree(child, childOffset, targetStart, targetRuleId, targetWidth, replacement, candidateElement);
+        const res = replaceInGreenTree(child, childOffset, targetStart, targetWidth, replacement, candidateElement);
         if (res.node !== null) {
           newChildren.push(res.node);
         }
@@ -286,7 +344,7 @@ function replaceInGreenTree(
       return { node: newNode, matched: true, widthDelta: accumulatedDelta };
     }
   } else if (value instanceof GreenNode) {
-    const res = replaceInGreenTree(value, currentOffset, targetStart, targetRuleId, targetWidth, replacement, candidateElement);
+    const res = replaceInGreenTree(value, currentOffset, targetStart, targetWidth, replacement, candidateElement);
     if (res.matched) {
       const newNode = res.node ? GreenNode.create(node.type, res.node, node.ruleId, node.width + res.widthDelta) : null;
       return { node: newNode, matched: true, widthDelta: res.widthDelta };
@@ -440,14 +498,17 @@ export class IncrementalParser {
         delta = diff.insertedText.length - diff.removedLength;
       }
 
-      // Filter discarded nodes covering the edit offset
-      const candidates = this.memo.lastDiscardedNodes.filter(node => {
-        const el = getElementById(node.ruleId);
-        if (!el) return false;
-        return node.start <= editOffset && node.dependencyLimit >= editOffset;
-      });
+      // Both keeps the memo across edits, so the invalidated nodes are known there.
+      // Convergence clears its memo after every parse, so it derives the candidate
+      // from the previous parse tree instead.
+      let candidate: { element: SyntaxElement; start: number; end: number } | null = null;
+      if (this.options.mode === IncrementalMode.Both) {
+        const candidates = this.memo.lastDiscardedNodes.filter(node => {
+          const el = getElementById(node.ruleId);
+          if (!el) return false;
+          return node.start <= editOffset && node.dependencyLimit >= editOffset;
+        });
 
-      if (candidates.length > 0) {
         // Sort candidates: deepest first (smallest width)
         candidates.sort((a, b) => (a.end - a.start) - (b.end - b.start));
 
@@ -456,52 +517,56 @@ export class IncrementalParser {
         // failure, which costs more than the fallback full parse below.
         const candidateNode = candidates[0];
         if (candidateNode) {
-          const candidateElement = getElementById(candidateNode.ruleId)!;
+          candidate = { element: getElementById(candidateNode.ruleId)!, start: candidateNode.start, end: candidateNode.end };
+        }
+      } else {
+        const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
+        candidate = findTreeCandidate(oldRoot, editOffset);
+      }
 
-          ctx.cacheHits = 0;
-          ctx.cacheMisses = 0;
+      if (candidate) {
+        const { element: candidateElement, start: candidateStart, end: candidateEnd } = candidate;
 
-          // Re-parse candidate at its original start offset
-          const txMemo = new TransactionalMemo(this.memo);
-          const result = candidateElement.parse(newText, candidateNode.start, txMemo, ctx);
+        ctx.cacheHits = 0;
+        ctx.cacheMisses = 0;
 
-          if (result && !result.error) {
-            // Check if the result converged
-            if (result.newOffset === candidateNode.end + delta) {
-              const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
-              const replaceRes = replaceInGreenTree(
-                oldRoot,
-                0,
-                candidateNode.start,
-                candidateNode.ruleId,
-                candidateNode.end - candidateNode.start,
-                result.ast,
-                candidateElement
-              );
+        // Re-parse candidate at its original start offset
+        const txMemo = new TransactionalMemo(this.memo);
+        const result = candidateElement.parse(newText, candidateStart, txMemo, ctx);
 
-              if (replaceRes.matched && replaceRes.node) {
-                txMemo.commit();
-                const finalResult: ParseResult = {
-                  ...this.lastResult,
-                  ast: replaceRes.node,
-                  newOffset: this.lastResult.newOffset + delta,
-                  dependencyLimit: this.lastResult.dependencyLimit + delta
-                };
+        // Check if the result converged
+        if (result && !result.error && result.newOffset === candidateEnd + delta) {
+          const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
+          const replaceRes = replaceInGreenTree(
+            oldRoot,
+            0,
+            candidateStart,
+            candidateEnd - candidateStart,
+            result.ast,
+            candidateElement
+          );
 
-                this.lastText = newText;
-                this.lastResult = finalResult;
-                this.lastContext = ctx;
+          if (replaceRes.matched && replaceRes.node) {
+            txMemo.commit();
+            const finalResult: ParseResult = {
+              ...this.lastResult,
+              ast: replaceRes.node,
+              newOffset: this.lastResult.newOffset + delta,
+              dependencyLimit: this.lastResult.dependencyLimit + delta
+            };
 
-                const returnedResult = finalResult.ast ? ({ ...finalResult, ast: new RedNode(finalResult.ast, null, 0) } as any) : finalResult;
+            this.lastText = newText;
+            this.lastResult = finalResult;
+            this.lastContext = ctx;
 
-                // Clear memo if non-persistent
-                if (this.options.mode === IncrementalMode.Convergence) {
-                  this.memo.clear();
-                }
+            const returnedResult = finalResult.ast ? ({ ...finalResult, ast: new RedNode(finalResult.ast, null, 0) } as any) : finalResult;
 
-                return returnedResult;
-              }
+            // Clear memo if non-persistent
+            if (this.options.mode === IncrementalMode.Convergence) {
+              this.memo.clear();
             }
+
+            return returnedResult;
           }
         }
       }

@@ -540,7 +540,10 @@ namespace __NAMESPACE_NAME__
                 int len = recoveredOffset - failStartOffset;
                 string skipped = text.GetText(failStartOffset, len).ToString();
                 string snippet = skipped.Length > 25 ? skipped.Substring(0, 22) + "..." : skipped;
-                string msg = $"Syntax Error in parser: {errorMsg} at offset {failStartOffset}. Skipped \\\"{snippet}\\\" to sync.";
+                // No absolute offsets in the node text: shared nodes are shifted on later
+                // edits but their embedded message cannot be, so offsets would go stale.
+                // The error node's position/width and the ParseError fields encode them.
+                string msg = $"Syntax Error in parser: {errorMsg}. Skipped \\\"{snippet}\\\" to sync.";
                 if (ctx != null)
                 {
                     ctx.RecoveredErrors.Add(new ParseError { Message = msg, Offset = failStartOffset, RecoveredOffset = recoveredOffset, ExpectedRules = expectedRules });
@@ -1091,47 +1094,48 @@ namespace __NAMESPACE_NAME__
                 {
                     candidates.Sort((a, b) => (a.End - a.Start).CompareTo(b.End - b.Start));
 
-                    foreach (var candidateNode in candidates)
+                    // Only the deepest (smallest) candidate is worth re-parsing: if it does not
+                    // converge, every larger candidate re-parses the same region with the same
+                    // failure, which costs more than the fallback full parse below.
+                    var candidateNode = candidates[0];
+                    var candidateCtx = new ParserContext();
+                    var result = parser.ParseRule(candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
+                    if (result != null && result.Success && result.Error == null)
                     {
-                        var candidateCtx = new ParserContext();
-                        var result = parser.ParseRule(candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
-                        if (result != null && result.Success && result.Error == null)
+                        if (result.NewOffset == candidateNode.End + delta)
                         {
-                            if (result.NewOffset == candidateNode.End + delta)
+                            var oldRoot = _lastResult.Node;
+                            var replacedRoot = ReplaceInGreenTree(
+                                oldRoot,
+                                0,
+                                candidateNode.Start,
+                                candidateNode.End - candidateNode.Start,
+                                result.Node?.TypeObject,
+                                result.Node,
+                                out bool matched,
+                                out int widthDelta
+                            );
+
+                            if (matched && replacedRoot != null)
                             {
-                                var oldRoot = _lastResult.Node;
-                                var replacedRoot = ReplaceInGreenTree(
-                                    oldRoot,
-                                    0,
-                                    candidateNode.Start,
-                                    candidateNode.RuleId,
-                                    candidateNode.End - candidateNode.Start,
-                                    result.Node,
-                                    out bool matched,
-                                    out int widthDelta
-                                );
-
-                                if (matched && replacedRoot != null)
+                                var finalResult = new ParseResult
                                 {
-                                    var finalResult = new ParseResult
+                                    Success = _lastResult.Success,
+                                    NewOffset = _lastResult.NewOffset + delta,
+                                    DependencyLimit = _lastResult.DependencyLimit + delta,
+                                    Error = _lastResult.Error,
+                                    RuleId = _lastResult.RuleId,
+                                    Node = replacedRoot,
+                                    RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
                                     {
-                                        Success = _lastResult.Success,
-                                        NewOffset = _lastResult.NewOffset + delta,
-                                        DependencyLimit = _lastResult.DependencyLimit + delta,
-                                        Error = _lastResult.Error,
-                                        RuleId = _lastResult.RuleId,
-                                        Node = replacedRoot,
-                                        RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
-                                        {
-                                            Message = err.Message,
-                                            Offset = err.Offset + delta
-                                        }).ToList() ?? new List<ParseError>()
-                                    };
+                                        Message = err.Message,
+                                        Offset = err.Offset + delta
+                                    }).ToList() ?? new List<ParseError>()
+                                };
 
-                                    _lastText = newText;
-                                    _lastResult = finalResult;
-                                    return finalResult;
-                                }
+                                _lastText = newText;
+                                _lastResult = finalResult;
+                                return finalResult;
                             }
                         }
                     }
@@ -1161,8 +1165,8 @@ namespace __NAMESPACE_NAME__
             GreenNode node,
             int currentOffset,
             int targetStart,
-            int targetRuleId,
             int targetWidth,
+            object candidateType,
             GreenNode replacement,
             out bool matched,
             out int widthDelta
@@ -1174,9 +1178,13 @@ namespace __NAMESPACE_NAME__
                 widthDelta = 0;
                 return null;
             }
+            // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+            // structurally identical node created earlier; the node type is the stable identity.
             bool isMatch = currentOffset == targetStart &&
                            node.Width == targetWidth &&
-                           node.RuleId == targetRuleId;
+                           candidateType != null &&
+                           node.TypeObject != null &&
+                           node.TypeObject.Equals(candidateType);
 
             if (isMatch)
             {
@@ -1205,7 +1213,7 @@ namespace __NAMESPACE_NAME__
                 {
                     if (childNode != null)
                     {
-                        var resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetRuleId, targetWidth, replacement, out bool m, out int d);
+                        var resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement, out bool m, out int d);
                         if (resNode != null)
                         {
                             newChildren.Add(resNode);
@@ -1232,7 +1240,7 @@ namespace __NAMESPACE_NAME__
             }
             else if (value is GreenNode childNode)
             {
-                var resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetRuleId, targetWidth, replacement, out bool m, out int d);
+                var resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetWidth, candidateType, replacement, out bool m, out int d);
                 if (m)
                 {
                     matched = true;

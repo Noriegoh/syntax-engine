@@ -1,0 +1,54 @@
+# Notes for editors and agents
+
+Caveats to keep in mind when changing this codebase. Written for both human
+editors and AI agents.
+
+## Grammar engine (`src/lib`)
+
+- **`GreenNode.ruleId` is not node identity.** `GreenNode.create` hash-conses
+  nodes by content (type, width, value) and deliberately excludes `ruleId` from
+  the cache key for sharing speed. A cached node therefore keeps the `ruleId`
+  of whichever rule created it first, even when reused by another rule. Never
+  match or dispatch on `greenNode.ruleId`; use `greenNode.type` (the element
+  name) instead.
+  - Real example: the convergence patch in `replaceInGreenTree`
+    (`spatial-index.ts`) matched by `ruleId`, so a `LeadingTriva` candidate
+    matched the `zeroOrMore` inside `TrailingTriva` (that child had inherited
+    `LeadingTriva`'s ruleId from the cache). The patch produced a tree no full
+    parse could produce - same offsets, different structure.
+- **Zero-width nodes are ambiguous replacement targets.** `LeadingTriva` and
+  `TrailingTriva` can both be zero-width at the same offset, so
+  `findTreeCandidate` skips zero-width nodes and lets the enclosing element be
+  re-parsed.
+- **Only the deepest convergence candidate is worth re-parsing.** Trying
+  ancestor candidates re-parses the same failing region with the same failure;
+  each attempt costs roughly a full parse (measured: 1,864 re-parses / 711ms
+  for one edit before this was fixed).
+- **Incremental results must match a fresh parse.** After an edit, compare the
+  incremental tree against a full parse (`IncrementalMode.None`): shape and
+  offsets must be identical. Known exception: `error_node` message text can
+  differ, because error recovery accumulates context-dependent expected paths
+  that a re-parsed subtree does not see. Treat shape/offset as the invariant,
+  message text as best-effort.
+
+## C# runtime mirror
+
+- `src/lib/csharp-core.txt` (runtime) and `src/lib/codegen-cs.ts` (emitter)
+  mirror the TypeScript engine. Semantic changes to `spatial-index.ts` or
+  `syntax-element.ts` (convergence loop, `ReplaceInGreenTree`, node caching)
+  must be synced there too.
+- `generated.cs` is a build artifact of `run_node_test_v2.js`; don't hand-edit
+  or commit manual changes to it.
+- The generated C# does not currently compile cleanly (using-directives after
+  namespace members, missing grammar-specific members). When validating C#
+  changes, compare the error set before/after instead of expecting a clean
+  build.
+
+## Checking your work
+
+- `npx tsc --noEmit` - type check.
+- `node run_node_test_v2.js` - regenerates the C# output and verifies every
+  called DFA method is declared.
+- The default shader grammar (`src/components/default-grammar.txt`) is the
+  best stress input: parse it, edit it, and diff incremental results against a
+  fresh parse.
