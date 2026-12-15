@@ -24,7 +24,7 @@ if (typeof window !== 'undefined') {
 import('prismjs/components/prism-clike');
 import('prismjs/components/prism-javascript');
 import 'prismjs/themes/prism-tomorrow.css';
-import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, ScopeBuilder, LexicalScope, SymbolDefinition, SymbolReference, generateFullCSharp, generateModularCSharp, wrapASTTransformerWithIncrementalCache, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode } from './lib/engine';
+import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, ScopeBuilder, LexicalScope, SymbolDefinition, SymbolReference, generateFullCSharp, generateModularCSharp, wrapASTTransformerWithIncrementalCache, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from './lib/engine';
 import { cn } from './lib/utils';
 import { runGrammarDiagnostics, Diagnostic } from './lib/diagnostics';
 import { ProjectLibraryModal } from './components/ProjectLibraryModal';
@@ -503,8 +503,8 @@ export default function App() {
     return null;
   };
 
-  const [useIncremental, setUseIncremental] = useState<boolean>(true);
   const [incrementalMode, setIncrementalMode] = useState<IncrementalMode>(IncrementalMode.Both);
+  const [lastConverged, setLastConverged] = useState<boolean>(false);
   const [cacheStats, setCacheStats] = useState<{ hits: number; misses: number; size: number } | null>(null);
   const [parseDuration, setParseDuration] = useState<number>(0);
   const incrementalParserRef = useRef<IncrementalParser | null>(null);
@@ -986,23 +986,18 @@ export default function App() {
         profileStack: isPerformanceActive ? [] : undefined
       };
 
-      let result: any;
-      if (useIncremental) {
-        if (!incrementalParserRef.current) {
-          incrementalParserRef.current = new IncrementalParser(new ParserOptions(incrementalMode));
-        } else {
-          incrementalParserRef.current.options.mode = incrementalMode;
-        }
-        const edits = [...pendingEditsRef.current];
-        pendingEditsRef.current = [];
-        result = incrementalParserRef.current.parse(rootElement, debouncedTestInput, context, edits);
+      if (!incrementalParserRef.current) {
+        incrementalParserRef.current = new IncrementalParser(new ParserOptions(incrementalMode));
       } else {
-        const rawRes = rootElement.parse(debouncedTestInput, 0, new Map(), context);
-        result = rawRes && rawRes.ast ? { ...rawRes, ast: new RedNode(rawRes.ast, null, 0) as any } : rawRes;
+        incrementalParserRef.current.options.mode = incrementalMode;
       }
-      
+      const edits = [...pendingEditsRef.current];
+      pendingEditsRef.current = [];
+      const result: any = incrementalParserRef.current.parse(rootElement, debouncedTestInput, context, edits);
+
       const endTime = performance.now();
       setParseDuration(endTime - startTime);
+      setLastConverged(incrementalParserRef.current.lastParseConverged);
       setRecoveredErrors(context.recoveredErrors || []);
       setProfileRoot(context.profileRoot || null);
 
@@ -1044,7 +1039,7 @@ export default function App() {
       setRecoveredErrors([]);
       setCacheStats(null);
     }
-  }, [debouncedTestInput, rootElement, useIncremental, incrementalMode, activeTab, cstViewMode]);
+  }, [debouncedTestInput, rootElement, incrementalMode, activeTab, cstViewMode]);
 
   const getLineAndCol = (text: string, offset: number) => {
     const lines = text.slice(0, Math.min(text.length, offset)).split("\n");
@@ -1472,8 +1467,7 @@ export default function App() {
               testInput={testInput}
               setTestInput={setTestInput}
               debouncedTestInput={debouncedTestInput}
-              useIncremental={useIncremental}
-              setUseIncremental={setUseIncremental}
+              lastConverged={lastConverged}
               incrementalMode={incrementalMode}
               setIncrementalMode={setIncrementalMode}
               parseDuration={parseDuration}

@@ -425,6 +425,8 @@ export class IncrementalParser {
   // Offset where the last parse stopped failing, or -1 after a clean parse.
   // Entries at or after it were explored against broken text.
   private failedParseEnd: number = -1;
+  // Whether the last parse succeeded through the convergence patch.
+  private lastConverged: boolean = false;
   public options: ParserOptions;
 
   constructor(options: ParserOptions = new ParserOptions(IncrementalMode.Both)) {
@@ -435,12 +437,17 @@ export class IncrementalParser {
     return this.memo;
   }
 
+  get lastParseConverged(): boolean {
+    return this.lastConverged;
+  }
+
   clear() {
     this.lastText = "";
     this.memo.clear();
     this.lastResult = null;
     this.lastContext = null;
     this.failedParseEnd = -1;
+    this.lastConverged = false;
   }
 
   parse(
@@ -467,6 +474,7 @@ export class IncrementalParser {
     if (!ctx.rootElement) {
       ctx.rootElement = root;
     }
+    this.lastConverged = false;
 
     // Baseline Mode (None): Perform standard full top-down parse without persistent/backtracking memo cache
     if (this.options.mode === IncrementalMode.None) {
@@ -630,6 +638,7 @@ export class IncrementalParser {
             this.lastResult = finalResult;
             this.lastContext = ctx;
             this.failedParseEnd = -1;
+            this.lastConverged = true;
 
             const returnedResult = finalResult.ast ? ({ ...finalResult, ast: new RedNode(finalResult.ast, null, 0) } as any) : finalResult;
 

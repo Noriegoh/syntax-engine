@@ -22,8 +22,7 @@ interface PlaygroundTabProps {
   testInput: string;
   setTestInput: (val: string) => void;
   debouncedTestInput: string;
-  useIncremental: boolean;
-  setUseIncremental: (val: boolean) => void;
+  lastConverged: boolean;
   incrementalMode: IncrementalMode;
   setIncrementalMode: (mode: IncrementalMode) => void;
   parseDuration: number;
@@ -94,8 +93,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   testInput,
   setTestInput,
   debouncedTestInput,
-  useIncremental,
-  setUseIncremental,
+  lastConverged,
   incrementalMode,
   setIncrementalMode,
   parseDuration,
@@ -243,37 +241,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               </button>
               <h3 className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Test Input</h3>
               
-              {/* Incremental Toggle */}
+              {/* Incremental Parser Options Mode Selector (None = full parse) */}
               <div className="flex items-center gap-1 bg-white/5 border border-white/10 p-0.5 rounded-md">
-                <button
-                  onClick={() => setUseIncremental(true)}
-                  className={cn(
-                    "px-2 py-0.5 text-[8px] font-extrabold uppercase tracking-tight rounded transition-all duration-150 flex items-center gap-1 border",
-                    useIncremental 
-                      ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400" 
-                      : "border-transparent text-slate-500 hover:text-slate-300"
-                  )}
-                  title="Incremental parsing only updates altered regions"
-                >
-                  <Zap className="w-2.5 h-2.5" /> Incremental ON
-                </button>
-                <button
-                  onClick={() => setUseIncremental(false)}
-                  className={cn(
-                    "px-2 py-0.5 text-[8px] font-extrabold uppercase tracking-tight rounded transition-all duration-150 border",
-                    !useIncremental 
-                      ? "bg-[#ecc94b]/10 border-[#ecc94b]/20 text-[#ecc94b]" 
-                      : "border-transparent text-slate-500 hover:text-slate-300"
-                  )}
-                  title="Regular Full-parsing re-parses whole document on each edit"
-                >
-                  Full Parse
-                </button>
-              </div>
-
-              {/* Incremental Parser Options Mode Selector */}
-              {useIncremental && (
-                <div className="flex items-center gap-1 bg-white/5 border border-white/10 p-0.5 rounded-md">
                   <span className="px-1.5 text-[7px] font-bold text-slate-500 uppercase tracking-wider select-none">Mode:</span>
                   <button
                     onClick={() => setIncrementalMode(IncrementalMode.PackratMemo)}
@@ -324,7 +293,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                     None
                   </button>
                 </div>
-              )}
 
               {/* Benchmarks & Performance Metrics */}
               {cacheStats && (
@@ -340,16 +308,26 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                     </span>
                   </span>
 
-                  {useIncremental && (
-                    <>
-                      <span className="text-slate-600">|</span>
-                      <span>Reused Nodes (Hits): <strong className="text-emerald-400">{cacheStats.hits}</strong></span>
-                      <span className="text-slate-600">|</span>
-                      <span>Evaluated (Misses): <strong className="text-amber-400">{cacheStats.misses}</strong></span>
-                      <span className="text-slate-600">|</span>
-                      <span>Cache Size: <strong className="text-indigo-400">{cacheStats.size}</strong></span>
-                    </>
-                  )}
+                  <span className="text-slate-600">|</span>
+                  <span
+                    className={cn(
+                      "px-1.5 py-0.5 rounded border text-[8px] font-extrabold uppercase tracking-tight",
+                      lastConverged
+                        ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-400"
+                        : "bg-white/5 border-white/10 text-slate-500"
+                    )}
+                    title={lastConverged
+                      ? "The edit was resolved by re-parsing one invalidated node and splicing it into the previous tree"
+                      : "The document was parsed without a successful convergence patch"}
+                  >
+                    {lastConverged ? "⚡ Converged" : "Full Parse"}
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span>Reused Nodes (Hits): <strong className="text-emerald-400">{cacheStats.hits}</strong></span>
+                  <span className="text-slate-600">|</span>
+                  <span>Evaluated (Misses): <strong className="text-amber-400">{cacheStats.misses}</strong></span>
+                  <span className="text-slate-600">|</span>
+                  <span>Cache Size: <strong className="text-indigo-400">{cacheStats.size}</strong></span>
                 </div>
               )}
             </div>
