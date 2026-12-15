@@ -16,6 +16,10 @@ editors and AI agents.
     matched the `zeroOrMore` inside `TrailingTriva` (that child had inherited
     `LeadingTriva`'s ruleId from the cache). The patch produced a tree no full
     parse could produce - same offsets, different structure.
+- **Inlining deep-clones rule values.** `cloneRuleValue` copies objects by
+  their enumerable keys, so anything without enumerable state (RegExp!) must
+  be preserved explicitly. A cloned `RegExp` became `{}`, so every regex in an
+  inlined element silently stopped matching.
 - **Zero-width nodes are ambiguous replacement targets.** `LeadingTriva` and
   `TrailingTriva` can both be zero-width at the same offset, so
   `findTreeCandidate` skips zero-width nodes and lets the enclosing element be

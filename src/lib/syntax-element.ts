@@ -643,6 +643,11 @@ export class SyntaxElement {
     if (val instanceof SyntaxElement) {
       return val;
     }
+    // RegExp has no enumerable own keys, so cloning it key-by-key would turn it
+    // into {}. It is immutable and safe to share.
+    if (val instanceof RegExp) {
+      return val;
+    }
     if (Array.isArray(val)) {
       return val.map(item => this.cloneRuleValue(item));
     }
