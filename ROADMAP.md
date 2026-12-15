@@ -26,13 +26,15 @@ conformance gates new targets.
       consumed (counted in the parent width) but not emitted as a child node in
       the C# tree. Fixed by folding the speculation wrapper's lead/trail trivia
       nodes into the returned node (zero-width trivia are skipped).
-- [ ] C# runtime conformance gaps found by the token-stream harness:
+- [x] C# runtime conformance gaps found by the token-stream harness:
       - [x] `Category` block: fixed by continuing the element's remaining rules
         at the recovered offset instead of setting `panicked` and skipping them.
-        Inputs a and c now produce token streams identical to the TS engine.
-      - Invalid-token input (`Blend SrcAlpha Nope`) still fails: TS recovers
-        inside `BlendFactor` at 76..89, while C#'s inner recovery overshoots and
-        `SubShaderBlock` ends up expecting `}` at EOF, so the root loop fails.
+      - [x] Invalid-token input (`Blend SrcAlpha Nope`): fixed by keying element
+        cases in their own id space inside `ParseRule`. Element ids and rule ids
+        are independent counters and collided, so a `}` EndScope rule could
+        dispatch to an unrelated element parser and could never serve as a sync
+        point.
+      - Inputs a, b and c now produce token streams identical to the TS engine.
 - [ ] Add C# runtime tests (incremental edits, error recovery, memo modes).
 
 ### C# compile blockers (grouped by cause)

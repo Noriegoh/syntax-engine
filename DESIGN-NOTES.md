@@ -32,6 +32,25 @@ points.
    rule `uniqueId` while items are elements (separate id space), and it also
    feeds error message refinement.
 
+## Element ids vs rule ids in `ParseRule`
+
+**Context.** `ParseRule(int)` is a generated switch shared by the recovery scan
+(rule ids), the re-parse path and the convergence check (element ids from memo
+keys). Element ids and rule ids are independent counters, so `case 61:` could
+mean either an element or a rule - one of them silently lost its case, and a
+`}` EndScope rule dispatched to `ParseUsePass`, making it useless as a sync
+point.
+
+**Chosen.** Keys for element cases are offset by `ElementCaseBase` (1,000,000)
+in both the emitter and the convergence call site; rule cases keep raw ids.
+Rule cases are deduplicated by id with a separate set. Location:
+`codegen-cs.ts` (`ruleCasesList`), `csharp-core.txt`
+(`IParserRunner.ElementCaseBase`, convergence check).
+
+**Alternative.** Two separate switches (one for elements, one for rules) - more
+generated code, but no magic constant. If the id range ever approaches the
+base, switch to this.
+
 ## Recovery resume
 
 **Context.** After `TryRecover` recovers, the old code set `panicked = true`,

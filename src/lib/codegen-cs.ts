@@ -2066,14 +2066,15 @@ ${ruleBlocks}
   }).join("\n\n");
   const combinedRegexes = Array.from(new Set([...regexFields, ...speculativeRegexes]));
 
-  const elementIds = new Set(elements.map(el => el.id));
+  const ELEMENT_CASE_BASE = 1000000;
   const ruleCasesList = elements.map(el => {
     const elName = sanitize(el.name);
-    return `                case ${el.id}: return Parse${elName}(text, offset, memo, ctx);`;
+    return `                case ${ELEMENT_CASE_BASE + el.id}: return Parse${elName}(text, offset, memo, ctx);`;
   });
+  const seenRuleCaseIds = new Set<number>();
   for (const rule of rules) {
-    if (elementIds.has(rule.id)) continue;
-    elementIds.add(rule.id);
+    if (seenRuleCaseIds.has(rule.id)) continue;
+    seenRuleCaseIds.add(rule.id);
     if (rule.type === 'element' && rule.value instanceof SyntaxElement) {
       ruleCasesList.push(`                case ${rule.id}: return Parse${sanitize(rule.value.name)}(text, offset, memo, ctx);`);
     } else if (rule.type === 'literal') {
@@ -2098,12 +2099,25 @@ ${ruleBlocks}
       for (const item of items) {
         if (!uniqueItems.some(existing => existing.name === item.name)) uniqueItems.push(item);
       }
+      // A loop iteration only counts when it advances, so a sync candidate from a
+      // loop must advance too (an optional rule may legitimately match nothing).
+      const needsProgress = rule.type === 'zeroOrMore' || rule.type === 'oneOrMore';
+      const progressCheck = (varName: string) => needsProgress ? ` && ${varName}.NewOffset > offset` : '';
       if (uniqueItems.length === 1) {
-        ruleCasesList.push(`                case ${rule.id}: return Parse${sanitize(uniqueItems[0].name)}(text, offset, memo, ctx);`);
+        const resVar = `res_${rule.id}`;
+        if (needsProgress) {
+          ruleCasesList.push(`                case ${rule.id}:
+                    {
+                        var ${resVar} = Parse${sanitize(uniqueItems[0].name)}(text, offset, memo, ctx);
+                        return ${resVar} != null && ${resVar}.Success${progressCheck(resVar)} ? ${resVar} : null;
+                    }`);
+        } else {
+          ruleCasesList.push(`                case ${rule.id}: return Parse${sanitize(uniqueItems[0].name)}(text, offset, memo, ctx);`);
+        }
       } else if (uniqueItems.length > 1) {
         const attempts = uniqueItems.map(item =>
           `                        res_${rule.id} = Parse${sanitize(item.name)}(text, offset, memo, ctx);
-                        if (res_${rule.id} != null && res_${rule.id}.Success) return res_${rule.id};`
+                        if (res_${rule.id} != null && res_${rule.id}.Success${progressCheck(`res_${rule.id}`)}) return res_${rule.id};`
         ).join("\n");
         ruleCasesList.push(`                case ${rule.id}:
                     {
@@ -2335,6 +2349,9 @@ ${ruleExpectationsMapping}
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
         Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
+
+        public const int ElementCaseBase = ${ELEMENT_CASE_BASE};
+        int IParserRunner.ElementCaseBase => ElementCaseBase;
 
         public static NodeType GetNodeType(GreenNode node)
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
