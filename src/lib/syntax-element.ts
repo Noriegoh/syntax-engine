@@ -648,6 +648,12 @@ export class SyntaxElement {
     if (val instanceof RegExp) {
       return val;
     }
+    // Class instances must keep their prototype: a cloned LiteralExp would
+    // become a plain object and fail the instanceof checks in Token() and
+    // LiteralMatch(), even though its fields survived.
+    if (val instanceof LiteralExp) {
+      return new LiteralExp(this.cloneRuleValue(val.literal), this.cloneRuleValue(val.pattern));
+    }
     if (Array.isArray(val)) {
       return val.map(item => this.cloneRuleValue(item));
     }
