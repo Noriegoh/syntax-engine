@@ -11837,7 +11837,6 @@ public enum NodeType
                     return new ParseResult
                     {
                         Success = false,
-                        // Same wording as the TS engine's Not message.
                         Error = "Forbidden pattern matched: SubShader",
                         NewOffset = backupOffset_116,
                         DependencyLimit = localMaxOffset,

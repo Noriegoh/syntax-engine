@@ -143,7 +143,14 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 
 Idea backlog (not committed):
 
-- [ ] Richer field/scope APIs and enum mappings.
+- [x] Richer field APIs (TS `RedNode`): `children`, `childAt`, `findChild`,
+      `findChildren`, `getField`, `findAncestor`, `ancestors`, `descendants`.
+      Reserved field labels (colliding with built-ins such as `text` or
+      `value`) are centralized in `RedNode.RESERVED_FIELD_NAMES`, never
+      assigned directly, and reported by a new diagnostic.
+      (C# red nodes have no `_fields` map - fields are typed properties - so
+      there is nothing to mirror.)
+- [ ] Scope API coverage and enum mappings.
 - [x] More expressive assertions / lookahead / negative matching (messages
       and validation; capturing lookahead is out of scope, see below):
       - `Not`/`Assert` failure messages now name the pattern(s), in both the

@@ -1,4 +1,4 @@
-import { SyntaxElement, RuleHelper } from "./syntax-element";
+import { SyntaxElement, RuleHelper, RedNode } from "./syntax-element";
 import { isSimpleCaseInsensitiveRegex, matchRegex } from "./utils";
 
 export interface Diagnostic {
@@ -463,6 +463,19 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
             });
           }
         }
+      }
+    }
+
+    // New Custom Checking: field labels that collide with built-in RedNode members
+    for (const rule of el.rules) {
+      const label = (rule as any).label;
+      if (label && RedNode.RESERVED_FIELD_NAMES.has(label)) {
+        diagnostics.push({
+          type: "warning",
+          nodeName: elName,
+          message: `Field label collision: ".As('${label}')" shadows a built-in RedNode member. The field is stored but only reachable via getField('${label}'), not as node.${label}.`,
+          suggestion: `Rename the field (e.g. "${label}Node") to avoid confusion with the built-in property.`
+        });
       }
     }
 

@@ -241,6 +241,16 @@ export class GreenNode {
 }
 
 export class RedNode {
+  /**
+   * Labels that collide with built-in RedNode members. Such fields are still
+   * stored in `_fields` (reachable via getField), but are not assigned
+   * directly on the node - assigning a getter would throw in strict mode.
+   */
+  public static readonly RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
+    'type', 'width', '_value', '_isResolved', 'green', 'parent', 'offset',
+    'value', '_fields', 'children', 'start', 'end', 'text',
+  ]);
+
   public readonly type: string;
   public readonly width: number;
   public readonly _fields: Record<string, any> = {};
@@ -296,7 +306,7 @@ export class RedNode {
           }
 
           // Directly assign on instance ONLY if the field name doesn't conflict with built-in properties
-          const reserved = new Set(['type', 'width', '_value', '_isResolved', 'green', 'parent', 'offset', 'value', '_fields']);
+          const reserved = RedNode.RESERVED_FIELD_NAMES;
           if (!reserved.has(label)) {
             if (isList) {
               if (!(this as any)[label]) {
@@ -327,6 +337,58 @@ export class RedNode {
       return this.value.map((c: RedNode) => c ? c.text : "").join("");
     }
     return "";
+  }
+
+  /** Resolved child nodes (terminals have none). */
+  public get children(): RedNode[] {
+    const val = this.value;
+    if (!Array.isArray(val)) return [];
+    return val.filter((c: any): c is RedNode => c instanceof RedNode);
+  }
+
+  /** Field assigned via `.As(...)` (a single node, a list for list rules, or undefined). */
+  public getField(name: string): RedNode | RedNode[] | undefined {
+    return this._fields[name];
+  }
+
+  public childAt(index: number): RedNode | null {
+    return this.children[index] ?? null;
+  }
+
+  public findChild(type: string): RedNode | null {
+    return this.children.find(c => c.type === type) ?? null;
+  }
+
+  public findChildren(type: string): RedNode[] {
+    return this.children.filter(c => c.type === type);
+  }
+
+  public findAncestor(type: string): RedNode | null {
+    let current = this.parent;
+    while (current) {
+      if (current.type === type) return current;
+      current = current.parent;
+    }
+    return null;
+  }
+
+  /** The parent chain, nearest first. */
+  public get ancestors(): RedNode[] {
+    const list: RedNode[] = [];
+    let current = this.parent;
+    while (current) {
+      list.push(current);
+      current = current.parent;
+    }
+    return list;
+  }
+
+  /** Pre-order walk over every descendant. */
+  public *descendants(): IterableIterator<RedNode> {
+    for (const child of this.children) {
+      yield child;
+      yield* child.descendants();
+    }
   }
 
   private ensureTerminal(): void {
