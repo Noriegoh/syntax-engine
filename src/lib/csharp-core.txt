@@ -609,7 +609,7 @@ namespace __NAMESPACE_NAME__
                 else if (msgDescriptions.Count == 1)
                 {
                     string expectedDesc = msgDescriptions[0];
-                    string prefix = expectedDesc.ToLowerInvariant().StartsWith("expected") ? "" : "Expected ";
+                    string prefix = expectedDesc.ToLowerInvariant().StartsWith("expected") ? string.Empty : "Expected ";
                     refinedErrorMsg = $"{prefix}{expectedDesc}, got '{unexpected}'";
                 }
 
@@ -685,7 +685,7 @@ namespace __NAMESPACE_NAME__
 
         public StringTextDocument(string text)
         {
-            _text = text ?? "";
+            _text = text ?? string.Empty;
             _memory = _text.AsMemory();
         }
 
@@ -1731,7 +1731,7 @@ namespace __NAMESPACE_NAME__
                 {
                     char quote = queryStr[i];
                     i++;
-                    var val = "";
+                    var val = string.Empty;
                     while (i < queryStr.Length && queryStr[i] != quote)
                     {
                         if (queryStr[i] == '\\' && i + 1 < queryStr.Length)
@@ -1752,7 +1752,7 @@ namespace __NAMESPACE_NAME__
                 if (queryStr[i] == '@')
                 {
                     i++;
-                    var val = "";
+                    var val = string.Empty;
                     while (i < queryStr.Length && (char.IsLetterOrDigit(queryStr[i]) || queryStr[i] == '_' || queryStr[i] == '-'))
                     {
                         val += queryStr[i];
@@ -1862,8 +1862,8 @@ namespace __NAMESPACE_NAME__
                         {
                             index += 2;
                             string op = tokens[index - 1].Value;
-                            string cap = "";
-                            string val = "";
+                            string cap = string.Empty;
+                            string val = string.Empty;
                             while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
                             {
                                 if (tokens[index].Type == TokenType.CAPTURE)
@@ -1927,8 +1927,8 @@ namespace __NAMESPACE_NAME__
                             {
                                 index += 2;
                                 string op = tokens[index - 1].Value;
-                                string cap = "";
-                                string val = "";
+                                string cap = string.Empty;
+                                string val = string.Empty;
                                 while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
                                 {
                                     if (tokens[index].Type == TokenType.CAPTURE)
@@ -2166,7 +2166,7 @@ namespace __NAMESPACE_NAME__
         }
         private static string GetNodeText(RedNode n)
         {
-            if (n == null) return "";
+            if (n == null) return string.Empty;
             return n.Value;
         }
         public static List<RedNode> GetStructuralNodes(RedNode node)
@@ -2378,14 +2378,14 @@ namespace __NAMESPACE_NAME__
             {
                 if (!string.IsNullOrEmpty(pat.NodeType) && pat.NodeType != "_")
                 {
-                    string target = pat.NodeType.ToLowerInvariant().Replace("_", "");
-                    string currentType = node.GetType().Name.ToLowerInvariant().Replace("node", "").Replace("_", "");
-                    string nodeTypeName = node.TypeObject.ToString().ToLowerInvariant().Replace("_", "");
+                    string target = pat.NodeType.ToLowerInvariant().Replace("_", string.Empty);
+                    string currentType = node.GetType().Name.ToLowerInvariant().Replace("node", string.Empty).Replace("_", string.Empty);
+                    string nodeTypeName = node.TypeObject.ToString().ToLowerInvariant().Replace("_", string.Empty);
                     
                     string ruleTokenName = null;
                     if (ruleTokenNames != null && ruleTokenNames.TryGetValue(node.RuleId, out var rName))
                     {
-                        ruleTokenName = rName.ToLowerInvariant().Replace("_", "");
+                        ruleTokenName = rName.ToLowerInvariant().Replace("_", string.Empty);
                     }
                     
                     if (currentType != target && nodeTypeName != target && ruleTokenName != target)
@@ -2444,7 +2444,7 @@ namespace __NAMESPACE_NAME__
             {
                 var val = this.ChildrenValue;
                 if (val is string s) return s;
-                return "";
+                return string.Empty;
             }
         }
         public List<RedNode> Children
