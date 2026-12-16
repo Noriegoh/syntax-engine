@@ -585,28 +585,6 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
       if (rule.type === 'choice') {
         const choiceList = rule.value;
         if (Array.isArray(choiceList)) {
-          // Non-sorted literals check & prefix masking warnings
-          const stringChoicesWithIndices = choiceList
-            .map((c, index) => ({ value: unwrapPattern(c), index }))
-            .filter(item => typeof item.value === 'string') as { value: string, index: number }[];
-
-          for (let i = 0; i < stringChoicesWithIndices.length; i++) {
-            for (let j = i + 1; j < stringChoicesWithIndices.length; j++) {
-              const shorter = stringChoicesWithIndices[i];
-              const longer = stringChoicesWithIndices[j];
-              if (longer.value.startsWith(shorter.value) && shorter.value !== longer.value) {
-                diagnostics.push({
-                  type: "warning",
-                  nodeName: elName,
-                  message: `Greedy match masking: The choice alternative '${shorter.value}' (index ${shorter.index}) is a prefix of '${longer.value}' (index ${longer.index}). The parser will always match the shorter prefix and fail to recognize the longer option.`,
-                  suggestion: `Move the longer option '${longer.value}' before the shorter prefix '${shorter.value}' in the OneOff list.`
-                });
-              }
-            }
-          }
-
-
-
           // Single choice rule check
           if (choiceList.length === 1) {
             diagnostics.push({
