@@ -1222,6 +1222,87 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
     const name = patternToDfaMethodName.get(key);
     return name || `MatchDFA_${type}_${fallbackRuleId}`;
   }
+
+  // ---- Keyword dispatch (mirrors SyntaxElement.keywordCandidates) ----------
+  const keywordTrieFields = new Map<string, string>();
+  /** Emits (once) the trie field for a choice/loop rule and returns the mask
+   *  declaration for one sweep, or null when the rule has no literal-led alts. */
+  function buildKeywordDispatch(rule: any, armedExpr: string): { decl: string; maskVar: string } | null {
+    const data = SyntaxElement.describeKeywordDispatch(rule);
+    if (!data || data.literals.length === 0) return null;
+    const alternativeCount = Array.isArray(rule.value) ? rule.value.length : 0;
+    if (alternativeCount === 0 || alternativeCount > 64) return null;
+    const fieldName = `KeywordTrie_${rule.id}`;
+    if (!keywordTrieFields.has(fieldName)) {
+      const literals = data.literals
+        .map(l => `new KeyValuePair<string, int>("${escapeString(l.text)}", ${l.alternative})`)
+        .join(', ');
+      const alwaysMask = data.always
+        .filter(a => a < 64)
+        .map(a => `1UL << ${a}`)
+        .join(' | ');
+      keywordTrieFields.set(fieldName, `        private static readonly KeywordTrieNode ${fieldName} = KeywordTrieNode.Build(
+            new KeyValuePair<string, int>[] { ${literals} },
+            ${alwaysMask || '0UL'},
+            ${data.hasWhitespaceLiteral ? 'true' : 'false'});`);
+    }
+    const maskVar = `keywordMask_${rule.id}`;
+    const triviaArg = SyntaxElement.defaultLeadingTrivia ? 'DefaultTriviaCanMatchFunc' : 'null';
+    return {
+      maskVar,
+      decl: `ulong ${maskVar} = (${armedExpr}) ? ulong.MaxValue : ParserExtensions.KeywordCandidates(${fieldName}, text, currentOffset, ${triviaArg});`
+    };
+  }
+
+  /** Pure test: can the default leading trivia match at this offset? Only DFA
+   *  calls and literal comparisons - running the trivia parser here would warm
+   *  the memo and change later recovery bookkeeping. */
+  function buildDefaultTriviaCanMatch(): string {
+    if (!SyntaxElement.defaultLeadingTrivia) return '';
+    const first = SyntaxElement.computeFirstInfo(SyntaxElement.defaultLeadingTrivia);
+    const lines: string[] = [];
+    let alwaysTrue = false;
+    if (first.unknown) {
+      alwaysTrue = true;
+    } else {
+      if (first.ranges.length > 0) {
+        const cond = first.ranges
+          .map(([s, e]) => (s === e ? `c == ${formatChar(s)}` : `(c >= ${formatChar(s)} && c <= ${formatChar(e)})`))
+          .join(' || ');
+        lines.push(`            if (${cond}) return true;`);
+      }
+      for (const p of first.patterns) {
+        if (p instanceof RegExp) {
+          if (isSimpleCaseInsensitiveRegex(p)) {
+            lines.push(`            if (ParserExtensions.MatchLiteral(text, offset, "${escapeString(p.source)}", ${p.source.length}, true)) return true;`);
+          } else if (patternToDfaMethodName.has(`${p.source}///${p.flags}`)) {
+            const fn = getOrCreateDfaMethod(p, 'Spec', 0);
+            lines.push(`            if (${fn}(text, offset, out _)) return true;`);
+          } else {
+            alwaysTrue = true;
+          }
+        } else if (typeof p === 'string') {
+          lines.push(`            if (ParserExtensions.MatchLiteral(text, offset, "${escapeString(p)}", ${p.length}, false)) return true;`);
+        } else {
+          alwaysTrue = true;
+        }
+      }
+    }
+    if (alwaysTrue) {
+      return `        private bool DefaultTriviaCanMatch(ITextDocument text, int offset) { return true; }
+        private Func<ITextDocument, int, bool> _defaultTriviaCanMatch;
+        private Func<ITextDocument, int, bool> DefaultTriviaCanMatchFunc => _defaultTriviaCanMatch ??= DefaultTriviaCanMatch;`;
+    }
+    return `        private bool DefaultTriviaCanMatch(ITextDocument text, int offset)
+        {
+            if (offset >= text.Length) return true;
+            char c = text[offset];
+${lines.join('\n')}
+            return false;
+        }
+        private Func<ITextDocument, int, bool> _defaultTriviaCanMatch;
+        private Func<ITextDocument, int, bool> DefaultTriviaCanMatchFunc => _defaultTriviaCanMatch ??= DefaultTriviaCanMatch;`;
+  }
   // Core & custom nodes elements list mapping to C# NodeType enum
   const visibleParserElements = elements.filter(el => !el.isHiddenElement);
   const customNodeTypes = Array.from(new Set(visibleParserElements.map(el => sanitize(el.name))));
@@ -1311,8 +1392,11 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
         const baseErrorsVar = `baseErrors_${ruleId}`;
         const expectedDesc = patterns.map(p => SyntaxElement.getPatternDescription(p)).join(", ");
         const expectedMsg = `Expected one of: ${expectedDesc}`;
+        // A failed choice feeds its furthest-failure offset to recovery, so
+        // dispatch is only used when this failure cannot recover.
+        const keywordDispatch = buildKeywordDispatch(rule, 'hasCommitted || ctx.ForceRecover || isRoot');
         const choiceChecks: string[] = [];
-        patterns.forEach(p => {
+        patterns.forEach((p, altIdx) => {
           const sId = nextSpecId();
           let specificDfaName: string | undefined;
           if (p instanceof RegExp) {
@@ -1321,7 +1405,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
           const spec = compileSpeculativeMatch(p, ruleId, sId, childElements, specificDfaName, getOrCreateDfaMethod, getDfaId);
           choiceChecks.push(`
                 // Speculative alternative check ${sId}
-                if (!choiceMatched_${ruleId})
+                if (!choiceMatched_${ruleId}${keywordDispatch ? ` && (${keywordDispatch.maskVar} & (1UL << ${altIdx})) != 0` : ''})
                 {
                     ${spec.code.trim()}
                     if (${spec.matchedName})
@@ -1358,6 +1442,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
                 int startOffset_${ruleId} = currentOffset;
                 bool choiceMatched_${ruleId} = false;
                 int ${baseErrorsVar} = ctx.RecoveredErrors.Count;
+                ${keywordDispatch ? keywordDispatch.decl : ''}
                 GreenNode backupNode_${ruleId} = null;
                 int backupOffset_${ruleId} = -1;
                 List<ParseError> backupErrors_${ruleId} = null;
@@ -1493,6 +1578,9 @@ ${choiceChecks.join("\n")}
         if (isArray) {
           const patterns = rule.value as any[];
           const escErrorsVar = `loopErrors_${ruleId}`;
+          // Skipped alternatives no longer advance the furthest-failure offset,
+          // so dispatch is only used where the loop failure cannot recover.
+          const keywordDispatch = buildKeywordDispatch(rule, 'ctx.ForceRecover || isRoot');
           
           const branchChecks: string[] = [];
           patterns.forEach((p, idx) => {
@@ -1503,6 +1591,7 @@ ${choiceChecks.join("\n")}
             }
             const spec = compileSpeculativeMatch(p, ruleId, sId, childElements, specificDfaName, getOrCreateDfaMethod, getDfaId);
             branchChecks.push(`
+                    if (${keywordDispatch ? `(${keywordDispatch.maskVar} & (1UL << ${idx})) != 0` : 'true'})
                     {
                         int beforeBranchOffset = currentOffset;
                         int ${escErrorsVar}_branch = ctx.RecoveredErrors.Count;
@@ -1517,8 +1606,8 @@ ${choiceChecks.join("\n")}
                         {
                             ${getRemoveErrorsExpr(`${escErrorsVar}_branch`)}
                         }
+                        if (matchedBranch) goto matched_branch_${ruleId};
                     }
-                    if (matchedBranch) goto matched_branch_${ruleId};
             `);
           });
 
@@ -1534,6 +1623,7 @@ ${choiceChecks.join("\n")}
                       bool matchedBranch = false;
                       GreenNode matchedNode = null;
                       int branchNewOffset = currentOffset;
+                      ${keywordDispatch ? keywordDispatch.decl : ''}
 
                       ${branchChecks.join("\n").trim()}
 
@@ -1599,6 +1689,9 @@ ${choiceChecks.join("\n")}
         if (isArray) {
           const patterns = rule.value as any[];
           const escErrorsVar = `loopErrors_${ruleId}`;
+          // Iteration 0 can inherit ForceRecover (see the loop resets), so the
+          // gate keeps the dispatch off whenever recovery could fire.
+          const keywordDispatch = buildKeywordDispatch(rule, 'ctx.ForceRecover || isRoot');
           
           const branchChecks: string[] = [];
           patterns.forEach((p, idx) => {
@@ -1609,6 +1702,7 @@ ${choiceChecks.join("\n")}
             }
             const spec = compileSpeculativeMatch(p, ruleId, sId, childElements, specificDfaName, getOrCreateDfaMethod, getDfaId);
             branchChecks.push(`
+                    if (${keywordDispatch ? `(${keywordDispatch.maskVar} & (1UL << ${idx})) != 0` : 'true'})
                     {
                         int beforeBranchOffset = currentOffset;
                         int ${escErrorsVar}_branch = ctx.RecoveredErrors.Count;
@@ -1623,8 +1717,8 @@ ${choiceChecks.join("\n")}
                         {
                             ${getRemoveErrorsExpr(`${escErrorsVar}_branch`)}
                         }
+                        if (matchedBranch) goto matched_branch_${ruleId};
                     }
-                    if (matchedBranch) goto matched_branch_${ruleId};
             `);
           });
 
@@ -1640,6 +1734,7 @@ ${choiceChecks.join("\n")}
                       bool matchedBranch = false;
                       GreenNode matchedNode = null;
                       int branchNewOffset = currentOffset;
+                      ${keywordDispatch ? keywordDispatch.decl : ''}
 
                       ${branchChecks.join("\n").trim()}
 
@@ -2396,6 +2491,7 @@ ${ruleExpectationsMapping}
 ${elementRuleIdsMapping}
         };
 
+${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n') + '\n' : ''}${buildDefaultTriviaCanMatch()}
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;

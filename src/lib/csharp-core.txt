@@ -13,10 +13,80 @@ namespace __NAMESPACE_NAME__
         int GetLineEnding(int offset);
     }
 
+    /// <summary>Trie of lowercased literal prefixes for keyword dispatch;
+    /// leaves carry the alternative indices whose required prefix ends there.</summary>
+    public class KeywordTrieNode
+    {
+        public Dictionary<int, KeywordTrieNode> Children { get; } = new Dictionary<int, KeywordTrieNode>();
+        public List<int> Alternatives { get; } = new List<int>();
+        /// <summary>Alternatives that must always be attempted (no literal start,
+        /// regex-led, or nullable), as a bit mask.</summary>
+        public ulong AlwaysMask { get; private set; }
+        /// <summary>Any literal starts with whitespace: the post-whitespace probe
+        /// is then unsafe (the token could start inside the run).</summary>
+        public bool HasWhitespaceLiteral { get; private set; }
+
+        public static KeywordTrieNode Build(KeyValuePair<string, int>[] literals, ulong alwaysMask, bool hasWhitespaceLiteral)
+        {
+            var root = new KeywordTrieNode { AlwaysMask = alwaysMask, HasWhitespaceLiteral = hasWhitespaceLiteral };
+            foreach (var kv in literals)
+            {
+                if (string.IsNullOrEmpty(kv.Key)) continue;
+                var node = root;
+                foreach (var ch in kv.Key)
+                {
+                    int code = char.ToLowerInvariant(ch);
+                    if (!node.Children.TryGetValue(code, out var child))
+                    {
+                        child = new KeywordTrieNode();
+                        node.Children[code] = child;
+                    }
+                    node = child;
+                }
+                if (!node.Alternatives.Contains(kv.Value)) node.Alternatives.Add(kv.Value);
+            }
+            return root;
+        }
+    }
+
     public static class ParserExtensions
     {
         public delegate GreenNode CreateTerminalFunc(NodeStructure structure, string value, int ruleId, int width);
         public delegate bool DfaMatcher(ITextDocument text, int offset, out string matchValue);
+
+        /// <summary>Keyword dispatch: a bit mask of alternatives whose literal
+        /// prefix extends the text at the offset. ulong.MaxValue means "attempt
+        /// everything" (no trie, or nothing can be ruled out).</summary>
+        public static ulong KeywordCandidates(KeywordTrieNode root, ITextDocument text, int offset, Func<ITextDocument, int, bool> triviaCanMatch)
+        {
+            if (root == null) return ulong.MaxValue;
+            int from = offset;
+            if (triviaCanMatch != null && triviaCanMatch(text, offset))
+            {
+                // Trivia sits between the offset and the token: probe after the
+                // whitespace run, unless a whitespace-led literal exists or
+                // trivia could start there too.
+                if (root.HasWhitespaceLiteral) return ulong.MaxValue;
+                int p = offset;
+                while (p < text.Length && char.IsWhiteSpace(text[p])) p++;
+                if (p == offset || triviaCanMatch(text, p)) return ulong.MaxValue;
+                from = p;
+            }
+            ulong mask = root.AlwaysMask;
+            var node = root;
+            for (int i = from; i < text.Length && node != null; i++)
+            {
+                node.Children.TryGetValue(char.ToLowerInvariant(text[i]), out node);
+                if (node != null)
+                {
+                    foreach (var alt in node.Alternatives)
+                    {
+                        if (alt < 64) mask |= 1UL << alt;
+                    }
+                }
+            }
+            return mask;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool MatchLiteral(ITextDocument text, int offset, string literal, int literalLength, bool ignoreCase = false)

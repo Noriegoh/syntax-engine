@@ -2249,6 +2249,20 @@ export class SyntaxElement {
     return candidates;
   }
 
+  /** Flattens the keyword trie into data a code generator can emit
+   *  (lowercased literal -> alternative index), or null when there is none. */
+  public static describeKeywordDispatch(rule: Rule): { literals: { text: string; alternative: number }[]; always: number[]; hasWhitespaceLiteral: boolean } | null {
+    const root = SyntaxElement.getKeywordDispatch(rule);
+    if (!root) return null;
+    const literals: { text: string; alternative: number }[] = [];
+    const walk = (node: KeywordTrieNode, prefix: string) => {
+      for (const alt of node.alternatives) literals.push({ text: prefix, alternative: alt });
+      for (const [code, child] of node.children) walk(child, prefix + String.fromCharCode(code));
+    };
+    walk(root, '');
+    return { literals, always: rule.cachedKeywordAlways || [], hasWhitespaceLiteral: root.hasWhitespaceLiteral };
+  }
+
   public gatherFollowPatterns(rules: Rule[], startIndex: number, visitedElements: Set<number>): [any[], number] {
     const patterns: any[] = [];
     let structuralBreak:number = undefined;
