@@ -93,6 +93,17 @@ editors and AI agents.
   (maxOffset only updates on memo misses), which broke TS/C# parity on error
   inputs. The C# target does not filter yet (alternatives are inlined code,
   so it needs emitted guards).
+- **Keyword dispatch is only safe where a failure cannot recover.** The
+  keyword trie (`keywordCandidates`) narrows a sweep to alternatives whose
+  literal prefix extends the text, but skipped attempts no longer advance the
+  furthest-failure offset that recovery uses to position itself. It is gated
+  on `ctx.recoveryArmed`: for choices that means `hasCommitted ||
+  forceRecover || root`, for loops only `forceRecover || root` (a loop
+  swallows its failure). Ignoring the gate changed recovered offsets on
+  broken inputs and broke TS/C# parity. The trie may only skip when an
+  alternative's start is fully literal (regex-led and nullable alternatives
+  stay always-attempt), and candidates are every alternative on the trie
+  path - a shorter literal that is a prefix of the input can still match.
 
 - **CST query matches are cached per green node.** The key is query text plus
   `SyntaxElement.grammarVersion`: green nodes are hash-consed in a

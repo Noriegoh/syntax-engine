@@ -119,6 +119,9 @@ export interface Rule {
   followRulesByStack?: Map<string, Rule[]>;
   /** First-set info per alternative (choice / loop array values), see FirstInfo. */
   cachedAltFirsts?: (FirstInfo | null)[];
+  /** Keyword dispatch for alternatives with literal starts (null = none). */
+  cachedKeywordDispatch?: KeywordTrieNode | null;
+  cachedKeywordAlways?: number[];
 }
 
 /**
@@ -131,8 +134,20 @@ export interface FirstInfo {
   ranges: [number, number][];
   /** Regex/string starts, tested exactly at runtime (side-effect free). */
   patterns: (string | RegExp)[];
+  /** Exact literal prefixes a match can start with (drives keyword dispatch). */
+  literals: { text: string; ignoreCase: boolean }[];
   nullable: boolean;
   unknown: boolean;
+}
+
+/** Trie of lowercased literal prefixes; `alternatives` are rule alternatives
+ *  whose required prefix ends at this node. */
+export interface KeywordTrieNode {
+  children: Map<number, KeywordTrieNode>;
+  alternatives: number[];
+  /** Any inserted literal starts with a whitespace char (disables the
+   *  post-whitespace dispatch, where the token could start inside the run). */
+  hasWhitespaceLiteral: boolean;
 }
 
 export class RuleHelper {
@@ -1942,8 +1957,8 @@ export class SyntaxElement {
   // be proven the alternative is attempted as before - and the runtime test is
   // side-effect free (no parser run, no memo or context writes).
 
-  private static readonly UNKNOWN_FIRST: FirstInfo = { ranges: [], patterns: [], nullable: false, unknown: true };
-  private static readonly NULLABLE_FIRST: FirstInfo = { ranges: [], patterns: [], nullable: true, unknown: false };
+  private static readonly UNKNOWN_FIRST: FirstInfo = { ranges: [], patterns: [], literals: [], nullable: false, unknown: true };
+  private static readonly NULLABLE_FIRST: FirstInfo = { ranges: [], patterns: [], literals: [], nullable: true, unknown: false };
 
   private static unionRanges(a: [number, number][], b: [number, number][]): [number, number][] {
     if (b.length === 0) return a;
@@ -1971,7 +1986,7 @@ export class SyntaxElement {
       const upper = ch.toUpperCase().charCodeAt(0);
       ranges = SyntaxElement.unionRanges(ranges, [[lower, lower], [upper, upper]]);
     }
-    return { ranges, patterns: [], nullable: false, unknown: false };
+    return { ranges, patterns: [], literals: [{ text, ignoreCase: caseInsensitive }], nullable: false, unknown: false };
   }
 
   /** Union of two possible starts (choice branches / alternatives). */
@@ -1979,6 +1994,7 @@ export class SyntaxElement {
     return {
       ranges: SyntaxElement.unionRanges(a.ranges, b.ranges),
       patterns: b.patterns.length === 0 ? a.patterns : [...a.patterns, ...b.patterns],
+      literals: b.literals.length === 0 ? a.literals : [...a.literals, ...b.literals],
       nullable: a.nullable || b.nullable,
       unknown: a.unknown || b.unknown
     };
@@ -1986,7 +2002,7 @@ export class SyntaxElement {
 
   /** Concatenation: everything nullable so far also exposes the next part's start. */
   private static sequenceFirst(parts: FirstInfo[]): FirstInfo {
-    let merged: FirstInfo = { ranges: [], patterns: [], nullable: true, unknown: false };
+    let merged: FirstInfo = { ranges: [], patterns: [], literals: [], nullable: true, unknown: false };
     for (const part of parts) {
       merged = SyntaxElement.mergeFirst(merged, part);
       if (part.unknown) return merged;
@@ -2013,12 +2029,12 @@ export class SyntaxElement {
       if (isSimpleCaseInsensitiveRegex(pattern)) return SyntaxElement.literalFirst(pattern.source, true);
       // Exact test at runtime via matchRegex - the same anchored matcher the
       // parser uses, so it cannot be more permissive than the real match.
-      return { ranges: [], patterns: [pattern], nullable: false, unknown: false };
+      return { ranges: [], patterns: [pattern], literals: [], nullable: false, unknown: false };
     }
     if (Array.isArray(pattern)) {
       return pattern.reduce(
         (acc: FirstInfo, p: any) => SyntaxElement.mergeFirst(acc, SyntaxElement.computeFirstInfo(p, visited)),
-        { ranges: [], patterns: [], nullable: false, unknown: false }
+        { ranges: [], patterns: [], literals: [], nullable: false, unknown: false }
       );
     }
     if (pattern instanceof SyntaxElement) {
@@ -2137,6 +2153,100 @@ export class SyntaxElement {
     if (first.nullable) return true;
     // Leading trivia may precede the token: the sweep computed this once.
     return triviaMayMatch;
+  }
+
+  /**
+   * Builds (once) a trie of the alternatives' required literal prefixes.
+   * An alternative is inserted only when its start is fully literal - a
+   * regex start could match text that extends no literal, so those stay
+   * always-attempt.
+   */
+  private static getKeywordDispatch(rule: Rule): KeywordTrieNode | null {
+    if (rule.cachedKeywordDispatch !== undefined) return rule.cachedKeywordDispatch;
+    const alternatives = Array.isArray(rule.value) ? rule.value : [];
+    const always: number[] = [];
+    if (alternatives.length < 2) {
+      rule.cachedKeywordDispatch = null;
+      rule.cachedKeywordAlways = [];
+      return null;
+    }
+    const root: KeywordTrieNode = { children: new Map(), alternatives: [], hasWhitespaceLiteral: false };
+    let literalCount = 0;
+    for (let i = 0; i < alternatives.length; i++) {
+      const first = SyntaxElement.getAlternativeFirstInfo(rule, i);
+      // A nullable alternative can succeed without consuming, so it must always
+      // be attempted. A regex start could match text extending no literal.
+      if (!first || first.unknown || first.nullable || first.patterns.length > 0 || first.literals.length === 0) {
+        always.push(i);
+        continue;
+      }
+      for (const lit of first.literals) {
+        let codes: number[] = [];
+        let ok = lit.text.length > 0;
+        for (const ch of lit.text) {
+          const lower = ch.length === 1 ? ch.toLowerCase() : '';
+          if (lower.length !== 1) { ok = false; break; }
+          codes.push(lower.charCodeAt(0));
+        }
+        if (!ok) { always.push(i); continue; }
+        if (/\s/.test(lit.text[0])) root.hasWhitespaceLiteral = true;
+        let node = root;
+        for (const c of codes) {
+          let child = node.children.get(c);
+          if (!child) {
+            child = { children: new Map(), alternatives: [], hasWhitespaceLiteral: false };
+            node.children.set(c, child);
+          }
+          node = child;
+        }
+        if (!node.alternatives.includes(i)) node.alternatives.push(i);
+        literalCount++;
+      }
+    }
+    if (literalCount === 0) {
+      rule.cachedKeywordDispatch = null;
+      rule.cachedKeywordAlways = [];
+      return null;
+    }
+    rule.cachedKeywordAlways = [...new Set(always)];
+    rule.cachedKeywordDispatch = root;
+    return root;
+  }
+
+  /**
+   * Alternatives that may match at the offset, or null when no filtering is
+   * safe. Walks the trie over the text; every alternative on the path is a
+   * candidate (a shorter literal that is a prefix of the input can still
+   * match, so the deepest node alone is not enough).
+   */
+  public static keywordCandidates(rule: Rule, text: string, offset: number, triviaMayMatch: boolean, recoveryArmed: boolean): Set<number> | null {
+    // Skipped attempts would change the furthest-failure offset recovery uses.
+    if (recoveryArmed) return null;
+    const root = SyntaxElement.getKeywordDispatch(rule);
+    if (!root) return null;
+    let from = offset;
+    if (triviaMayMatch) {
+      // Trivia sits between the offset and the token. With no whitespace-led
+      // literal, the token cannot start inside a whitespace run, so test after
+      // it - but only if nothing there can start trivia either.
+      if (root.hasWhitespaceLiteral) return null;
+      let p = offset;
+      while (p < text.length && /\s/.test(text[p])) p++;
+      if (p === offset) return null;
+      if (SyntaxElement.canStartAfterTrivia(text, p)) return null;
+      from = p;
+    }
+    const candidates = new Set<number>(rule.cachedKeywordAlways || []);
+    let node: KeywordTrieNode | undefined = root;
+    for (let i = from; i < text.length && node; i++) {
+      const lower = text[i].toLowerCase();
+      if (lower.length !== 1) return null;
+      node = node.children.get(lower.charCodeAt(0));
+      if (node) {
+        for (const alt of node.alternatives) candidates.add(alt);
+      }
+    }
+    return candidates;
   }
 
   public gatherFollowPatterns(rules: Rule[], startIndex: number, visitedElements: Set<number>): [any[], number] {
@@ -2557,9 +2667,19 @@ export class SyntaxElement {
             res = this.evaluateCaseInsensitiveLiteralMatchRule(rule, text, currentOffset, memo, ctx, results);
             break;
 
-          case 'choice':
-            res = this.evaluateChoiceRule(rule, text, currentOffset, memo, ctx, results);
+          case 'choice': {
+            // A failed choice feeds its furthest-failure offset to recovery,
+            // so keyword dispatch (which skips attempts) is only safe when
+            // this failure cannot trigger recovery.
+            const prevArmed = ctx.recoveryArmed;
+            ctx.recoveryArmed = hasCommitted || !!ctx.forceRecover || ctx.rootElement === this;
+            try {
+              res = this.evaluateChoiceRule(rule, text, currentOffset, memo, ctx, results);
+            } finally {
+              ctx.recoveryArmed = prevArmed;
+            }
             break;
+          }
 
           case 'optional':
           case 'leadingTrivia':
@@ -2567,13 +2687,30 @@ export class SyntaxElement {
             res = this.evaluateOptionalRule(rule, text, currentOffset, memo, ctx, results);
             break;
 
-          case 'zeroOrMore':
-            res = this.evaluateZeroOrMoreRule(rule, text, currentOffset, memo, ctx, results);
+          case 'zeroOrMore': {
+            // The loop swallows failures (it always succeeds), so only the
+            // force-recover/root cases can turn a skipped attempt into a
+            // recovery difference.
+            const prevArmed = ctx.recoveryArmed;
+            ctx.recoveryArmed = !!ctx.forceRecover || ctx.rootElement === this;
+            try {
+              res = this.evaluateZeroOrMoreRule(rule, text, currentOffset, memo, ctx, results);
+            } finally {
+              ctx.recoveryArmed = prevArmed;
+            }
             break;
+          }
 
-          case 'oneOrMore':
-            res = this.evaluateOneOrMoreRule(rule, text, currentOffset, memo, ctx, results);
+          case 'oneOrMore': {
+            const prevArmed = ctx.recoveryArmed;
+            ctx.recoveryArmed = !!ctx.forceRecover || ctx.rootElement === this;
+            try {
+              res = this.evaluateOneOrMoreRule(rule, text, currentOffset, memo, ctx, results);
+            } finally {
+              ctx.recoveryArmed = prevArmed;
+            }
             break;
+          }
 
           case 'eof':
             res = this.evaluateEofRule(rule, text, currentOffset, results);
@@ -2807,8 +2944,15 @@ export class SyntaxElement {
       } | null = null;
 
       const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, currentOffset);
+      const keywordCandidates = SyntaxElement.keywordCandidates(rule, text, currentOffset, triviaMayMatch, !!ctx.recoveryArmed);
       for (let patIdx = 0; patIdx < patterns.length; patIdx++) {
         const pattern = patterns[patIdx];
+        // Keyword dispatch and first-set filtering: both only skip
+        // alternatives that provably cannot match here.
+        if (keywordCandidates && !keywordCandidates.has(patIdx)) {
+          localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
+          continue;
+        }
         // Skip alternatives that provably cannot start here (first-set dispatch).
         if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, patIdx), text, currentOffset, triviaMayMatch)) {
           localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
@@ -2989,8 +3133,13 @@ export class SyntaxElement {
         if (ctx) ctx.choiceDepth = (ctx.choiceDepth || 0) + 1;
         try {
           const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, currentOffset);
+          const keywordCandidates = SyntaxElement.keywordCandidates(rule, text, currentOffset, triviaMayMatch, !!ctx.recoveryArmed);
           for (let altIdx = 0; altIdx < rule.value.length; altIdx++) {
             const pattern = rule.value[altIdx];
+            if (keywordCandidates && !keywordCandidates.has(altIdx)) {
+              localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
+              continue;
+            }
             if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset, triviaMayMatch)) {
               localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
               continue;
@@ -3071,8 +3220,13 @@ export class SyntaxElement {
         if (ctx) ctx.choiceDepth = (ctx.choiceDepth || 0) + 1;
         try {
           const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, currentOffset);
+          const keywordCandidates = SyntaxElement.keywordCandidates(rule, text, currentOffset, triviaMayMatch, !!ctx.recoveryArmed);
           for (let altIdx = 0; altIdx < rule.value.length; altIdx++) {
             const pattern = rule.value[altIdx];
+            if (keywordCandidates && !keywordCandidates.has(altIdx)) {
+              localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
+              continue;
+            }
             if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset, triviaMayMatch)) {
               localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
               continue;
