@@ -177,7 +177,15 @@ Idea backlog (not committed):
       smaller than the sum of its children. Needs a field side-channel keyed
       by rule id, not a tree node.
 - [ ] Custom error messages and recovery hints per element.
-- [ ] Incremental hooks (e.g. fine-grained invalidation hints).
+- [x] Incremental observation hooks: `IncrementalParser.lastStats`
+      (`IncrementalParseStats`: converged, fallbackReason, candidate,
+      discardedNodes, cache hits/misses, memo size, duration) and an optional
+      `ParserOptions.onParseEvent` callback emitting `first-parse`,
+      `invalidated`, `converged` and `fallback` events. Observer exceptions are
+      swallowed. TS-only: this is observability, not parsing semantics, and
+      the C# side has no consumer yet.
+- [ ] Fine-grained invalidation hints (client-declared invalidation) - needs
+      an interval index to pay off (DESIGN-NOTES "ApplyEdit strategy").
 - [x] Grammar diagnostics expansion (first pass):
       - dead elements: defined but unreachable from the root
         (`SyntaxElement.allInstances` minus the reachability walk)

@@ -9,8 +9,38 @@ export enum IncrementalMode {
   Both = 3
 }
 
+/** Events emitted during an IncrementalParser.parse call (observability only). */
+export type IncrementalParseEvent =
+  | { type: 'first-parse'; textLength: number }
+  | { type: 'invalidated'; start: number; end: number; discardedNodes: number }
+  | { type: 'converged'; element: string; start: number; end: number }
+  | { type: 'fallback'; reason: 'no-candidate' | 'candidate-failed' | 'previous-parse-incomplete' };
+
+/** Summary of the last parse call. Always populated; cheap to read. */
+export interface IncrementalParseStats {
+  mode: IncrementalMode;
+  /** The edit was resolved by splicing one re-parsed node into the old tree. */
+  converged: boolean;
+  /** Why the parser fell back to a full parse (null when it converged). */
+  fallbackReason: 'no-candidate' | 'candidate-failed' | 'previous-parse-incomplete' | null;
+  /** The convergence candidate that was attempted, if any. */
+  candidate: { element: string; start: number; end: number } | null;
+  /** Memo nodes invalidated by the edit(s) in this call. */
+  discardedNodes: number;
+  cacheHits: number;
+  cacheMisses: number;
+  memoSize: number;
+  durationMs: number;
+}
+
 export class ParserOptions {
   public mode: IncrementalMode;
+  /**
+   * Optional observer for incremental events (perf panel, tests, debugging).
+   * Exceptions thrown by the observer are swallowed: it must never affect
+   * parsing.
+   */
+  public onParseEvent?: (event: IncrementalParseEvent) => void;
 
   constructor(mode: IncrementalMode = IncrementalMode.Both) {
     this.mode = mode;
@@ -425,12 +455,19 @@ export class IncrementalParser {
   // Offset where the last parse stopped failing, or -1 after a clean parse.
   // Entries at or after it were explored against broken text.
   private failedParseEnd: number = -1;
-  // Whether the last parse succeeded through the convergence patch.
-  private lastConverged: boolean = false;
+  /** Summary of the last parse call (see IncrementalParseStats). */
+  public lastStats: IncrementalParseStats = IncrementalParser.emptyStats(IncrementalMode.Both);
   public options: ParserOptions;
 
   constructor(options: ParserOptions = new ParserOptions(IncrementalMode.Both)) {
     this.options = options;
+  }
+
+  private static emptyStats(mode: IncrementalMode): IncrementalParseStats {
+    return {
+      mode, converged: false, fallbackReason: null, candidate: null,
+      discardedNodes: 0, cacheHits: 0, cacheMisses: 0, memoSize: 0, durationMs: 0,
+    };
   }
 
   getMemoTable(): SpatialCSTIndex {
@@ -438,7 +475,22 @@ export class IncrementalParser {
   }
 
   get lastParseConverged(): boolean {
-    return this.lastConverged;
+    return this.lastStats.converged;
+  }
+
+  private emit(event: IncrementalParseEvent) {
+    try {
+      this.options.onParseEvent?.(event);
+    } catch {
+      // Observers must never break parsing.
+    }
+  }
+
+  private finishStats(ctx: any, started: number) {
+    this.lastStats.cacheHits = ctx?.cacheHits ?? 0;
+    this.lastStats.cacheMisses = ctx?.cacheMisses ?? 0;
+    this.lastStats.memoSize = this.memo.size;
+    this.lastStats.durationMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - started;
   }
 
   clear() {
@@ -447,7 +499,7 @@ export class IncrementalParser {
     this.lastResult = null;
     this.lastContext = null;
     this.failedParseEnd = -1;
-    this.lastConverged = false;
+    this.lastStats = IncrementalParser.emptyStats(this.options.mode);
   }
 
   parse(
@@ -474,7 +526,8 @@ export class IncrementalParser {
     if (!ctx.rootElement) {
       ctx.rootElement = root;
     }
-    this.lastConverged = false;
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.lastStats = IncrementalParser.emptyStats(this.options.mode);
 
     // Baseline Mode (None): Perform standard full top-down parse without persistent/backtracking memo cache
     if (this.options.mode === IncrementalMode.None) {
@@ -483,6 +536,7 @@ export class IncrementalParser {
       this.lastText = newText;
       this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };
       this.lastContext = ctx;
+      this.finishStats(ctx, started);
       return this.lastResult.ast ? ({ ...this.lastResult, ast: new RedNode(this.lastResult.ast, null, 0) } as any) : this.lastResult;
     }
 
@@ -490,6 +544,7 @@ export class IncrementalParser {
       // First parse: build full memo
       ctx.cacheHits = 0;
       ctx.cacheMisses = 0;
+      this.emit({ type: 'first-parse', textLength: newText.length });
       
       const res = root.parse(newText, 0, this.memo, ctx);
       this.lastText = newText;
@@ -509,14 +564,26 @@ export class IncrementalParser {
         this.memo.clear();
       }
 
+      this.finishStats(ctx, started);
       return finalResult;
     }
+
+    // Accumulate invalidation across all edits for the stats/event.
+    let invalidStart = Infinity;
+    let invalidEnd = -1;
+    let discarded = 0;
+    const recordInvalidation = () => {
+      discarded += this.memo.lastDiscardedNodes.length;
+      invalidStart = Math.min(invalidStart, this.memo.lastInvalidatedStart);
+      invalidEnd = Math.max(invalidEnd, this.memo.lastInvalidatedEnd);
+    };
 
     if (edits && edits.length > 0) {
       // Eagerly apply the precise event-driven edits
       for (const edit of edits) {
         const delta = edit.insertedText.length - edit.removedLength;
         this.memo.applyEdit(edit.editOffset, edit.removedLength, delta);
+        recordInvalidation();
       }
     } else {
       // Fallback: calculate the diff
@@ -526,7 +593,12 @@ export class IncrementalParser {
       // Shift/invalidate the spatial CST index
       if (removedLength > 0 || insertedText.length > 0) {
         this.memo.applyEdit(editOffset, removedLength, delta);
+        recordInvalidation();
       }
+    }
+    this.lastStats.discardedNodes = discarded;
+    if (discarded > 0) {
+      this.emit({ type: 'invalidated', start: invalidStart, end: invalidEnd, discardedNodes: discarded });
     }
 
     // Entries in the failed tail (or produced via recovery/failure) can under-report
@@ -601,6 +673,7 @@ export class IncrementalParser {
 
       if (candidate) {
         const { element: candidateElement, start: candidateStart, end: candidateEnd } = candidate;
+        this.lastStats.candidate = { element: candidateElement.name, start: candidateStart, end: candidateEnd };
 
         ctx.cacheHits = 0;
         ctx.cacheMisses = 0;
@@ -638,7 +711,7 @@ export class IncrementalParser {
             this.lastResult = finalResult;
             this.lastContext = ctx;
             this.failedParseEnd = -1;
-            this.lastConverged = true;
+            this.lastStats.converged = true;
 
             const returnedResult = finalResult.ast ? ({ ...finalResult, ast: new RedNode(finalResult.ast, null, 0) } as any) : finalResult;
 
@@ -647,10 +720,20 @@ export class IncrementalParser {
               this.memo.clear();
             }
 
+            this.emit({ type: 'converged', element: candidateElement.name, start: candidateStart, end: candidateEnd });
+            this.finishStats(ctx, started);
             return returnedResult;
           }
         }
+        this.lastStats.fallbackReason = 'candidate-failed';
+        this.emit({ type: 'fallback', reason: 'candidate-failed' });
+      } else {
+        this.lastStats.fallbackReason = 'no-candidate';
+        this.emit({ type: 'fallback', reason: 'no-candidate' });
       }
+    } else if (performConvergenceCheck) {
+      this.lastStats.fallbackReason = 'previous-parse-incomplete';
+      this.emit({ type: 'fallback', reason: 'previous-parse-incomplete' });
     }
 
     // Fallback: Full top-down parse with the updated memo cache
@@ -683,6 +766,7 @@ export class IncrementalParser {
       this.memo.clear();
     }
 
+    this.finishStats(ctx, started);
     return finalResult;
   }
 }
