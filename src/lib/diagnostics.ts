@@ -1,4 +1,4 @@
-import { SyntaxElement, RuleHelper, RedNode } from "./syntax-element";
+import { SyntaxElement, RuleHelper } from "./syntax-element";
 import { isSimpleCaseInsensitiveRegex, matchRegex } from "./utils";
 
 export interface Diagnostic {
@@ -250,10 +250,10 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
   for (const el of elements) {
     const elName = el.name;
 
-    // Rule A: Empty element rules (Error)
+    // Rule A: Empty element rules (Warning)
     if (!el.rules || el.rules.length === 0) {
       diagnostics.push({
-        type: "error",
+        type: "warning",
         nodeName: elName,
         message: "This SyntaxElement has no grammar rules defined.",
         suggestion: "Add rules using expects, oneof, token, or other expectation methods in your grammar builder."
@@ -463,19 +463,6 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
             });
           }
         }
-      }
-    }
-
-    // New Custom Checking: field labels that collide with built-in RedNode members
-    for (const rule of el.rules) {
-      const label = (rule as any).label;
-      if (label && RedNode.RESERVED_FIELD_NAMES.has(label)) {
-        diagnostics.push({
-          type: "warning",
-          nodeName: elName,
-          message: `Field label collision: ".As('${label}')" shadows a built-in RedNode member. The field is stored and reachable as node.fields['${label}'] (or getField), but node.${label} stays the built-in member.`,
-          suggestion: `Nothing is lost - use node.fields['${label}']. Rename (e.g. "${label}Node") only if the ambiguity is confusing.`
-        });
       }
     }
 

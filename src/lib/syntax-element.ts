@@ -241,16 +241,6 @@ export class GreenNode {
 }
 
 export class RedNode {
-  /**
-   * Labels that collide with built-in RedNode members. Such fields are still
-   * stored in `_fields` (reachable via getField), but are not assigned
-   * directly on the node - assigning a getter would throw in strict mode.
-   */
-  public static readonly RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
-    'type', 'width', '_value', '_isResolved', 'green', 'parent', 'offset',
-    'value', '_fields', 'fields', 'children', 'start', 'end', 'text',
-  ]);
-
   public readonly type: string;
   public readonly width: number;
   public readonly _fields: Record<string, any> = {};
@@ -286,14 +276,15 @@ export class RedNode {
         const redChild = new RedNode(g, this, currentOffset);
         currentOffset += g.width;
 
-        // Dynamic attribute mapping based on rule labels
+        // Dynamic attribute mapping based on rule labels. _fields is the only
+        // destination: assigning labels directly on the node would collide with
+        // built-in members (and throw on getters), and duplicates the data.
         const parentRuleId = (g as any).parentRuleId !== undefined ? (g as any).parentRuleId : g.ruleId;
         const rule = SyntaxElement.ruleRegistry?.get(parentRuleId);
         if (rule && rule.label) {
           const label = rule.label;
           const isList = RuleHelper.isList(rule);
-          
-          // Store in our safe _fields mapping first to avoid colliding with built-in properties
+
           if (isList) {
             if (!this._fields[label]) {
               this._fields[label] = [];
@@ -303,21 +294,6 @@ export class RedNode {
             }
           } else {
             this._fields[label] = redChild;
-          }
-
-          // Directly assign on instance ONLY if the field name doesn't conflict with built-in properties
-          const reserved = RedNode.RESERVED_FIELD_NAMES;
-          if (!reserved.has(label)) {
-            if (isList) {
-              if (!(this as any)[label]) {
-                (this as any)[label] = [];
-              }
-              if (Array.isArray((this as any)[label])) {
-                (this as any)[label].push(redChild);
-              }
-            } else {
-              (this as any)[label] = redChild;
-            }
           }
         }
 
