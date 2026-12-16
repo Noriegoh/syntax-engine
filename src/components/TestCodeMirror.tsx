@@ -92,26 +92,7 @@ const buildCstDecorations = (code: string, parserState: any): DecorationSet => {
   const {
     debouncedTestInput,
     parseResult,
-    hoveredScope,
-    selectedScope,
-    hoveredSymbol,
-    selectedSymbol,
-    hoveredReference,
-    selectedReference,
   } = parserState;
-
-  const activeBlock = hoveredScope || selectedScope;
-  const hasActiveBlock = !!(activeBlock && activeBlock.type !== 'global');
-  const activeBlockStart = hasActiveBlock ? activeBlock.start : -1;
-  const activeBlockEnd = hasActiveBlock ? activeBlock.end : -1;
-
-  const activeSym = selectedSymbol || hoveredSymbol;
-  const activeSymStart = activeSym ? activeSym.start : -1;
-  const activeSymEnd = activeSym ? activeSym.end : -1;
-
-  const activeRef = selectedReference || hoveredReference;
-  const activeRefStart = activeRef ? activeRef.start : -1;
-  const activeRefEnd = activeRef ? activeRef.end : -1;
 
   const charStyles = new Int32Array(code.length);
 
@@ -215,36 +196,7 @@ const buildCstDecorations = (code: string, parserState: any): DecorationSet => {
     walk(ast);
   }
 
-  // 6. Layer active symbol and reference declarations on top
-  if (activeSym) {
-    const declStart = Math.max(0, activeSym.start);
-    const declEnd = Math.min(code.length, activeSym.end);
-    for (let i = declStart; i < declEnd; i++) {
-      charStyles[i] = STYLE_ACTIVE_DECL_ID;
-    }
-    if (activeSym.references) {
-      const refs = activeSym.references;
-      const len = refs.length;
-      for (let r = 0; r < len; r++) {
-        const ref = refs[r];
-        const refStart = Math.max(0, ref.start);
-        const refEnd = Math.min(code.length, ref.end);
-        for (let i = refStart; i < refEnd; i++) {
-          charStyles[i] = STYLE_ACTIVE_REF_ID;
-        }
-      }
-    }
-  }
-
-  if (activeRef) {
-    const refStart = Math.max(0, activeRef.start);
-    const refEnd = Math.min(code.length, activeRef.end);
-    for (let i = refStart; i < refEnd; i++) {
-      charStyles[i] = STYLE_REF_DIRECT_ID;
-    }
-  }
-
-  // 7. Accumulate decorations
+  // 6. Accumulate decorations
   const decorations: Range<Decoration>[] = [];
   let runStart = 0;
   let prevStyleId = -1;
@@ -252,14 +204,11 @@ const buildCstDecorations = (code: string, parserState: any): DecorationSet => {
 
   for (let i = 0; i < len; i++) {
     const styleId = charStyles[i];
-    const itemInActive = hasActiveBlock && i >= activeBlockStart && i < activeBlockEnd;
-    const prevInActive = hasActiveBlock && (i - 1) >= activeBlockStart && (i - 1) < activeBlockEnd;
-
-    const isSameStyle = (i > 0) && (styleId === prevStyleId && itemInActive === prevInActive);
+    const isSameStyle = (i > 0) && (styleId === prevStyleId);
 
     if (!isSameStyle) {
       if (i > runStart) {
-        const cls = getStyleClass(prevStyleId, prevInActive);
+        const cls = getStyleClass(prevStyleId, false);
         if (cls) {
           decorations.push(Decoration.mark({ class: cls }).range(runStart, i));
         }
@@ -270,8 +219,7 @@ const buildCstDecorations = (code: string, parserState: any): DecorationSet => {
   }
 
   if (len > runStart) {
-    const lastInActive = hasActiveBlock && (len - 1) >= activeBlockStart && (len - 1) < activeBlockEnd;
-    const cls = getStyleClass(prevStyleId, lastInActive);
+    const cls = getStyleClass(prevStyleId, false);
     if (cls) {
       decorations.push(Decoration.mark({ class: cls }).range(runStart, len));
     }
@@ -322,21 +270,12 @@ interface TestCodeMirrorProps {
   parserState: {
     debouncedTestInput: string;
     parseResult: any;
-    hoveredScope: any;
-    selectedScope: any;
-    hoveredSymbol: any;
-    selectedSymbol: any;
-    hoveredReference: any;
-    selectedReference: any;
     parseError: any;
     recoveredErrors?: any[];
-    symbols?: any[];
-    references?: any[];
     expectedRules?: any[];
     expectedRulesByOffset?: Record<number, any[]>;
     terminalLiterals?: string[];
   };
-  onGotoDefinition?: (definition: any) => void;
   editorRef?: React.RefObject<any>;
   style?: React.CSSProperties;
   className?: string;
@@ -347,7 +286,6 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
   onChange,
   setCursorPosition,
   parserState,
-  onGotoDefinition,
   editorRef,
   style,
   className
@@ -416,42 +354,10 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
       });
     });
 
-    // 3. Unresolved symbols/references (semantic evaluation mistakes)
-    const refs = parserState.references || [];
-    refs.forEach((ref: any) => {
-      if (!ref.resolvedSymbolId) {
-        diags.push({
-          start: ref.start,
-          end: ref.end,
-          message: `Unresolved identifier '${ref.name}'`,
-          severity: "error" as const
-        });
-      }
-    });
-
-    // 4. Duplicate symbol declarations inside the same lexical scope
-    const syms = parserState.symbols || [];
-    syms.forEach((sym: any) => {
-      const duplicates = syms.filter(s => s.name === sym.name && s.scopeId === sym.scopeId);
-      if (duplicates.length > 1) {
-        const sorted = [...duplicates].sort((a, b) => a.start - b.start);
-        if (sym.id !== sorted[0].id) {
-          diags.push({
-            start: sym.start,
-            end: sym.end,
-            message: `Duplicate declaration of '${sym.name}' in the same scope`,
-            severity: "error" as const
-          });
-        }
-      }
-    });
-
     return diags;
   }, [
     parserState.parseError, 
     parserState.recoveredErrors, 
-    parserState.symbols, 
-    parserState.references, 
     value
   ]);
 
@@ -534,16 +440,7 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
           }
         });
 
-        // 2. CST symbols & references
-        if (ps.symbols) {
-          ps.symbols.forEach((sym: any) => {
-            if (sym.name) {
-              addOption(sym.name, 'variable', sym.kind || 'symbol', 'Defined symbol in code', 2);
-            }
-          });
-        }
-
-        // 3. Global terminal literals from grammar
+        // 2. Global terminal literals from grammar
         if (ps.terminalLiterals) {
           ps.terminalLiterals.forEach((lit: string) => {
             addOption(lit, 'keyword', 'grammar keyword', 'Terminal literal from grammar', 1);
@@ -605,46 +502,6 @@ export const TestCodeMirror: React.FC<TestCodeMirrorProps> = React.memo(({
       diagnostics={customDiagnostics}
       codeError={customCodeError}
       builtinSuggestions={builtinSuggestions}
-      isDefinition={(word, docText, pos) => {
-        const refs = parserState.references || [];
-        return refs.some((r: any) => pos >= r.start && pos <= r.end && !!r.resolvedSymbolId);
-      }}
-      onGotoDefinition={(word, pos, view) => {
-        const refs = parserState.references || [];
-        const syms = parserState.symbols || [];
-        const clickedRef = refs.find((r: any) => pos >= r.start && pos <= r.end);
-        if (clickedRef && clickedRef.resolvedSymbolId) {
-          const definition = syms.find((s: any) => s.id === clickedRef.resolvedSymbolId);
-          if (definition) {
-            view.dispatch({
-              selection: { anchor: definition.start, head: definition.end },
-              scrollIntoView: true
-            });
-            if (onGotoDefinition) {
-              onGotoDefinition(definition);
-            }
-            return true;
-          }
-        }
-        return false;
-      }}
-      getCustomTooltip={(word, pos, view) => {
-        const refs = parserState.references || [];
-        const syms = parserState.symbols || [];
-        const clickedRef = refs.find((r: any) => pos >= r.start && pos <= r.end);
-        if (clickedRef && clickedRef.resolvedSymbolId) {
-          const definition = syms.find((s: any) => s.id === clickedRef.resolvedSymbolId);
-          if (definition) {
-            return {
-              header: word,
-              type: definition.kind || "symbol",
-              body: `CST symbol reference defined of type <strong class="text-pink-400 font-mono">${definition.kind || "unknown"}</strong> at Line ${view.state.doc.lineAt(definition.start).number}.`,
-              shortcut: "⚡ Cmd+Click / Ctrl+Click to jump to definition"
-            };
-          }
-        }
-        return null;
-      }}
       basicSetup={{
         foldGutter: false,
         syntaxHighlighting: false, // Prevents default CodeMirror highlights from interfering with custom CST layout

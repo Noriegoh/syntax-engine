@@ -24,12 +24,12 @@ if (typeof window !== 'undefined') {
 import('prismjs/components/prism-clike');
 import('prismjs/components/prism-javascript');
 import 'prismjs/themes/prism-tomorrow.css';
-import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, ScopeBuilder, LexicalScope, SymbolDefinition, SymbolReference, generateFullCSharp, generateModularCSharp, wrapASTTransformerWithIncrementalCache, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from './lib/engine';
+import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, generateFullCSharp, generateModularCSharp, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from './lib/engine';
 import { cn } from './lib/utils';
 import { runGrammarDiagnostics, Diagnostic } from './lib/diagnostics';
 import { ProjectLibraryModal } from './components/ProjectLibraryModal';
 import { CSharpExportModal } from './components/CSharpExportModal';
-import { DEFAULT_CODE, DEFAULT_AST_CODE, DEFAULT_SCOPE_RESOLVER_CODE } from './lib/defaultTemplates';
+import { DEFAULT_CODE } from './lib/defaultTemplates';
 import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
 import { GrammarCodeMirror } from './components/GrammarCodeMirror';
@@ -68,8 +68,6 @@ interface SavedProject {
   name: string;
   grammar: string;
   input: string;
-  scopeResolver?: string;
-  ast?: string;
   updatedAt: number;
 }
 
@@ -185,8 +183,6 @@ export default function App() {
   const [csExportMode, setCsExportMode] = useState<'bundle' | 'modular'>('bundle');
   const [csSelectedFileIndex, setCsSelectedFileIndex] = useState(0);
   const [copiedFileIndex, setCopiedFileIndex] = useState<number | null>(null);
-  const [lastScopeBuilder, setLastScopeBuilder] = useState<ScopeBuilder | null>(null);
-  
   const csGeneratedFiles = useMemo(() => {
     if (!rootElement || !showCSharpModal) return [];
     const rootName = rootElement.name ? String(rootElement.name).replace(/[^a-zA-Z0-9]/g, '') : 'Parser';
@@ -198,7 +194,7 @@ export default function App() {
         namespace: debouncedCsNamespace
       });
     }
-  }, [rootElement, debouncedCsNamespace, csExportMode, lastScopeBuilder, showCSharpModal]);
+  }, [rootElement, debouncedCsNamespace, csExportMode, showCSharpModal]);
 
   const downloadSingleFile = (name: string, content: string) => {
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -219,148 +215,9 @@ export default function App() {
   };
 
   const [activeTab, setActiveTab] = useState<'designer' | 'playground'>('designer');
-  const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'scopes' | 'performance' | 'investigate'>('json');
+  const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'performance' | 'investigate'>('json');
   const [ruleViewMode, setRuleViewMode] = useState<'list' | 'graph'>('list');
-  const [visualizeMode, setVisualizeMode] = useState<'cst' | 'ast'>('cst');
-  const [selectedSymbol, setSelectedSymbol] = useState<SymbolDefinition | null>(null);
-  const [hoveredSymbol, setHoveredSymbol] = useState<SymbolDefinition | null>(null);
-  const [selectedReference, setSelectedReference] = useState<SymbolReference | null>(null);
-  const [hoveredReference, setHoveredReference] = useState<SymbolReference | null>(null);
-  const [selectedScope, setSelectedScope] = useState<LexicalScope | null>(null);
-  const [hoveredScope, setHoveredScope] = useState<LexicalScope | null>(null);
-  const [scopeSearchQuery, setScopeSearchQuery] = useState<string>("");
-  const [scopeResolverCode, setScopeResolverCode] = useState<string>(DEFAULT_SCOPE_RESOLVER_CODE);
-  const [scopeError, setScopeError] = useState<string | null>(null);
-  const [designerEditorTab, setDesignerEditorTab] = useState<'grammar' | 'ast' | 'scope' | 'console'>('grammar');
-
-  const [astCode, setAstCode] = useState<string>(DEFAULT_AST_CODE);
-  const [debouncedAstCode, setDebouncedAstCode] = useState<string>(DEFAULT_AST_CODE);
-  const [astError, setAstError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedAstCode(astCode);
-    }, 400);
-    return () => clearTimeout(handler);
-  }, [astCode]);
-
-  // Debounced scope resolver code to avoid high execution cost on every keystroke
-  const [debouncedScopeResolverCode, setDebouncedScopeResolverCode] = useState<string>(DEFAULT_SCOPE_RESOLVER_CODE);
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedScopeResolverCode(scopeResolverCode);
-    }, 400); // 400ms debounce for complex script parsing
-    return () => clearTimeout(handler);
-  }, [scopeResolverCode]);
-
-  const astResult = useMemo(() => {
-    if (!parseResult) return null;
-    try {
-      setAstError(null);
-      if (!debouncedAstCode || !debouncedAstCode.trim()) {
-        return parseResult;
-      }
-      const wrappedBody = wrapASTTransformerWithIncrementalCache(debouncedAstCode);
-      const customTransform = new Function('cst', 'fullText', wrappedBody);
-      const res = customTransform(parseResult, debouncedTestInput);
-      return res || parseResult;
-    } catch (e: any) {
-      console.error(e);
-      setAstError(e.message || "Error transforming CST to AST");
-      return parseResult; // Fallback to raw CST on error so development flow isn't crashed
-    }
-  }, [parseResult, debouncedTestInput, debouncedAstCode]);
-
-
-
-  const [resolverErrorMsg, setResolverErrorMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    setScopeError(resolverErrorMsg);
-  }, [resolverErrorMsg]);
-
-  // Build local scopes and resolve single-document references
-  const scopeChain = useMemo(() => {
-    if (!debouncedScopeResolverCode || !rootElement || !astResult) return null;
-
-    try {
-      setResolverErrorMsg(null);
-      let capturedScopeBuilder: ScopeBuilder | null = null;
-      class InterceptedScopeBuilder extends ScopeBuilder {
-        constructor() {
-          super();
-          capturedScopeBuilder = this;
-        }
-      }
-      const customBuildScopeChain = new Function('ast', 'fullText', 'ScopeBuilder', debouncedScopeResolverCode);
-      
-      const res = customBuildScopeChain(astResult, debouncedTestInput, InterceptedScopeBuilder);
-      if (res) {
-        res.name = "Global"; // Label global scope
-        
-        // Annotate scope trees recursively with filename context for navigation/scoping
-        const annotateFile = (scope: LexicalScope) => {
-          scope.fileName = "main.hlsl";
-          if (scope.symbols) {
-            for (const sym of scope.symbols) {
-              sym.fileName = "main.hlsl";
-            }
-          }
-          if (scope.references) {
-            for (const ref of scope.references) {
-              ref.fileName = "main.hlsl";
-            }
-          }
-          if (scope.children) {
-            for (const child of scope.children) {
-              annotateFile(child);
-            }
-          }
-        };
-        annotateFile(res);
-
-        if (capturedScopeBuilder) {
-          setLastScopeBuilder(capturedScopeBuilder);
-        }
-
-        // Collect and wire local references to local symbols
-        const syms: SymbolDefinition[] = [];
-        const refs: SymbolReference[] = [];
-        
-        const collectFromScope = (scope: LexicalScope, sList: SymbolDefinition[], rList: SymbolReference[]) => {
-          if (scope.symbols) sList.push(...scope.symbols);
-          if (scope.references) rList.push(...scope.references);
-          if (scope.children) {
-            for (const child of scope.children) {
-              collectFromScope(child, sList, rList);
-            }
-          }
-        };
-        collectFromScope(res, syms, refs);
-
-        for (const ref of refs) {
-          if (!ref.resolvedSymbolId) {
-            const resolvedSym = syms.find(s => s.name === ref.name);
-            if (resolvedSym) {
-              ref.resolvedSymbolId = resolvedSym.id;
-              if (!resolvedSym.references) {
-                resolvedSym.references = [];
-              }
-              resolvedSym.references.push(ref);
-            }
-          }
-        }
-
-        return res;
-      }
-    } catch (e: any) {
-      console.error("Error inside scope resolution:", e);
-      setResolverErrorMsg(e.message || "Error during scope resolution");
-    }
-
-    return null;
-  }, [astResult, debouncedTestInput, debouncedScopeResolverCode, rootElement]);
+  const [designerEditorTab, setDesignerEditorTab] = useState<'grammar' | 'console'>('grammar');
 
   const [queryText, setQueryText] = useState<string>('(struct_decl (identifier) @struct_name)');
   const [copiedMap, setCopiedMap] = useState<Record<string, boolean>>({});
@@ -419,24 +276,6 @@ export default function App() {
     handleHighlightInCode(elementName);
   };
 
-  // Selector to flatten symbols and references for the AST Goto Definition action
-  const allSymbolsAndReferences = useMemo(() => {
-    if (!scopeChain) return { symbols: [], references: [] };
-    const symbols: SymbolDefinition[] = [];
-    const references: SymbolReference[] = [];
-    const collect = (scope: LexicalScope) => {
-      if (scope.symbols) symbols.push(...scope.symbols);
-      if (scope.references) references.push(...scope.references);
-      if (scope.children) {
-        for (const child of scope.children) {
-          collect(child);
-        }
-      }
-    };
-    collect(scopeChain);
-    return { symbols, references };
-  }, [scopeChain]);
-
   const doCopy = (key: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedMap(prev => ({ ...prev, [key]: true }));
@@ -484,25 +323,6 @@ export default function App() {
     setSelectedCstNode(node);
   };
 
-  const findSymbolById = (symId: string): SymbolDefinition | null => {
-    const searchScope = (scope: LexicalScope): SymbolDefinition | null => {
-      for (const sym of scope.symbols) {
-        if (sym.id === symId) return sym;
-      }
-      for (const child of scope.children) {
-        const found = searchScope(child);
-        if (found) return found;
-      }
-      return null;
-    };
-
-    if (scopeChain) {
-      const found = searchScope(scopeChain);
-      if (found) return found;
-    }
-    return null;
-  };
-
   const [incrementalMode, setIncrementalMode] = useState<IncrementalMode>(IncrementalMode.Both);
   const [lastConverged, setLastConverged] = useState<boolean>(false);
   const [cacheStats, setCacheStats] = useState<{ hits: number; misses: number; size: number } | null>(null);
@@ -534,42 +354,6 @@ export default function App() {
     // Shift AST / Parse Results
     if (parseResult) shiftRedNode(parseResult);
     if (latestCSTRef.current) shiftRedNode(latestCSTRef.current);
-
-    const shiftGeneralObj = (obj: any) => {
-      if (!obj || typeof obj !== 'object') return;
-      if (typeof obj.start === 'number') {
-        if (obj.start >= editOffset + removedLength) {
-          obj.start += delta;
-        } else if (obj.start >= editOffset) {
-          obj.start += delta;
-        }
-      }
-      if (typeof obj.end === 'number') {
-        if (obj.end >= editOffset + removedLength) {
-          obj.end += delta;
-        } else if (obj.end >= editOffset) {
-          obj.end += delta;
-        }
-      }
-      if (Array.isArray(obj.references)) {
-        for (const ref of obj.references) {
-          shiftGeneralObj(ref);
-        }
-      }
-      if (Array.isArray(obj.referencedBy)) {
-        for (const rBy of obj.referencedBy) {
-          shiftGeneralObj(rBy);
-        }
-      }
-    };
-
-    // Shift UI states
-    if (hoveredScope) shiftGeneralObj(hoveredScope);
-    if (selectedScope) shiftGeneralObj(selectedScope);
-    if (hoveredSymbol) shiftGeneralObj(hoveredSymbol);
-    if (selectedSymbol) shiftGeneralObj(selectedSymbol);
-    if (hoveredReference) shiftGeneralObj(hoveredReference);
-    if (selectedReference) shiftGeneralObj(selectedReference);
   };
 
   // Debounced input states to reduce keystroke latency
@@ -675,8 +459,6 @@ export default function App() {
       name,
       grammar: grammarCode,
       input: testInput,
-      scopeResolver: scopeResolverCode,
-      ast: astCode,
       updatedAt: Date.now()
     };
     
@@ -723,8 +505,6 @@ export default function App() {
         // Apply loaded states
         setGrammarCode(project.grammar);
         setTestInput(project.input || "");
-        setAstCode(project.ast || DEFAULT_AST_CODE);
-        setScopeResolverCode(project.scopeResolver || DEFAULT_SCOPE_RESOLVER_CODE);
         setProjectName(project.name);
 
         // Also add/update in our local memory library
@@ -751,8 +531,6 @@ export default function App() {
   const loadProject = (project: SavedProject) => {
     setGrammarCode(project.grammar);
     setTestInput(project.input);
-    setAstCode(project.ast || DEFAULT_AST_CODE);
-    setScopeResolverCode(project.scopeResolver || DEFAULT_SCOPE_RESOLVER_CODE);
     setProjectName(project.name);
     setShowLibrary(false);
   };
@@ -766,8 +544,6 @@ export default function App() {
     if (confirm("Clear current grammar and start fresh?")) {
       setGrammarCode("");
       setTestInput("");
-      setAstCode(DEFAULT_AST_CODE);
-      setScopeResolverCode(DEFAULT_SCOPE_RESOLVER_CODE);
       setProjectName("Untitled Project");
     }
   };
@@ -1191,11 +967,6 @@ export default function App() {
                           <AlertCircle className="w-3 h-3" /> Grammar Error
                         </div>
                       )}
-                      {designerEditorTab === 'scope' && scopeError && (
-                        <div className="flex items-center gap-1.5 text-rose-400 text-[10px] font-bold animate-pulse ml-2 border border-rose-500/20 bg-rose-500/5 px-2 py-0.5 rounded-full">
-                          <AlertCircle className="w-3 h-3" /> Scope Error
-                        </div>
-                      )}
                     </div>
 
                     {/* Sub Tab Selection bar inline */}
@@ -1210,17 +981,6 @@ export default function App() {
                         )}
                       >
                         <FileCode className="w-3.5 h-3.5 text-indigo-400" /> Grammar Rules
-                      </button>
-                      <button
-                        onClick={() => setDesignerEditorTab('scope')}
-                        className={cn(
-                          "flex items-center gap-1.5 px-3 py-1.5 text-[9px] uppercase tracking-wider font-extrabold rounded-lg border transition-all cursor-pointer shadow-sm",
-                          designerEditorTab === 'scope'
-                            ? "bg-indigo-600/15 border-indigo-500/30 text-indigo-300"
-                            : "bg-transparent border-transparent text-slate-400 hover:text-slate-300 hover:bg-white/[0.02]"
-                        )}
-                      >
-                        <GitBranch className="w-3.5 h-3.5 text-indigo-400" /> Scope Resolver
                       </button>
                       <button
                         id="diag-console-tab-btn"
@@ -1364,22 +1124,8 @@ export default function App() {
                         <div className="flex-1 overflow-auto custom-scrollbar relative grammar-editor-container">
                           <GrammarCodeMirror
                             editorRef={grammarEditorRef}
-                            value={
-                              designerEditorTab === 'grammar' 
-                                ? grammarCode 
-                                : designerEditorTab === 'ast'
-                                ? astCode
-                                : scopeResolverCode
-                            }
-                            onChange={code => {
-                              if (designerEditorTab === 'grammar') {
-                                setGrammarCode(code);
-                              } else if (designerEditorTab === 'ast') {
-                                setAstCode(code);
-                              } else {
-                                setScopeResolverCode(code);
-                              }
-                            }}
+                            value={grammarCode}
+                            onChange={code => setGrammarCode(code)}
                             isGrammarTab={designerEditorTab === 'grammar'}
                             diagnostics={grammarDiagnostics}
                             codeError={codeError}
@@ -1397,19 +1143,6 @@ export default function App() {
                     </div>
                   )}
 
-                  {designerEditorTab === 'ast' && astError && (
-                    <div className="p-4 bg-rose-500/10 border-t border-rose-500/20 text-rose-300 text-xs font-mono">
-                      <p className="font-bold opacity-70 mb-1">AST_GENERATION_ERROR:</p>
-                      {astError}
-                    </div>
-                  )}
-
-                  {designerEditorTab === 'scope' && scopeError && (
-                    <div className="p-4 bg-rose-500/10 border-t border-rose-500/20 text-rose-300 text-xs font-mono">
-                      <p className="font-bold opacity-70 mb-1">SCOPE_RESOLVER_ERROR:</p>
-                      {scopeError}
-                    </div>
-                  )}
                 </aside>
               ) : (
                 <div className="w-[42px] border-r border-white/10 bg-[#121214]/60 backdrop-blur-lg flex flex-col items-center py-4 gap-6 shrink-0 relative z-30 select-none">
@@ -1481,16 +1214,12 @@ export default function App() {
               setCursorPosition={setCursorPosition}
               cursorPosition={cursorPosition}
               getLineAndCol={getLineAndCol}
-              allSymbolsAndReferences={allSymbolsAndReferences}
               expectedRules={expectedRules}
               expectedRulesByOffset={expectedRulesByOffset}
               terminalLiterals={terminalLiterals}
               onInspectExpectedRule={handleInspectExpectedRule}
               cstViewMode={cstViewMode}
               setCstViewMode={setCstViewMode}
-              visualizeMode={visualizeMode}
-              setVisualizeMode={setVisualizeMode}
-              astResult={astResult}
               parseResult={parseResult}
               selectedCstNode={selectedCstNode}
               setSelectedCstNode={setSelectedCstNode}
@@ -1501,23 +1230,6 @@ export default function App() {
               setQueryText={setQueryText}
               copiedMap={copiedMap}
               doCopy={doCopy}
-              scopeSearchQuery={scopeSearchQuery}
-              setScopeSearchQuery={setScopeSearchQuery}
-              scopeError={scopeError}
-              scopeChain={scopeChain}
-              selectedScope={selectedScope}
-              setSelectedScope={setSelectedScope}
-              selectedSymbol={selectedSymbol}
-              setSelectedSymbol={setSelectedSymbol}
-              hoveredScope={hoveredScope}
-              hoveredSymbol={hoveredSymbol}
-              hoveredReference={hoveredReference}
-              setHoveredScope={setHoveredScope}
-              selectedReference={selectedReference}
-              setSelectedReference={setSelectedReference}
-              setHoveredSymbol={setHoveredSymbol}
-              setHoveredReference={setHoveredReference}
-              findSymbolById={findSymbolById}
               profileRoot={profileRoot}
             />
           )}

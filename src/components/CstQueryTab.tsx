@@ -22,8 +22,6 @@ const queryEditorTheme = EditorView.theme({
 interface CstQueryTabProps {
   queryText: string;
   setQueryText: (val: string) => void;
-  visualizeMode: 'cst' | 'ast';
-  astResult: any;
   parseResult: any;
   debouncedTestInput: string;
   copiedMap: Record<string, boolean>;
@@ -39,8 +37,6 @@ interface CstQueryTabProps {
 export const CstQueryTab: React.FC<CstQueryTabProps> = ({
   queryText,
   setQueryText,
-  visualizeMode,
-  astResult,
   parseResult,
   debouncedTestInput,
   copiedMap,
@@ -54,7 +50,7 @@ export const CstQueryTab: React.FC<CstQueryTabProps> = ({
 }) => {
   try {
     const query = new CSTQuery(queryText);
-    const matches = query.run(visualizeMode === 'ast' ? astResult : parseResult);
+    const matches = query.run(parseResult);
     
     const getNodeText = (node: any): string => {
       if (!node) return "";

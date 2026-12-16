@@ -14,7 +14,6 @@ import { TestCodeMirror } from './TestCodeMirror';
 import { CstVisualizer, collectVisiblePaths } from './CstVisualizer';
 import { CstQueryTab } from './CstQueryTab';
 import { CstInvestigatorTab } from './CstInvestigatorTab';
-import { CstScopesTab } from './CstScopesTab';
 import { ParserProfiler } from './ParserProfiler';
 
 interface PlaygroundTabProps {
@@ -38,7 +37,6 @@ interface PlaygroundTabProps {
   setCursorPosition: (pos: { line: number; col: number; offset: number }) => void;
   cursorPosition: { line: number; col: number; offset: number };
   getLineAndCol: (text: string, offset: number) => { line: number; col: number };
-  allSymbolsAndReferences: { symbols: any[]; references: any[] };
 
   expectedRules?: any[];
   expectedRulesByOffset?: Record<number, any[]>;
@@ -46,11 +44,8 @@ interface PlaygroundTabProps {
   onInspectExpectedRule?: (elementName: string) => void;
 
   // CST View Settings & Tab State
-  cstViewMode: 'json' | 'visual' | 'query' | 'scopes' | 'performance' | 'investigate';
-  setCstViewMode: (mode: 'json' | 'visual' | 'query' | 'scopes' | 'performance' | 'investigate') => void;
-  visualizeMode: 'cst' | 'ast';
-  setVisualizeMode: (mode: 'cst' | 'ast') => void;
-  astResult: any;
+  cstViewMode: 'json' | 'visual' | 'query' | 'performance' | 'investigate';
+  setCstViewMode: (mode: 'json' | 'visual' | 'query' | 'performance' | 'investigate') => void;
   parseResult: any;
   
   // Navigation & selection states
@@ -65,25 +60,6 @@ interface PlaygroundTabProps {
   setQueryText: (val: string) => void;
   copiedMap: Record<string, boolean>;
   doCopy: (key: string, val: string) => void;
-  
-  // Scopes view specific
-  scopeSearchQuery: string;
-  setScopeSearchQuery: (val: string) => void;
-  scopeError: string | null;
-  scopeChain: any;
-  selectedScope: any;
-  setSelectedScope: (scope: any) => void;
-  selectedSymbol: any;
-  setSelectedSymbol: (sym: any) => void;
-  hoveredScope: any;
-  setHoveredScope: (scope: any) => void;
-  selectedReference: any;
-  setSelectedReference: (ref: any) => void;
-  hoveredSymbol: any;
-  setHoveredSymbol: (sym: any) => void;
-  hoveredReference: any;
-  setHoveredReference: (ref: any) => void;
-  findSymbolById: (id: string) => any;
   
   // Performance spec
   profileRoot: any;
@@ -108,7 +84,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   setCursorPosition,
   cursorPosition,
   getLineAndCol,
-  allSymbolsAndReferences,
   
   expectedRules = [],
   expectedRulesByOffset = {},
@@ -117,9 +92,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   
   cstViewMode,
   setCstViewMode,
-  visualizeMode,
-  setVisualizeMode,
-  astResult,
   parseResult,
   
   selectedCstNode,
@@ -133,24 +105,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   copiedMap,
   doCopy,
   
-  scopeSearchQuery,
-  setScopeSearchQuery,
-  scopeError,
-  scopeChain,
-  selectedScope,
-  setSelectedScope,
-  selectedSymbol,
-  setSelectedSymbol,
-  hoveredScope,
-  setHoveredScope,
-  selectedReference,
-  setSelectedReference,
-  hoveredSymbol,
-  setHoveredSymbol,
-  hoveredReference,
-  setHoveredReference,
-  findSymbolById,
-  
   profileRoot,
 }) => {
   // Playground Local Layout State
@@ -163,15 +117,15 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   // Cap the visual tree: rendering an unbounded CST freezes the panel.
   const [cstNodeLimit, setCstNodeLimit] = useState(1200);
   const { paths: visibleCstPaths, truncated: cstTruncated } = useMemo(
-    () => collectVisiblePaths(visualizeMode === 'ast' ? astResult : parseResult, cstNodeLimit),
-    [visualizeMode, astResult, parseResult, cstNodeLimit]
+    () => collectVisiblePaths(parseResult, cstNodeLimit),
+    [parseResult, cstNodeLimit]
   );
 
   // react-json-view walks the whole CST on every render; hover/selection state
   // changes must not rebuild it.
   const cstJsonView = useMemo(() => (
     <ReactJson
-      src={visualizeMode === 'ast' ? astResult : parseResult}
+      src={parseResult}
       theme="ocean"
       style={{ background: 'transparent', fontSize: '11px' }}
       displayDataTypes={false}
@@ -182,7 +136,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
       iconStyle="square"
       indentWidth={4}
     />
-  ), [visualizeMode, astResult, parseResult]);
+  ), [parseResult]);
 
   const startPlaygroundResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -346,9 +300,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           <div ref={editorScrollContainerRef} className="flex-1 overflow-auto custom-scrollbar bg-[#161618] relative flex flex-row">
             <TestCodeMirror
               editorRef={testEditorRef}
-              onGotoDefinition={(def) => {
-                setSelectedSymbol(def);
-              }}
               value={testInput}
               onChange={(code, edit) => {
                 if (edit) {
@@ -364,16 +315,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               parserState={{
                 debouncedTestInput,
                 parseResult,
-                hoveredScope,
-                selectedScope,
-                hoveredSymbol,
-                selectedSymbol,
-                hoveredReference,
-                selectedReference,
                 parseError,
                 recoveredErrors,
-                symbols: allSymbolsAndReferences.symbols,
-                references: allSymbolsAndReferences.references,
                 expectedRules,
                 expectedRulesByOffset,
                 terminalLiterals
@@ -603,7 +546,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             
             <div className="flex items-center gap-3">
               <div className="flex bg-white/5 rounded-md border border-white/10 p-0.5 font-mono">
-                {['json', 'visual', 'query', 'scopes', 'investigate', 'performance'].map((mode: any) => (
+                {['json', 'visual', 'query', 'investigate', 'performance'].map((mode: any) => (
                   <button 
                     key={mode}
                     onClick={() => setCstViewMode(mode)}
@@ -690,7 +633,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                           contentStyle={{ width: '100%', height: '100%' }}
                         >
                           <div className="p-16 min-h-full min-w-full flex items-center justify-center bg-transparent">
-                            <CstVisualizer node={visualizeMode === 'ast' ? astResult : parseResult} selectedCstNode={selectedCstNode} setSelectedCstNode={setSelectedCstNode} hoveredCstNode={hoveredCstNode} setHoveredCstNode={setHoveredCstNode} visiblePaths={visibleCstPaths} />
+                            <CstVisualizer node={parseResult} selectedCstNode={selectedCstNode} setSelectedCstNode={setSelectedCstNode} hoveredCstNode={hoveredCstNode} setHoveredCstNode={setHoveredCstNode} visiblePaths={visibleCstPaths} />
                           </div>
                         </TransformComponent>
                       </>
@@ -845,8 +788,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                 <CstQueryTab
                   queryText={queryText}
                   setQueryText={setQueryText}
-                  visualizeMode={visualizeMode}
-                  astResult={astResult}
                   parseResult={parseResult}
                   debouncedTestInput={debouncedTestInput}
                   copiedMap={copiedMap}
@@ -863,27 +804,6 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                   debouncedTestInput={debouncedTestInput}
                   parseResult={parseResult}
                   setSelectedCstNode={setSelectedCstNode}
-                />
-              ) : cstViewMode === 'scopes' ? (
-                <CstScopesTab
-                  scopeSearchQuery={scopeSearchQuery}
-                  setScopeSearchQuery={setScopeSearchQuery}
-                  scopeError={scopeError}
-                  scopeChain={scopeChain}
-                  selectedScope={selectedScope}
-                  setSelectedScope={setSelectedScope}
-                  selectedSymbol={selectedSymbol}
-                  setSelectedSymbol={setSelectedSymbol}
-                  setHoveredScope={setHoveredScope}
-                  selectedReference={selectedReference}
-                  setSelectedReference={setSelectedReference}
-                  setHoveredSymbol={setHoveredSymbol}
-                  setHoveredReference={setHoveredReference}
-                  findSymbolById={findSymbolById}
-                  debouncedTestInput={debouncedTestInput}
-                  testInput={testInput}
-                  scrollToNode={scrollToNode}
-                  getLineAndCol={getLineAndCol}
                 />
               ) : (
                 <ParserProfiler 
