@@ -101,17 +101,25 @@ class Program
 
         var sw = new System.Diagnostics.Stopwatch();
         double best = double.MaxValue;
+        long bestAlloc = 0;
         for (int r = 0; r < rounds; r++)
         {
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
             sw.Restart();
             parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
-            best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
+            sw.Stop();
+            if (sw.Elapsed.TotalMilliseconds < best)
+            {
+                best = sw.Elapsed.TotalMilliseconds;
+                bestAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            }
         }
-        Console.WriteLine($"full parse: best {best:F3} ms over {rounds} rounds ({text.Length} chars)");
+        Console.WriteLine($"full parse: best {best:F3} ms over {rounds} rounds ({text.Length} chars), {bestAlloc / 1024.0:F1} KB allocated");
 
         foreach (var mode in new[] { IncrementalMode.PackratMemo, IncrementalMode.Convergence, IncrementalMode.Both })
         {
             double bestInc = double.MaxValue;
+            long bestIncAlloc = 0;
             int converged = 0;
             for (int r = 0; r < Math.Max(3, rounds / 2); r++)
             {
@@ -120,6 +128,7 @@ class Program
                 int pos = text.IndexOf('"') + 1;
                 var current = text;
                 converged = 0;
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
                 sw.Restart();
                 for (int k = 0; k < 20; k++)
                 {
@@ -128,9 +137,14 @@ class Program
                     pos++;
                     if (inc.LastParseConverged) converged++;
                 }
-                bestInc = Math.Min(bestInc, sw.Elapsed.TotalMilliseconds);
+                sw.Stop();
+                if (sw.Elapsed.TotalMilliseconds < bestInc)
+                {
+                    bestInc = sw.Elapsed.TotalMilliseconds;
+                    bestIncAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                }
             }
-            Console.WriteLine($"incremental 20 edits [{mode}]: best {bestInc:F3} ms, converged {converged}/20");
+            Console.WriteLine($"incremental 20 edits [{mode}]: best {bestInc:F3} ms, converged {converged}/20, {bestIncAlloc / 1024.0:F1} KB allocated");
         }
         return 0;
     }

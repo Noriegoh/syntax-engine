@@ -140,6 +140,23 @@ approximate and methodology-dependent.
   vs new 0.54-0.55 ms), i.e. it was tier-up timing in the microbenchmark,
   not code cost. Compare with tiering off when a change looks suspiciously
   slow.
+- **Sampled profile of large_shader.txt** (`dotnet-trace collect --profile
+  dotnet-sampled-thread-time` around `--bench`; `dotnet-trace report topN`):
+  - `SpatialCSTIndex.ApplyEdit` 24% inclusive (plus Array.Copy/Memmove under
+    it): the per-edit memo rebuild dominates incremental edits at 30 KB.
+    Pre-sizing the rebuilt dictionaries cut Both-mode allocations ~8%
+    (16.0 -> 14.7 MB per 20 edits); time stayed within noise.
+  - `ParserExtensions.TryRecover` ~2.4% exclusive even on valid input
+    (speculative branches run the recovery scan).
+  - `ParseRenderStateCore` 22% inclusive - a 16-way choice in a loop; the
+    cost is spread over its alternatives, not in its own frame.
+  - Trivia is ~11% (`ParseLeadingTrivaCore` 5.4%, `ParseTrailingTrivaCore` 6%).
+  - `DestroyScout.Finalize` showed 18.8% - finalizer/loader work, not parse
+    work; treat it as noise when reading topN reports.
+- **`--bench` also reports allocated bytes** (deterministic, unlike time):
+  full parse of large_shader.txt allocates ~2.4 MB; a Both-mode edit
+  allocates ~0.7 MB (mostly the memo rebuild's shifted ParseResult/CSTNode
+  copies).
 
 ## Porting checklist for a new target
 

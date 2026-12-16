@@ -1042,7 +1042,7 @@ namespace __NAMESPACE_NAME__
         }
         public void EvictTainted()
         {
-            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
+            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>(NodesByOffset.Count);
             int nextTotalNodes = 0;
             foreach (var kvp in NodesByOffset)
             {
@@ -1056,7 +1056,7 @@ namespace __NAMESPACE_NAME__
                     }
                     if (!nextNodesByOffset.TryGetValue(kvp.Key, out var rMap))
                     {
-                        rMap = new Dictionary<int, CSTNode>();
+                        rMap = new Dictionary<int, CSTNode>(kvp.Value.Count);
                         nextNodesByOffset[kvp.Key] = rMap;
                     }
                     rMap[ruleKvp.Key] = node;
@@ -1068,7 +1068,10 @@ namespace __NAMESPACE_NAME__
         }
         public void ApplyEdit(int editOffset, int removedLength, int delta)
         {
-            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>();
+            // Pre-sized like the source index: without capacities the dictionaries
+            // rehash repeatedly per edit, which the sampled profile showed as a
+            // top cost (Array.Copy/Buffer.Memmove under ApplyEdit).
+            var nextNodesByOffset = new Dictionary<int, Dictionary<int, CSTNode>>(NodesByOffset.Count);
             int nextTotalNodes = 0;
             var discarded = new List<CSTNode>();
             foreach (var kvp in NodesByOffset)
@@ -1089,7 +1092,7 @@ namespace __NAMESPACE_NAME__
                         }
                         if (!nextNodesByOffset.TryGetValue(node.Start, out var rMap))
                         {
-                            rMap = new Dictionary<int, CSTNode>();
+                            rMap = new Dictionary<int, CSTNode>(kvp.Value.Count);
                             nextNodesByOffset[node.Start] = rMap;
                         }
                         rMap[ruleId] = node;
@@ -1131,7 +1134,7 @@ namespace __NAMESPACE_NAME__
                         };
                         if (!nextNodesByOffset.TryGetValue(newStart, out var rMap))
                         {
-                            rMap = new Dictionary<int, CSTNode>();
+                            rMap = new Dictionary<int, CSTNode>(kvp.Value.Count);
                             nextNodesByOffset[newStart] = rMap;
                         }
                         rMap[ruleId] = shiftedNode;
