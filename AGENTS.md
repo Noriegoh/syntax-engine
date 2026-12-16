@@ -37,6 +37,30 @@ editors and AI agents.
   ancestor candidates re-parses the same failing region with the same failure;
   each attempt costs roughly a full parse (measured: 1,864 re-parses / 711ms
   for one edit before this was fixed).
+- **Batched edit offsets are in sequence coordinates.** The workbench queues
+  keystrokes until the debounce fires and sends them together; each offset is
+  relative to the document after the preceding edits. Map them back to the
+  previous text's coordinates before selecting a convergence candidate (or
+  every check after the first edit compares against the wrong span and the
+  batch falls back to a full parse). Candidate selection is tree-based for
+  every memo mode; the memo's `lastDiscardedNodes` only holds the last edit's
+  discards. The C# `IncrementalParser` exposes the same batch overload
+  (`Parse(parser, newText, IReadOnlyList<TextEdit>)`); the single-edit overload
+  delegates to it.
+- **A failed convergence candidate must not poison the memo.** The TS engine
+  re-parses candidates through `TransactionalMemo` and commits only on success
+  (a memo key is `(ruleId, offset)` with no context, so a context-dependent
+  partial result would be reused by the fallback). The C# runtime has no
+  transactional memo, so it parses the candidate into a throwaway
+  `SpatialCSTIndex` instead. Observed before the fix: a candidate parse cached
+  a truncated root result that made the fallback full parse stop early.
+- **Text embedded in error messages is a memo dependency.** The
+  `got '<snippet>'` part of a recovery message reads the document, so the
+  result's `dependencyLimit` must cover the end of that snippet
+  (`unexpectedTokenDependencyEnd`). Otherwise a memoized error survives an
+  edit inside the snippet and keeps quoting stale text, and the incremental
+  tree no longer matches a fresh parse. `csharp-core.txt` mirrors this in
+  `TryRecover` by folding the snippet end into `localMaxOffset`.
 - **Incremental results must match a fresh parse.** After an edit, compare the
   incremental tree against a full parse (`IncrementalMode.None`): shape,
   offsets and `error_node` text must be identical. `fuzz_incremental.ts`

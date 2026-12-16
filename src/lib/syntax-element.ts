@@ -58,6 +58,20 @@ function getUnexpectedToken(text: string, offset: number, recoveredOffset?: numb
   return slice.split(/\s+/)[0] || "EOF";
 }
 
+// End of the text region getUnexpectedToken reads: the message embeds this
+// text, so a cached result carrying it must declare the dependency or an edit
+// inside the quoted snippet leaves a stale message behind.
+function unexpectedTokenDependencyEnd(text: string, offset: number, recoveredOffset?: number): number {
+  if (recoveredOffset !== undefined && recoveredOffset > offset) {
+    return recoveredOffset;
+  }
+  const rest = text.slice(offset);
+  const leading = rest.length - rest.trimStart().length;
+  const trimmed = rest.trimStart();
+  const firstSpace = trimmed.search(/\s/);
+  return offset + leading + (firstSpace === -1 ? trimmed.length : firstSpace);
+}
+
 // ==========================================
 // SECTION 1: GLOBAL TYPE & INTERFACE DEFINITIONS
 // ==========================================
@@ -2395,6 +2409,7 @@ export class SyntaxElement {
               )) as string[];
               if (uniqueDescriptions.length > 0) {
                 const unexpected = getUnexpectedToken(text, currentOffset, matchedOffset);
+                localMaxOffset = Math.max(localMaxOffset, unexpectedTokenDependencyEnd(text, currentOffset, matchedOffset));
 
                 if (uniqueDescriptions.length > 1) {
                   refinedErrorMsg = `Expected one of: ${uniqueDescriptions.join(', ')}, got '${unexpected}'`;

@@ -144,9 +144,18 @@ function main(): number {
       let detail = '';
 
       for (let step = 0; step < STEPS; step++) {
-        const edit = makeEdit(text, rng);
-        text = applyEdit(text, edit);
-        incrementalRes = parser.parse(root, text, mkCtx(), [edit]);
+        // Batch a few edits into one parse call, the way the workbench does when
+        // keystrokes arrive within one debounce window. Edit offsets are in the
+        // coordinates of the document after the preceding edits, as CodeMirror
+        // reports them.
+        const batchSize = 1 + Math.floor(rng() * 3);
+        const batched: { editOffset: number; removedLength: number; insertedText: string }[] = [];
+        for (let b = 0; b < batchSize; b++) {
+          const edit = makeEdit(text, rng);
+          text = applyEdit(text, edit);
+          batched.push(edit);
+        }
+        incrementalRes = parser.parse(root, text, mkCtx(), batched);
         const freshRes = new IncrementalParser(new ParserOptions(IncrementalMode.None)).parse(root, text, mkCtx(), []);
         const diff = firstDiff(resultFingerprint(incrementalRes), resultFingerprint(freshRes), 'result');
         if (diff) {

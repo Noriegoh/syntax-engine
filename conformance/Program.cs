@@ -166,8 +166,102 @@ class Program
                 if (modeFailures == 0) Console.WriteLine($"ok   {Path.GetFileName(file)} [{mode}] {step} edits");
             }
         }
+
+        // Batched pass: the same edit scripts, but several edits per parse call -
+        // the way the workbench sends queued keystrokes after its debounce.
+        foreach (var file in Directory.GetFiles(inputsDir, "*.txt").OrderBy(f => f))
+        {
+            var text = Normalize(File.ReadAllText(file));
+            foreach (var mode in modes)
+            {
+                var runner = new ShaderBodyParser();
+                var parser = new IncrementalParser { Mode = mode };
+                var current = text;
+                parser.Parse(runner, current);
+
+                int batches = 0;
+                int modeFailures = 0;
+                int groupSize = 1;
+                var batch = new List<TextEdit>();
+                void Flush()
+                {
+                    var inc = parser.Parse(runner, new StringTextDocument(current), batch);
+                    var fresh = new IncrementalParser { Mode = IncrementalMode.None }.Parse(runner, current);
+                    var incDump = DumpResult(inc, includeMessages: true);
+                    var freshDump = DumpResult(fresh, includeMessages: true);
+                    if (incDump != freshDump)
+                    {
+                        modeFailures++;
+                        failures++;
+                        Console.WriteLine($"FAIL {Path.GetFileName(file)} [{mode}] batch {batches} ({batch.Count} edits)");
+                        Console.WriteLine($"  incremental: {Truncate(incDump)}");
+                        Console.WriteLine($"  fresh:       {Truncate(freshDump)}");
+                    }
+                    batch.Clear();
+                    groupSize = groupSize % 3 + 1;
+                    batches++;
+                }
+
+                foreach (var (offset, removed, inserted) in Edits(text))
+                {
+                    if (offset > current.Length || offset + removed > current.Length) continue;
+                    current = current.Substring(0, offset) + inserted + current.Substring(offset + removed);
+                    batch.Add(new TextEdit(offset, removed, inserted.Length));
+                    if (batch.Count == groupSize) Flush();
+                }
+                if (batch.Count > 0) Flush();
+                if (modeFailures == 0) Console.WriteLine($"ok   {Path.GetFileName(file)} [{mode}] {batches} batched edits");
+            }
+        }
+
+        failures += BatchConvergenceCheck();
         Console.WriteLine(failures == 0 ? "selfcheck: all modes match fresh parses" : $"selfcheck: {failures} mismatch(es)");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>Typing into a string literal must converge even when the
+    /// keystrokes are queued into one batched parse call.</summary>
+    static int BatchConvergenceCheck()
+    {
+        var text = "Shader \"S\" {\n    SubShader {\n        Tags { \"RenderType\"=\"Opaque\" \"Queue\"=\"Geometry\" }\n        Pass { Cull Back }\n    }\n}";
+        var runner = new ShaderBodyParser();
+        int failures = 0;
+        foreach (var mode in new[] { IncrementalMode.Convergence, IncrementalMode.Both })
+        {
+            var parser = new IncrementalParser { Mode = mode };
+            var first = parser.Parse(runner, text);
+            if (first == null || first.Error != null || !first.Success)
+            {
+                Console.WriteLine($"FAIL batched convergence [{mode}]: initial text does not parse cleanly");
+                failures++;
+                continue;
+            }
+
+            int pos = text.IndexOf("\"Queue\"=\"") + "\"Queue\"=\"".Length + "Geometry".Length;
+            var batch = new List<TextEdit>();
+            var current = text;
+            for (int k = 0; k < 3; k++)
+            {
+                batch.Add(new TextEdit(pos, 0, 1));
+                current = current.Substring(0, pos) + "x" + current.Substring(pos);
+                pos++;
+            }
+
+            var inc = parser.Parse(runner, new StringTextDocument(current), batch);
+            bool converged = parser.LastParseConverged;
+            var fresh = new IncrementalParser { Mode = IncrementalMode.None }.Parse(runner, current);
+            bool same = DumpResult(inc, includeMessages: true) == DumpResult(fresh, includeMessages: true);
+            if (!converged || !same)
+            {
+                Console.WriteLine($"FAIL batched convergence [{mode}]: converged={converged}, matches fresh={same}");
+                failures++;
+            }
+            else
+            {
+                Console.WriteLine($"ok   batched convergence [{mode}]: 3 queued keystrokes converged");
+            }
+        }
+        return failures;
     }
 
     static string Truncate(string s, int max = 300) => s.Length <= max ? s : s.Substring(0, max) + "...";

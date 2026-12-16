@@ -280,15 +280,6 @@ export class SpatialCSTIndex extends Map<string, ParseResult> {
   }
 }
 
-function getElementById(id: number): SyntaxElement | undefined {
-  for (const el of SyntaxElement.registry.values()) {
-    if (el.id === id) {
-      return el;
-    }
-  }
-  return undefined;
-}
-
 function getElementByName(name: string): SyntaxElement | undefined {
   for (const el of SyntaxElement.registry.values()) {
     if (el.name === name) {
@@ -578,21 +569,41 @@ export class IncrementalParser {
       invalidEnd = Math.max(invalidEnd, this.memo.lastInvalidatedEnd);
     };
 
+    // Span of the changed text in the previous text's coordinates. Edit offsets
+    // are expressed against the document as it was after the preceding edits, so
+    // each one maps back by subtracting their accumulated delta. Taking the raw
+    // min/max instead mixes coordinate spaces and overshoots the changed region,
+    // which made batched keystrokes miss the node they could re-parse.
+    let editStart = 0;
+    let editEnd = 0;
+    let delta = 0;
     if (edits && edits.length > 0) {
+      let prefixDelta = 0;
+      editStart = Infinity;
+      editEnd = -1;
+      for (const edit of edits) {
+        const oldOffset = edit.editOffset - prefixDelta;
+        editStart = Math.min(editStart, oldOffset);
+        editEnd = Math.max(editEnd, oldOffset + edit.removedLength);
+        prefixDelta += edit.insertedText.length - edit.removedLength;
+      }
+      delta = prefixDelta;
+
       // Eagerly apply the precise event-driven edits
       for (const edit of edits) {
-        const delta = edit.insertedText.length - edit.removedLength;
-        this.memo.applyEdit(edit.editOffset, edit.removedLength, delta);
+        this.memo.applyEdit(edit.editOffset, edit.removedLength, edit.insertedText.length - edit.removedLength);
         recordInvalidation();
       }
     } else {
       // Fallback: calculate the diff
-      const { editOffset, removedLength, insertedText } = findDiff(this.lastText, newText);
-      const delta = insertedText.length - removedLength;
+      const diff = findDiff(this.lastText, newText);
+      editStart = diff.editOffset;
+      editEnd = diff.editOffset + diff.removedLength;
+      delta = diff.insertedText.length - diff.removedLength;
 
       // Shift/invalidate the spatial CST index
-      if (removedLength > 0 || insertedText.length > 0) {
-        this.memo.applyEdit(editOffset, removedLength, delta);
+      if (diff.removedLength > 0 || diff.insertedText.length > 0) {
+        this.memo.applyEdit(diff.editOffset, diff.removedLength, delta);
         recordInvalidation();
       }
     }
@@ -607,9 +618,6 @@ export class IncrementalParser {
     // tail, so evict only tainted (error/recovered) memo entries while preserving valid
     // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
     if (this.failedParseEnd >= 0) {
-      const editStart = edits && edits.length > 0
-        ? Math.min(...edits.map(e => e.editOffset))
-        : findDiff(this.lastText, newText).editOffset;
       if (editStart <= this.failedParseEnd) {
         this.memo.evictTainted();
       }
@@ -626,50 +634,13 @@ export class IncrementalParser {
       (!this.lastResult.recoveredErrors || this.lastResult.recoveredErrors.length === 0) &&
       this.lastResult.newOffset === this.lastText.length;
     if (performConvergenceCheck && lastParseComplete && this.lastResult && this.lastResult.ast) {
-      // Span of the changed text. A patch is only sound when the re-parsed node
-      // fully contains it: otherwise the untouched suffix starts inside (or right
-      // at) changed text and its old tree cannot be trusted.
-      let editStart = 0;
-      let editEnd = 0;
-      let delta = 0;
-      if (edits && edits.length > 0) {
-        editStart = Math.min(...edits.map(e => e.editOffset));
-        editEnd = Math.max(...edits.map(e => e.editOffset + e.removedLength));
-        delta = edits.reduce((acc, e) => acc + e.insertedText.length - e.removedLength, 0);
-      } else {
-        const diff = findDiff(this.lastText, newText);
-        editStart = diff.editOffset;
-        editEnd = diff.editOffset + diff.removedLength;
-        delta = diff.insertedText.length - diff.removedLength;
-      }
-
-      // Both keeps the memo across edits, so the invalidated nodes are known there.
-      // Convergence clears its memo after every parse, so it derives the candidate
-      // from the previous parse tree instead.
-      let candidate: { element: SyntaxElement; start: number; end: number } | null = null;
-      if (this.options.mode === IncrementalMode.Both) {
-        const candidates = this.memo.lastDiscardedNodes.filter(node => {
-          // Zero-width nodes are ambiguous replacement targets.
-          if (node.start === node.end) return false;
-          const el = getElementById(node.ruleId);
-          if (!el) return false;
-          return node.start <= editStart && node.end >= editEnd;
-        });
-
-        // Sort candidates: deepest first (smallest width)
-        candidates.sort((a, b) => (a.end - a.start) - (b.end - b.start));
-
-        // Only the deepest (smallest) candidate is worth re-parsing: if it does not
-        // converge, every larger candidate re-parses the same region with the same
-        // failure, which costs more than the fallback full parse below.
-        const candidateNode = candidates[0];
-        if (candidateNode) {
-          candidate = { element: getElementById(candidateNode.ruleId)!, start: candidateNode.start, end: candidateNode.end };
-        }
-      } else {
-        const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
-        candidate = findTreeCandidate(oldRoot, editStart, editEnd);
-      }
+      // The previous tree is the source of truth for what can be re-parsed:
+      // derive the deepest node that fully contains the changed span (editStart
+      // and editEnd are in the previous text's coordinates). The memo's
+      // discarded nodes describe the same region, but applyEdit only keeps the
+      // last edit's discards, so a batch of edits lost the candidate entirely.
+      const oldRoot = (this.lastResult.ast as any).green || this.lastResult.ast;
+      const candidate = findTreeCandidate(oldRoot, editStart, editEnd);
 
       if (candidate) {
         const { element: candidateElement, start: candidateStart, end: candidateEnd } = candidate;

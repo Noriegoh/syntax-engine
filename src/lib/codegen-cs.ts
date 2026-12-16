@@ -2093,6 +2093,7 @@ ${ruleBlocks}
     const elName = sanitize(el.name);
     return `                case RuleIdSpace.ElementCaseBase + ${el.id}: return Parse${elName}(text, offset, memo, ctx);`;
   });
+  const elementRuleIdsMapping = elements.map(el => `            { NodeType.${sanitize(el.name)}, ${el.id} }`).join(",\n");
   const seenRuleCaseIds = new Set<number>();
   for (const rule of rules) {
     if (seenRuleCaseIds.has(rule.id)) continue;
@@ -2371,10 +2372,26 @@ ${ruleIsLoopList}
 ${ruleExpectationsMapping}
         };
 
+        // NodeType (the element's stable identity in a green node) to element id.
+        // GreenNode.RuleId cannot be used for this: the node cache key omits it.
+        private static readonly Dictionary<NodeType, int> ElementRuleIds = new Dictionary<NodeType, int>
+        {
+${elementRuleIdsMapping}
+        };
+
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
         Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
+        bool IParserRunner.TryGetElementRuleId(object typeObject, out int elementId)
+        {
+            if (typeObject is NodeType type && ElementRuleIds.TryGetValue(type, out elementId))
+            {
+                return true;
+            }
+            elementId = -1;
+            return false;
+        }
 
         public static NodeType GetNodeType(GreenNode node)
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
@@ -2412,5 +2429,5 @@ ${parserMethods}
     }
     ruleTokenNamesInit = uniqueTokenNames.map(r => `            { ${r.ruleId}, "${r.tokenName}" }`).join(",\n");
   }
-  return parserCode.replace('__RULE_TOKEN_NAMES_INIT__', ruleTokenNamesInit);
+  return parserCode.replace('__RULE_TOKEN_NAMES_INIT__', ruleTokenNamesInit).replace('__ELEMENT_RULE_IDS__', elementRuleIdsMapping);
 }

@@ -586,9 +586,11 @@ namespace SyntaxEngine.Core
                 }
 
                 string unexpected;
+                int messageDependencyEnd;
                 if (recoveredOffset > failStartOffset)
                 {
                     unexpected = text.GetText(failStartOffset, len).ToString().Trim();
+                    messageDependencyEnd = recoveredOffset;
                 }
                 else
                 {
@@ -599,7 +601,12 @@ namespace SyntaxEngine.Core
                     int tokenStart = scan;
                     while (scan < text.Length && !char.IsWhiteSpace(text[scan])) scan++;
                     unexpected = scan > tokenStart ? text.GetText(tokenStart, scan - tokenStart).ToString() : "EOF";
+                    messageDependencyEnd = scan;
                 }
+                // The message embeds this text, so the cached result must declare the
+                // dependency: an edit inside the quoted snippet would otherwise leave a
+                // stale message in a memoized error.
+                localMaxOffset = Math.Max(localMaxOffset, messageDependencyEnd);
 
                 string refinedErrorMsg = errorMsg;
                 if (msgDescriptions.Count > 1)
@@ -984,7 +991,7 @@ namespace SyntaxEngine.Core
         public Dictionary<int, Dictionary<int, CSTNode>> NodesByOffset { get; set; } = new Dictionary<int, Dictionary<int, CSTNode>>();
         public int TotalNodes { get; set; } = 0;
         public List<CSTNode> LastDiscardedNodes { get; set; } = new List<CSTNode>();
-        public bool Has(int ruleId, int offset)
+        public virtual bool Has(int ruleId, int offset)
         {
             if (NodesByOffset.TryGetValue(offset, out var ruleMap))
             {
@@ -992,7 +999,7 @@ namespace SyntaxEngine.Core
             }
             return false;
         }
-        public ParseResult Get(int ruleId, int offset)
+        public virtual ParseResult Get(int ruleId, int offset)
         {
             if (NodesByOffset.TryGetValue(offset, out var ruleMap))
             {
@@ -1003,7 +1010,7 @@ namespace SyntaxEngine.Core
             }
             return null;
         }
-        public bool TryGet(int ruleId, int offset, out ParseResult cached)
+        public virtual bool TryGet(int ruleId, int offset, out ParseResult cached)
         {
             if(NodesByOffset.TryGetValue(offset, out var ruleMap))
             {
@@ -1148,6 +1155,43 @@ namespace SyntaxEngine.Core
             LastDiscardedNodes = discarded;
         }
     }
+
+    /// <summary>Write-buffering view over a SpatialCSTIndex: reads fall through
+    /// to the parent, writes stay local until Commit. Mirrors the TS
+    /// TransactionalMemo so a failed convergence candidate cannot poison the
+    /// memo shared with the fallback parse.</summary>
+    public class TransactionalCSTIndex : SpatialCSTIndex
+    {
+        private readonly SpatialCSTIndex _parent;
+
+        public TransactionalCSTIndex(SpatialCSTIndex parent)
+        {
+            _parent = parent;
+        }
+
+        public override bool Has(int ruleId, int offset)
+            => base.Has(ruleId, offset) || _parent.Has(ruleId, offset);
+
+        public override ParseResult Get(int ruleId, int offset)
+            => base.Get(ruleId, offset) ?? _parent.Get(ruleId, offset);
+
+        public override bool TryGet(int ruleId, int offset, out ParseResult cached)
+        {
+            if (base.TryGet(ruleId, offset, out cached)) return true;
+            return _parent.TryGet(ruleId, offset, out cached);
+        }
+
+        public void Commit()
+        {
+            foreach (var kvp in NodesByOffset)
+            {
+                foreach (var ruleKvp in kvp.Value)
+                {
+                    _parent.Set(ruleKvp.Key, kvp.Key, ruleKvp.Value.Result);
+                }
+            }
+        }
+    }
     public enum IncrementalMode
     {
         None = 0,
@@ -1182,12 +1226,34 @@ namespace SyntaxEngine.Core
     {
         public const int ElementCaseBase = 1000000;
     }
+
+    /// <summary>One text change in sequence coordinates: each offset is relative
+    /// to the document as it was after the preceding edits of the same batch.</summary>
+    public readonly struct TextEdit
+    {
+        public int EditOffset { get; }
+        public int RemovedLength { get; }
+        public int InsertedLength { get; }
+        public int Delta => InsertedLength - RemovedLength;
+
+        public TextEdit(int editOffset, int removedLength, int insertedLength)
+        {
+            EditOffset = editOffset;
+            RemovedLength = removedLength;
+            InsertedLength = insertedLength;
+        }
+    }
+
     public interface IParserRunner
     {
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
         Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations { get; }
+        /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
+        /// element id it was produced by. GreenNode.RuleId is not identity -
+        /// the node cache omits it - so candidate selection must use the type.</summary>
+        bool TryGetElementRuleId(object typeObject, out int elementId);
         
         ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
         ParseResult ParseRule(int ruleId, ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
@@ -1235,6 +1301,12 @@ namespace SyntaxEngine.Core
         }
 
         public ParseResult Parse(IParserRunner parser, ITextDocument newText, int editOffset, int removedLength, int insertedLength)
+            => Parse(parser, newText, new[] { new TextEdit(editOffset, removedLength, insertedLength) });
+
+        /// <summary>Parse a batch of edits applied since the previous parse. Edit
+        /// offsets are in sequence coordinates: each is relative to the document
+        /// after the preceding edits.</summary>
+        public ParseResult Parse(IParserRunner parser, ITextDocument newText, IReadOnlyList<TextEdit> edits)
         {
             LastParseConverged = false;
 
@@ -1266,22 +1338,54 @@ namespace SyntaxEngine.Core
                 return _lastResult;
             }
             
-            // Capture completeness before ApplyEdit updates _lastText.
+            // Capture completeness before the edits update the memo state.
             bool lastParseComplete = _lastResult != null &&
                 _lastResult.Success &&
                 _lastResult.Error == null &&
                 (_lastResult.RecoveredErrors == null || _lastResult.RecoveredErrors.Count == 0) &&
                 _lastResult.NewOffset == _lastText.Length;
 
-            ApplyEdit(editOffset, removedLength, insertedLength, newText);
-            int delta = insertedLength - removedLength;
+            // Span of the changed text in the previous text's coordinates. Edit
+            // offsets are relative to the document after the preceding edits, so
+            // each one maps back by subtracting their accumulated delta. Taking
+            // the raw min/max instead mixes coordinate spaces and overshoots the
+            // changed region, which made batched keystrokes miss the node they
+            // could re-parse.
+            int editStart = 0;
+            int editEnd = 0;
+            int delta = 0;
+            if (edits != null && edits.Count > 0)
+            {
+                int prefixDelta = 0;
+                editStart = int.MaxValue;
+                editEnd = -1;
+                foreach (var edit in edits)
+                {
+                    int oldOffset = edit.EditOffset - prefixDelta;
+                    editStart = Math.Min(editStart, oldOffset);
+                    editEnd = Math.Max(editEnd, oldOffset + edit.RemovedLength);
+                    prefixDelta += edit.Delta;
+                }
+                delta = prefixDelta;
+
+                // Apply every edit to the memo in sequence order. The public
+                // ApplyEdit overload also replaces _lastText, which the
+                // convergence check below still needs, so it is not used here.
+                foreach (var edit in edits)
+                {
+                    if (edit.RemovedLength > 0 || edit.InsertedLength > 0)
+                    {
+                        _memo.ApplyEdit(edit.EditOffset, edit.RemovedLength, edit.Delta);
+                    }
+                }
+            }
 
             // Entries in the failed tail (or produced via recovery/failure) can under-report
             // DependencyLimit or encode context-dependent truncation, and survive edits that
             // do not overlap them. An edit at or before the failure point can repair that
             // tail, so evict only tainted (error/recovered) memo entries while preserving valid
             // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
-            if (_failedParseEnd >= 0 && editOffset <= _failedParseEnd)
+            if (_failedParseEnd >= 0 && editStart <= _failedParseEnd)
             {
                 _memo.EvictTainted();
             }
@@ -1290,77 +1394,64 @@ namespace SyntaxEngine.Core
             bool performConvergenceCheck = Mode == IncrementalMode.Convergence || Mode == IncrementalMode.Both;
             // Only converge from a complete previous parse: a partial/error tree
             // has no trustworthy suffix to keep.
-            if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete)
+            // The previous tree is the source of truth for what can be re-parsed:
+            // FindTreeCandidate picks the deepest node containing the whole changed
+            // span. The memo's LastDiscardedNodes describe the same region, but
+            // only the last edit's discards survive ApplyEdit, so a batch of edits
+            // would lose the candidate entirely.
+            if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete &&
+                FindTreeCandidate(parser, _lastResult.Node, editStart, editEnd, out int candidateElementId, out int candidateStart, out int candidateEnd))
             {
-                var candidates = new List<CSTNode>();
-                foreach (var node in _memo.LastDiscardedNodes)
+                var candidateCtx = new ParserContext();
+                // Reads fall through to the persistent memo while writes stay
+                // local: a failed candidate must not poison the fallback full
+                // parse below (context-dependent truncation, mixed coordinates),
+                // so the buffer is committed only once the patch is accepted.
+                var candidateMemo = new TransactionalCSTIndex(_memo);
+                var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateElementId, newText, candidateStart, candidateMemo, candidateCtx);
+                // A zero-width result is rejected: it can shrink trivia to
+                // nothing without re-checking the token boundary it was
+                // attached to (removing the space in "ZWrite On" made
+                // "ZWriteOn" parse cleanly).
+                if (result != null && result.Success && result.Error == null && (result.RecoveredErrors == null || result.RecoveredErrors.Count == 0) && result.NewOffset > candidateStart &&
+                    result.NewOffset == candidateEnd + delta)
                 {
-                    // Zero-width nodes are ambiguous targets.
-                    if (node.Start == node.End) continue;
-                    // The node must fully contain the edited span: a node ending at
-                    // the edit offset could converge while the untouched suffix
-                    // starts in changed text.
-                    if (node.Start <= editOffset && node.End >= editOffset + removedLength)
-                    {
-                        candidates.Add(node);
-                    }
-                }
+                    var oldRoot = _lastResult.Node;
+                    var replacedRoot = ReplaceInGreenTree(
+                        oldRoot,
+                        0,
+                        candidateStart,
+                        candidateEnd - candidateStart,
+                        result.Node?.TypeObject,
+                        result.Node,
+                        out bool matched,
+                        out int widthDelta
+                    );
 
-                if (candidates.Count > 0)
-                {
-                    candidates.Sort((a, b) => (a.End - a.Start).CompareTo(b.End - b.Start));
-
-                    // Only the deepest (smallest) candidate is worth re-parsing: if it does not
-                    // converge, every larger candidate re-parses the same region with the same
-                    // failure, which costs more than the fallback full parse below.
-                    var candidateNode = candidates[0];
-                    var candidateCtx = new ParserContext();
-                    var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateNode.RuleId, newText, candidateNode.Start, _memo, candidateCtx);
-                    // A zero-width result is rejected: it can shrink trivia to
-                    // nothing without re-checking the token boundary it was
-                    // attached to (removing the space in "ZWrite On" made
-                    // "ZWriteOn" parse cleanly).
-                    if (result != null && result.Success && result.Error == null && (result.RecoveredErrors == null || result.RecoveredErrors.Count == 0) && result.NewOffset > candidateNode.Start)
+                    if (matched && replacedRoot != null)
                     {
-                        if (result.NewOffset == candidateNode.End + delta)
+                        candidateMemo.Commit();
+                        var finalResult = new ParseResult
                         {
-                            var oldRoot = _lastResult.Node;
-                            var replacedRoot = ReplaceInGreenTree(
-                                oldRoot,
-                                0,
-                                candidateNode.Start,
-                                candidateNode.End - candidateNode.Start,
-                                result.Node?.TypeObject,
-                                result.Node,
-                                out bool matched,
-                                out int widthDelta
-                            );
-
-                            if (matched && replacedRoot != null)
+                            Success = _lastResult.Success,
+                            NewOffset = _lastResult.NewOffset + delta,
+                            DependencyLimit = _lastResult.DependencyLimit + delta,
+                            Error = _lastResult.Error,
+                            RuleId = _lastResult.RuleId,
+                            Node = replacedRoot,
+                            RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
                             {
-                                var finalResult = new ParseResult
-                                {
-                                    Success = _lastResult.Success,
-                                    NewOffset = _lastResult.NewOffset + delta,
-                                    DependencyLimit = _lastResult.DependencyLimit + delta,
-                                    Error = _lastResult.Error,
-                                    RuleId = _lastResult.RuleId,
-                                    Node = replacedRoot,
-                                    RecoveredErrors = _lastResult.RecoveredErrors?.Select(err => new ParseError
-                                    {
-                                        Message = err.Message,
-                                        Offset = err.Offset + delta
-                                    }).ToList() ?? new List<ParseError>()
-                                };
+                                Message = err.Message,
+                                Offset = err.Offset + delta
+                            }).ToList() ?? new List<ParseError>()
+                        };
 
-                                _lastText = newText;
-                                _lastResult = finalResult;
-                                _failedParseEnd = -1;
-                                LastParseConverged = true;
-                                if (Mode == IncrementalMode.Convergence) _memo.Clear();
-                                return finalResult;
-                            }
-                        }
+                        _lastText = newText;
+                        _lastResult = finalResult;
+                        _failedParseEnd = -1;
+                        LastParseConverged = true;
+                        if (Mode == IncrementalMode.Convergence) _memo.Clear();
+                        return finalResult;
                     }
                 }
             }
@@ -1394,6 +1485,66 @@ namespace SyntaxEngine.Core
             var nextRes = parser.Parse(_lastText, 0, _memo, ctx);
             _lastResult = nextRes;
             return _lastResult;
+        }
+        /// <summary>Deepest tree node that fully contains the changed span and maps
+        /// to an element. Mirrors the TS findTreeCandidate: walk down by the edit
+        /// start, then return the deepest non-zero-width ancestor containing the
+        /// whole span. GreenNode.RuleId is not identity (the node cache omits it),
+        /// so the element is resolved through the node type instead.</summary>
+        private static bool FindTreeCandidate(IParserRunner parser, GreenNode root, int editStart, int editEnd, out int elementId, out int start, out int end)
+        {
+            elementId = -1;
+            start = 0;
+            end = 0;
+            var path = new List<KeyValuePair<GreenNode, int>>();
+            GreenNode current = root;
+            int currentOffset = 0;
+
+            while (current != null && editStart >= currentOffset && editStart <= currentOffset + current.Width)
+            {
+                path.Add(new KeyValuePair<GreenNode, int>(current, currentOffset));
+                GreenNode next = null;
+                int nextOffset = currentOffset;
+                if (current.Value is List<GreenNode> children)
+                {
+                    int childOffset = currentOffset;
+                    foreach (var child in children)
+                    {
+                        if (child == null) continue;
+                        if (editStart >= childOffset && editStart <= childOffset + child.Width)
+                        {
+                            next = child;
+                            nextOffset = childOffset;
+                            break;
+                        }
+                        childOffset += child.Width;
+                    }
+                }
+                else if (current.Value is GreenNode childNode)
+                {
+                    next = childNode;
+                }
+                current = next;
+                currentOffset = nextOffset;
+            }
+
+            for (int i = path.Count - 1; i >= 0; i--)
+            {
+                var node = path[i].Key;
+                int nodeStart = path[i].Value;
+                // Zero-width nodes are ambiguous replacement targets.
+                if (node.Width <= 0) continue;
+                // The node must fully contain the changed span, or the untouched
+                // suffix would start inside changed text.
+                if (nodeStart > editStart || nodeStart + node.Width < editEnd) continue;
+                if (parser.TryGetElementRuleId(node.TypeObject, out elementId))
+                {
+                    start = nodeStart;
+                    end = nodeStart + node.Width;
+                    return true;
+                }
+            }
+            return false;
         }
         private static GreenNode ReplaceInGreenTree(
             GreenNode node,
@@ -4033,10 +4184,97 @@ public enum NodeType
             { 446, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } }
         };
 
+        // NodeType (the element's stable identity in a green node) to element id.
+        // GreenNode.RuleId cannot be used for this: the node cache key omits it.
+        private static readonly Dictionary<NodeType, int> ElementRuleIds = new Dictionary<NodeType, int>
+        {
+            { NodeType.ShaderBody, 72 },
+            { NodeType.LeadingTriva, 1 },
+            { NodeType.TrailingTriva, 2 },
+            { NodeType.String, 3 },
+            { NodeType.PropertiesBlock, 68 },
+            { NodeType.Property, 67 },
+            { NodeType.Attribute, 63 },
+            { NodeType.AttributeArgs, 64 },
+            { NodeType.RangeType, 65 },
+            { NodeType.VectorLiteral, 4 },
+            { NodeType.TextureDefault, 66 },
+            { NodeType.SubShaderBlock, 62 },
+            { NodeType.PassBlock, 59 },
+            { NodeType.TagsBlock, 55 },
+            { NodeType.TagEntry, 54 },
+            { NodeType.NameDecl, 58 },
+            { NodeType.LODDecl, 53 },
+            { NodeType.RenderState, 52 },
+            { NodeType.BlendCommand, 7 },
+            { NodeType.BlendArgs, 8 },
+            { NodeType.BlendFactor, 6 },
+            { NodeType.PropertyReference, 5 },
+            { NodeType.BlendAlpha, 9 },
+            { NodeType.BlendOpCommand, 11 },
+            { NodeType.BlendOperation, 10 },
+            { NodeType.BlendOpAlpha, 12 },
+            { NodeType.ZWriteCommand, 14 },
+            { NodeType.OneOffValue, 13 },
+            { NodeType.ZTestCommand, 16 },
+            { NodeType.CompareFunction, 15 },
+            { NodeType.ZClipCommand, 17 },
+            { NodeType.CullCommand, 18 },
+            { NodeType.OffsetCommand, 19 },
+            { NodeType.ColorMaskCommand, 20 },
+            { NodeType.AlphaToMaskCommand, 21 },
+            { NodeType.StencilBlock, 39 },
+            { NodeType.StencilCompBack, 31 },
+            { NodeType.StencilPassBack, 32 },
+            { NodeType.StencilOpValue, 23 },
+            { NodeType.StencilFailBack, 33 },
+            { NodeType.StencilZFailBack, 34 },
+            { NodeType.StencilCompFront, 35 },
+            { NodeType.StencilPassFront, 36 },
+            { NodeType.StencilFailFront, 37 },
+            { NodeType.StencilZFailFront, 38 },
+            { NodeType.StencilRef, 24 },
+            { NodeType.StencilValue, 22 },
+            { NodeType.StencilReadMask, 25 },
+            { NodeType.StencilWriteMask, 26 },
+            { NodeType.StencilComp, 27 },
+            { NodeType.StencilPass, 28 },
+            { NodeType.StencilFail, 29 },
+            { NodeType.StencilZFail, 30 },
+            { NodeType.ColorMaterialCommand, 40 },
+            { NodeType.LightingCommand, 41 },
+            { NodeType.ConservativeCommand, 42 },
+            { NodeType.AlphaTestCommand, 44 },
+            { NodeType.AlphaTestMode, 43 },
+            { NodeType.FogBlock, 50 },
+            { NodeType.FogStateMode, 47 },
+            { NodeType.FogMode, 45 },
+            { NodeType.FogStateColor, 48 },
+            { NodeType.FogStateDensity, 49 },
+            { NodeType.FogStateRange, 46 },
+            { NodeType.SeparateSpecularCommand, 51 },
+            { NodeType.IncludeBlock, 57 },
+            { NodeType.ProgramBlock, 56 },
+            { NodeType.GrabPass, 60 },
+            { NodeType.UsePass, 61 },
+            { NodeType.CategoryBlock, 69 },
+            { NodeType.FallbackDecl, 70 },
+            { NodeType.CustomEditorDecl, 71 }
+        };
+
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
         Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
+        bool IParserRunner.TryGetElementRuleId(object typeObject, out int elementId)
+        {
+            if (typeObject is NodeType type && ElementRuleIds.TryGetValue(type, out elementId))
+            {
+                return true;
+            }
+            elementId = -1;
+            return false;
+        }
 
         public static NodeType GetNodeType(GreenNode node)
           => node is GreenNode<NodeType> typed ? typed.Type : NodeType.None;
