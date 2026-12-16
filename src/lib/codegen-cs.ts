@@ -2144,6 +2144,8 @@ ${choiceChecks.join("\n")}
     const instantiator = `SyntaxGreenNode.Create(NodeType.${elName}, NodeStructure.Node, results, ruleId, currentOffset - offset)`;
     return `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Cooperative cancellation: one token read per element attempt.
+            ctx.CheckCancellation(offset);
             // Profiling lives in a thin wrapper so the parse path stays unindented
             // and unchanged; the extra call is negligible next to an element parse.
             if (!ctx.Profile) return Parse${elName}Core(text, offset, memo, ctx);

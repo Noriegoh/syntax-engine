@@ -374,8 +374,79 @@ class Program
         }
 
         failures += BatchConvergenceCheck();
+        failures += CancellationCheck(inputsDir);
         Console.WriteLine(failures == 0 ? "selfcheck: all modes match fresh parses" : $"selfcheck: {failures} mismatch(es)");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>Cooperative cancellation: a cancelled token stops the parse,
+    /// and the parser stays consistent (the next parse equals a fresh one).</summary>
+    static int CancellationCheck(string inputsDir)
+    {
+        var text = Normalize(File.ReadAllText(Path.Combine(inputsDir, "large_shader.txt")));
+        var runner = new ShaderBodyParser();
+        int failures = 0;
+
+        // 1. A token cancelled up front stops the parse.
+        var parser = new IncrementalParser { Mode = IncrementalMode.Both };
+        var cts = new System.Threading.CancellationTokenSource();
+        cts.Cancel();
+        parser.CancellationToken = cts.Token;
+        bool threw = false;
+        try { parser.Parse(runner, text); }
+        catch (OperationCanceledException) { threw = true; }
+        if (threw)
+        {
+            Console.WriteLine("ok   cancellation: pre-cancelled token stops the parse");
+        }
+        else
+        {
+            Console.WriteLine("FAIL cancellation: pre-cancelled token did not stop the parse");
+            failures++;
+        }
+
+        // 2. The parser still produces a correct result afterwards.
+        parser.CancellationToken = System.Threading.CancellationToken.None;
+        var after = parser.Parse(runner, text);
+        var fresh = new IncrementalParser { Mode = IncrementalMode.None }.Parse(runner, text);
+        if (DumpResult(after, includeMessages: true) == DumpResult(fresh, includeMessages: true))
+        {
+            Console.WriteLine("ok   cancellation: the parse after a cancellation matches a fresh parse");
+        }
+        else
+        {
+            Console.WriteLine("FAIL cancellation: the parse after a cancellation differs from a fresh parse");
+            failures++;
+        }
+
+        // 3. Cancellation from another thread mid-parse: either outcome is fine,
+        // but afterwards the parser must still match a fresh parse.
+        foreach (var mode in new[] { IncrementalMode.Convergence, IncrementalMode.Both })
+        {
+            var inc = new IncrementalParser { Mode = mode };
+            inc.Parse(runner, text);
+            var edited = text + "\n";
+            cts = new System.Threading.CancellationTokenSource();
+            cts.CancelAfter(1);
+            inc.CancellationToken = cts.Token;
+            bool cancelled = false;
+            try { inc.Parse(runner, new StringTextDocument(edited), edited.Length - 1, 0, 1); }
+            catch (OperationCanceledException) { cancelled = true; }
+            inc.CancellationToken = System.Threading.CancellationToken.None;
+            var afterMid = inc.Parse(runner, new StringTextDocument(edited), edited.Length - 1, 0, 1);
+            var freshMid = new IncrementalParser { Mode = IncrementalMode.None }.Parse(runner, edited);
+            bool same = DumpResult(afterMid, includeMessages: true) == DumpResult(freshMid, includeMessages: true);
+            if (same)
+            {
+                Console.WriteLine($"ok   cancellation [{mode}]: mid-parse cancel ({(cancelled ? "cancelled" : "finished first")}) leaves a consistent parser");
+            }
+            else
+            {
+                Console.WriteLine($"FAIL cancellation [{mode}]: parser differs from a fresh parse after a mid-parse cancel");
+                failures++;
+            }
+        }
+        return failures;
     }
 
     /// <summary>Typing into a string literal must converge even when the

@@ -77,6 +77,15 @@ editors and AI agents.
   `codegen-cs.ts`; when changing message wording or expected-rule
   descriptions, update the TS runtime and the C# emitter together.
 
+- **Cancellation must leave the parser consistent.** A cancelled C# parse
+  throws `OperationCanceledException` from an element entry check. The memo
+  is already in the new text's coordinates (queued edits are committed on
+  fallback), so the catch records `_lastText = newText`, drops `_lastResult`
+  and marks the parse failed; the next edit evicts tainted entries and the
+  next parse must equal a fresh one (asserted by the self-check). There is no
+  cancellation in the TS engine: a synchronous main-thread parse cannot
+  observe a flag set by anything else, so a token there would be dead code
+  until parsing runs in a worker.
 - **Recovery payloads are canonical and trivia-free.** `expectedRules` is
   derived from the failed rule plus static follow rules - never from
   accumulated exploration state - and excludes leading/trailing trivia. The

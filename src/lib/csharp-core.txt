@@ -588,7 +588,7 @@ namespace __NAMESPACE_NAME__
             if (shouldRecover && candidateRuleIds.Count > 0)
             {
                 var recoveryMemo = new SpatialCSTIndex();
-                var candidateCtx = new ParserContext { Options = ctx?.Options ?? ParserOptions.Default };
+                var candidateCtx = new ParserContext { Options = ctx?.Options ?? ParserOptions.Default, CancellationToken = ctx?.CancellationToken ?? System.Threading.CancellationToken.None };
                 if (ctx != null && ctx.ActiveRuleStack != null)
                 {
                     candidateCtx.ActiveRuleStack = new List<int>(ctx.ActiveRuleStack);
@@ -1443,6 +1443,22 @@ namespace __NAMESPACE_NAME__
         // engine so recovery can fire inside a child element too.
         public bool ForceRecover { get; set; } = false;
         public Dictionary<long, string> DfaCache { get; } = new Dictionary<long, string>();
+        /// <summary>Cooperative cancellation: the parse throws
+        /// OperationCanceledException when this token is cancelled. Checked at
+        /// every element entry (see CheckCancellation).</summary>
+        public System.Threading.CancellationToken CancellationToken { get; set; } = System.Threading.CancellationToken.None;
+        /// <summary>Offset where cancellation was last observed (diagnostics).</summary>
+        public int CancelledAtOffset { get; set; } = -1;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public void CheckCancellation(int offset)
+        {
+            // A default token returns false without touching any state.
+            if (CancellationToken.IsCancellationRequested)
+            {
+                CancelledAtOffset = offset;
+                CancellationToken.ThrowIfCancellationRequested();
+            }
+        }
     }
     // Element rules are keyed in their own space in the ParseRule switch so
     // element ids never collide with rule ids (they are independent counters).
@@ -1506,6 +1522,10 @@ namespace __NAMESPACE_NAME__
         /// Defaults to the shared instance; assign a private copy to customize.</summary>
         public ParserOptions Options { get; set; } = ParserOptions.Default;
         public bool LastParseConverged { get; private set; }
+        /// <summary>Cooperative cancellation for in-flight parses. When
+        /// cancelled, Parse throws OperationCanceledException and leaves the
+        /// parser ready for the next parse (the memo keeps only valid entries).</summary>
+        public System.Threading.CancellationToken CancellationToken { get; set; } = System.Threading.CancellationToken.None;
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
         public void Clear()
@@ -1593,13 +1613,34 @@ namespace __NAMESPACE_NAME__
         /// after the preceding edits.</summary>
         public ParseResult Parse(IParserRunner parser, ITextDocument newText, IReadOnlyList<TextEdit> edits)
         {
+            try
+            {
+                return ParseCore(parser, newText, edits);
+            }
+            catch (OperationCanceledException)
+            {
+                // The parse stopped mid-way. The memo is already in the new
+                // text's coordinates (queued edits are committed on fallback),
+                // but the tree is incomplete: treat it as a failed parse of the
+                // new text. A failedParseEnd of the text length makes the next
+                // edit evict tainted entries, keeping only valid ones.
+                _lastText = newText;
+                _lastResult = null;
+                _failedParseEnd = newText.Length;
+                LastParseConverged = false;
+                throw;
+            }
+        }
+
+        private ParseResult ParseCore(IParserRunner parser, ITextDocument newText, IReadOnlyList<TextEdit> edits)
+        {
             EnsureNoPendingEdits();
             LastParseConverged = false;
 
             // Baseline: full parse without the persistent memo (the memo is left untouched).
             if (Mode == IncrementalMode.None)
             {
-                var noneCtx = new ParserContext { Options = Options };
+                var noneCtx = new ParserContext { Options = Options, CancellationToken = CancellationToken };
                 var noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
                 _lastText = newText;
                 _lastResult = noneRes;
@@ -1608,7 +1649,7 @@ namespace __NAMESPACE_NAME__
 
             if (_lastText == null)
             {
-                var context = new ParserContext { Options = Options };
+                var context = new ParserContext { Options = Options, CancellationToken = CancellationToken };
                 var res = parser.Parse(newText, 0, _memo, context);
                 _lastText = newText;
                 _lastResult = res;
@@ -1695,7 +1736,7 @@ namespace __NAMESPACE_NAME__
             if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete &&
                 FindTreeCandidate(parser, _lastResult.Node, editStart, editEnd, out int candidateElementId, out int candidateStart, out int candidateEnd))
             {
-                var candidateCtx = new ParserContext { Options = Options };
+                var candidateCtx = new ParserContext { Options = Options, CancellationToken = CancellationToken };
                 // Reads fall through to the persistent memo while writes stay
                 // local: a failed candidate must not poison the fallback full
                 // parse below (context-dependent truncation, mixed coordinates),
@@ -1766,7 +1807,7 @@ namespace __NAMESPACE_NAME__
             // Run regular incremental parsing, the nodes didn't converge.
             // The memo must be in current coordinates before a full parse writes into it.
             CompactPendingMemoEdits();
-            var ctx = new ParserContext { Options = Options };
+            var ctx = new ParserContext { Options = Options, CancellationToken = CancellationToken };
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
             _lastResult = nextRes;
@@ -1801,7 +1842,7 @@ namespace __NAMESPACE_NAME__
             }
             // A re-parse reads the memo from offset 0: it must be current.
             CompactPendingMemoEdits();
-            var ctx = new ParserContext { Options = Options };
+            var ctx = new ParserContext { Options = Options, CancellationToken = CancellationToken };
             var nextRes = parser.Parse(_lastText, 0, _memo, ctx);
             _lastResult = nextRes;
             return _lastResult;

@@ -206,6 +206,13 @@ Idea backlog (not committed):
       `invalidated`, `converged` and `fallback` events. Observer exceptions are
       swallowed. TS-only: this is observability, not parsing semantics, and
       the C# side has no consumer yet.
+- [x] Cooperative cancellation in the C# runtime:
+      `IncrementalParser.CancellationToken` (defaulted into every
+      `ParserContext`), checked at every element entry. A cancelled parse
+      throws `OperationCanceledException` and leaves the parser consistent -
+      the next parse equals a fresh one (verified in the self-check). The TS
+      engine has no token: a synchronous main-thread parse cannot observe a
+      flag mid-parse, so it would be dead code until parsing moves to a worker.
 - [ ] Fine-grained invalidation hints (client-declared invalidation) - needs
       an interval index to pay off (DESIGN-NOTES "ApplyEdit strategy").
 - [x] Grammar diagnostics expansion (first pass):
