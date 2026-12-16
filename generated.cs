@@ -1335,6 +1335,12 @@ namespace SyntaxEngine.Core
             _pendingEdits.Add(new TextEdit(editOffset, removedLength, insertedLength));
             _pendingText = newText;
         }
+        /// <summary>Queue several edits at once; same pairing as ApplyEdit.</summary>
+        public void ApplyEdits(IEnumerable<TextEdit> edits, ITextDocument newText)
+        {
+            _pendingEdits.AddRange(edits);
+            _pendingText = newText;
+        }
         private void EnsureNoPendingEdits()
         {
             if (_pendingEdits.Count > 0)

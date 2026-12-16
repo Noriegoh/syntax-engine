@@ -323,10 +323,7 @@ class Program
                     }
                     else
                     {
-                        foreach (var edit in batch)
-                        {
-                            parser.ApplyEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength, new StringTextDocument(current));
-                        }
+                        parser.ApplyEdits(batch, new StringTextDocument(current));
                         inc = parser.Parse(runner);
                     }
                     var fresh = new IncrementalParser { Mode = IncrementalMode.None }.Parse(runner, current);
