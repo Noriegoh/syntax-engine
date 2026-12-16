@@ -133,11 +133,17 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 
 ## Phase 4 - Multi-target codegen
 
+Target languages (planned): **C++, C#, Dart, Go, Java, JavaScript, PHP,
+Python 3, Swift, TypeScript and Rust.**
+
+- [x] First generated target: C# (runtime in `src/lib/csharp-core.txt`,
+      emitter in `src/lib/codegen-cs.ts`, harness in `conformance/csharp/`).
 - [ ] Extract shared codegen layers (grammar model -> target emitters);
       avoid duplicating structure between targets.
 - [ ] Recreate the TypeScript codegen from scratch on the shared layers.
-- [ ] Add further targets (decide per demand - e.g. Rust, Python, Go).
-- [ ] Each target ships with a compile check and the conformance harness.
+- [ ] Add further targets from the list above (decide per demand).
+- [ ] Each target ships with a compile check and the conformance harness
+      (`conformance/<target>/`, inputs shared in `conformance/inputs/`).
 
 ## Phase 5 - DSL / SyntaxElement exploration
 
