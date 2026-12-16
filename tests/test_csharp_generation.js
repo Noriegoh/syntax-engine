@@ -1,6 +1,6 @@
 import fs from 'fs';
-import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort } from './src/lib/syntax-element.js';
-import { generateFullCSharp } from './src/lib/codegen-cs.js';
+import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort } from '../src/lib/syntax-element.js';
+import { generateFullCSharp } from '../src/lib/codegen-cs.js';
 
 async function main() {
   const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');

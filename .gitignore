@@ -7,3 +7,5 @@ coverage/
 .env*
 bin/
 obj/
+# Build artifact of run_node_test_v2.js; kept locally for the conformance projects.
+generated.cs

@@ -5,11 +5,11 @@
  * every edit, checks that each incremental mode produces exactly the same
  * result as a fresh full parse (tree shape, offsets and error message text).
  *
- * Run with: npx tsx fuzz_incremental.ts [--steps N] [--seeds N]
+ * Run with: npx tsx tests/fuzz_incremental.ts [--steps N] [--seeds N]
  */
 import fs from 'fs';
-import { SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from './src/lib/syntax-element';
-import { IncrementalParser, ParserOptions, IncrementalMode } from './src/lib/spatial-index';
+import { SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from '../src/lib/syntax-element';
+import { IncrementalParser, ParserOptions, IncrementalMode } from '../src/lib/spatial-index';
 
 const args = process.argv.slice(2);
 function argValue(name: string, fallback: number): number {

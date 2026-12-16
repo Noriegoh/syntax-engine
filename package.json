@@ -9,9 +9,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:fuzz": "tsx fuzz_incremental.ts",
-    "test:query": "tsx query_tests.ts",
-    "test:conformance": "tsx conformance_csharp.ts"
+    "test:fuzz": "tsx tests/fuzz_incremental.ts",
+    "test:query": "tsx tests/query_tests.ts",
+    "test:conformance": "tsx tests/conformance_csharp.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.2",

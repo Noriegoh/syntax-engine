@@ -12,21 +12,21 @@ codegenContent = codegenContent.replace(
 fs.writeFileSync('src/lib/codegen-cs-node.ts', codegenContent);
 
 // 2. Overwrite test_csharp_generation.js to import from the node-compatible version
-let testScript = fs.readFileSync('test_csharp_generation.js', 'utf8');
+let testScript = fs.readFileSync('tests/test_csharp_generation.js', 'utf8');
 testScript = testScript.replace(
-  "import { generateFullCSharp } from './src/lib/codegen-cs.js';",
-  "import { generateFullCSharp } from './src/lib/codegen-cs-node.js';"
+  "import { generateFullCSharp } from '../src/lib/codegen-cs.js';",
+  "import { generateFullCSharp } from '../src/lib/codegen-cs-node.js';"
 );
-fs.writeFileSync('test_csharp_generation_node.js', testScript);
+fs.writeFileSync('tests/test_csharp_generation_node.js', testScript);
 
 try {
   console.log("Executing verification test using tsx...");
-  const output = execSync('npx tsx test_csharp_generation_node.js', { encoding: 'utf8' });
+  const output = execSync('npx tsx tests/test_csharp_generation_node.js', { encoding: 'utf8' });
   console.log(output);
 } finally {
   // Clean up
   if (fs.existsSync('src/lib/codegen-cs-node.ts')) fs.unlinkSync('src/lib/codegen-cs-node.ts');
-  if (fs.existsSync('test_csharp_generation_node.js')) fs.unlinkSync('test_csharp_generation_node.js');
+  if (fs.existsSync('tests/test_csharp_generation_node.js')) fs.unlinkSync('tests/test_csharp_generation_node.js');
 }
 
 // 3. Real compile check: the conformance project compiles generated.cs.
@@ -39,7 +39,7 @@ try {
 if (!hasDotnet) {
   console.warn('\ndotnet not found: skipping the generated C# compile check.');
 } else {
-  console.log('\nCompiling the generated C# (conformance project)...');
-  execSync('dotnet build conformance -c Release --nologo -v q', { stdio: 'inherit' });
+  console.log('\nCompiling the generated C# (conformance/csharp)...');
+  execSync('dotnet build conformance/csharp -c Release --nologo -v q', { stdio: 'inherit' });
   console.log('Compile check passed: generated C# builds with no errors.');
 }

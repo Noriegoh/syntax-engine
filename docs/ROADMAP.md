@@ -22,7 +22,7 @@ conformance gates new targets.
       after generating, it builds the `conformance` project (which compiles
       `generated.cs`) and fails if the build fails.
 - [x] Build a cross-language conformance harness: `conformance/` (C# dump +
-      self-check) driven by `conformance_csharp.ts`
+      self-check) driven by `tests/conformance_csharp.ts`
       (`npm run test:conformance`). It parses `conformance/inputs/*.txt` with
       both engines and compares the final offset, error presence, recovered
       offsets and the terminal stream; the full normalized tree is compared

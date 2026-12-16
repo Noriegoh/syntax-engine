@@ -12,10 +12,10 @@ context loss. Pairs with `AGENTS.md` (engine invariants) and
 | `src/lib/codegen-core.ts` | Target-neutral codegen: element collection, `ICodeGenerator`/`BaseCodeGenerator`, NFA construction, DFA minimization, DFA transition compilation, regex ids, `sanitize`/`escapeString`. |
 | `src/lib/codegen-cs.ts` | C# emitter (~2.2k lines): DFA methods, strongly-typed node classes, `CSharpCodeGenerator`, `generateFullCSharp`, `generateModularCSharp`, the `ParseRule` switch, `RuleExpectations` table, green cache, options. |
 | `src/lib/csharp-core.txt` | Hand-written C# runtime template (~2.2k lines), imported as raw text and spliced into the output: `GreenNode` + cache, `SpatialCSTIndex`, `ParserContext`/`ParserOptions`, `IncrementalParser` (with the convergence check), `CSTQuery`, `RedNode`, `ParserExtensions` (speculation helpers, `MatchLiteral`, trivia). |
-| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx`, verifies every called DFA method is declared, then compiles the `conformance` project as a real build check. |
-| `generated.cs` | Build artifact. Never hand-edit or commit manual changes. |
-| `conformance/` | C# side of the conformance harness: `Program.cs` (`--dump <file>` normalized parse JSON, `--selfcheck <dir>` incremental-vs-fresh across memo modes), inputs under `conformance/inputs/`. |
-| `conformance_csharp.ts` | Node driver (`npm run test:conformance`): builds the C# project, compares TS vs C# per input, then runs the C# self-check. |
+| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx`, verifies every called DFA method is declared, then compiles the `conformance/csharp` project as a real build check. |
+| `generated.cs` | Build artifact (git-ignored, kept locally). Never hand-edit or commit manual changes. |
+| `conformance/csharp/` | C# side of the conformance harness: `Program.cs` (`--dump <file>` normalized parse JSON, `--selfcheck <dir>` incremental-vs-fresh across memo modes, `--query` for query parity, `--profile`/`--bench` for timing). Inputs are shared under `conformance/inputs/`; one folder per target. |
+| `tests/conformance_csharp.ts` | Node driver (`npm run test:conformance`): builds the C# project, compares TS vs C# per input and for CST queries, then runs the C# self-check. |
 | `benchmarks/csharp/` | Runtime benchmarks (full parse, incremental edits, error-heavy input, option toggles). |
 
 ## Pipeline
@@ -182,8 +182,8 @@ npm run test:conformance         # TS vs C# per input + query parity + C# self-c
 dotnet run -c Release --project benchmarks/csharp
 
 # Parsing-time deep dive (after run_node_test_v2.js):
-dotnet conformance/bin/Release/net10.0/Conformance.dll --bench <file> [rounds]
-dotnet conformance/bin/Release/net10.0/Conformance.dll --profile <file> [top]
+dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --bench <file> [rounds]
+dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --profile <file> [top]
 ```
 
 Benchmark caveat: tiered JIT makes microbenchmarks non-comparable run to run.

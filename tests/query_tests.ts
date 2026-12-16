@@ -6,13 +6,13 @@
  * captures, fields, predicates, token names), caching, incremental reuse and
  * raw green-tree runs.
  *
- * Run with: npx tsx query_tests.ts
+ * Run with: npx tsx tests/query_tests.ts
  */
 import {
   SyntaxElement, Element, Token, DefaultLeadingTrivia, RedNode,
-} from './src/lib/syntax-element';
-import { IncrementalParser, ParserOptions, IncrementalMode } from './src/lib/spatial-index';
-import { CSTQuery, QueryMatch, queryCacheStats } from './src/lib/query';
+} from '../src/lib/syntax-element';
+import { IncrementalParser, ParserOptions, IncrementalMode } from '../src/lib/spatial-index';
+import { CSTQuery, QueryMatch, queryCacheStats } from '../src/lib/query';
 
 function loadRoot(): SyntaxElement {
   SyntaxElement.Reset();

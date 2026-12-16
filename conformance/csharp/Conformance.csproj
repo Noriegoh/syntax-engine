@@ -9,6 +9,6 @@
     <RootNamespace>Conformance</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../generated.cs" Link="Generated.cs" />
+    <Compile Include="../../generated.cs" Link="Generated.cs" />
   </ItemGroup>
 </Project>

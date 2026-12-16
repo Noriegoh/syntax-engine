@@ -12,12 +12,17 @@ using SyntaxEngine.Core;
 ///   --dump &lt;file&gt;          print the normalized parse result as JSON
 ///   --selfcheck &lt;dir&gt;      for every input and memo mode, compare each
 ///                          incremental edit result against a fresh parse
+///   --query &lt;file&gt; &lt;q...&gt;  run each query and dump normalized matches
+///   --profile &lt;file&gt; [n]   per-element self time, hottest first
+///   --bench &lt;file&gt; [n]     best-of-N parse and incremental timings
 ///
-/// The dump format is shared with conformance_csharp.ts:
+/// Driven by tests/conformance_csharp.ts.
+///
+/// The dump format is shared with the driver:
 ///   { newOffset, hasError, tree, recovered: [{o, r}] }
 /// where tree is { t: type, w: width, v: leaf value, c: children }. Error node
 /// text is normalized away: the TS and C# recovery messages deliberately differ
-/// (see DESIGN-NOTES.md "Recovery payload parity").
+/// (see docs/DESIGN-NOTES.md "Recovery payload parity").
 /// </summary>
 class Program
 {

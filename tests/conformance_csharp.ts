@@ -17,11 +17,12 @@
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort, RedNode } from './src/lib/syntax-element.js';
-import { CSTQuery } from './src/lib/query.js';
+import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort, RedNode } from '../src/lib/syntax-element.js';
+import { CSTQuery } from '../src/lib/query.js';
 
 const inputsDir = path.resolve('conformance/inputs');
-const projectDir = path.resolve('conformance');
+// Target-specific harnesses live in conformance/<target>; inputs stay shared.
+const projectDir = path.resolve('conformance/csharp');
 const dllPath = path.join(projectDir, 'bin', 'Release', 'net10.0', 'Conformance.dll');
 
 type Dump = {
