@@ -56,16 +56,28 @@ must be checked for the mirror of that change.
    `state = target`. `char` is 16-bit, so clamp ranges to the BMP.
 5. **Quantifiers come from `regexp-tree`'s `kind`** (`*`, `+`, `?`, `Range`),
    not `value`.
-6. **Consumed trivia must stay in the tree.** When a speculation wrapper
+6. **Lazy quantifiers need first-accept matching.** A DFA finds the longest
+   match, but `/A[\s\S]*?B/` must stop at the first `B` (the TS engine uses a
+   backtracking regex). `hasLazyQuantifier` detects `*?`/`+?`/`??`/`{n,m}?`
+   from the regexp-tree AST and the emitted matcher then returns on the first
+   accepting position. Without this, C# swallowed to the last terminator in
+   multi-block documents (found by `large_shader.txt`: one CGPROGRAM token of
+   30072 chars instead of 1033).
+7. **Profiling is opt-in and lives in a wrapper.** Every `Parse<Element>` is
+   split into a thin `Parse<Element>` wrapper and `Parse<Element>Core`; the
+   wrapper only allocates a `ProfilerNode` when `ParserContext.Profile` is set
+   (`--profile` in the conformance tool). The non-profile path pays one extra
+   call per element parse.
+8. **Consumed trivia must stay in the tree.** When a speculation wrapper
    consumes lead/trail trivia, fold those nodes into the returned node
    (zero-width trivia are skipped). Otherwise the parent width exceeds its
    children.
-7. **Incremental result == fresh parse.** `fuzz_incremental.ts` compares tree
+9. **Incremental result == fresh parse.** `fuzz_incremental.ts` compares tree
    shape, offsets and error text for every memo mode. The C# convergence check
    mirrors the TS one: deepest candidate only, and the candidate must fully
    contain the edited span. `conformance/ --selfcheck` enforces the same
    invariant in C# for every memo mode.
-8. **Cross-language: same terminals, same offsets.** `npm run test:conformance`
+10. **Cross-language: same terminals, same offsets.** `npm run test:conformance`
    requires identical terminal streams, final offsets and recovered offsets
    between TS and C#, and identical normalized trees for clean parses.
    Zero-width error markers and duplicate recovered entries are normalized
@@ -147,7 +159,15 @@ approximate and methodology-dependent.
 ```powershell
 npx tsc --noEmit                  # type check
 npm run test:fuzz                # incremental == fresh parse (TS)
+npm run test:query               # CST query engine (TS)
 node run_node_test_v2.js         # regenerate generated.cs, verify DFAs, compile C#
-npm run test:conformance         # TS vs C# per input + C# self-check across memo modes
+npm run test:conformance         # TS vs C# per input + query parity + C# self-check
 dotnet run -c Release --project benchmarks/csharp
+
+# Parsing-time deep dive (after run_node_test_v2.js):
+dotnet conformance/bin/Release/net10.0/Conformance.dll --bench <file> [rounds]
+dotnet conformance/bin/Release/net10.0/Conformance.dll --profile <file> [top]
 ```
+
+Benchmark caveat: tiered JIT makes microbenchmarks non-comparable run to run.
+Re-run suspicious numbers with `$env:DOTNET_TieredCompilation = '0'`.

@@ -261,29 +261,31 @@ function main() {
     // Queries are compared on clean parses: match order, pattern index,
     // matched node span, capture names and capture spans. Node type names
     // differ between engines by design, so spans are the parity invariant.
-    const cleanFile = path.join(inputsDir, 'valid_shader.txt');
-    const cleanText = normalize(fs.readFileSync(cleanFile, 'utf8'));
-    const tsQueries = tsQueryDump(root, cleanText, QUERIES);
-    const csQueries = csQueryDump(cleanFile, QUERIES);
     let queryFailures = 0;
-    for (let i = 0; i < QUERIES.length; i++) {
-      const tsJson = JSON.stringify(tsQueries[i]);
-      const csJson = JSON.stringify(csQueries[i]);
-      if (tsJson !== csJson) {
-        queryFailures++;
-        const tsMatches = tsQueries[i] as any[];
-        const csMatches = csQueries[i] as any[];
-        console.log(`FAIL query ${JSON.stringify(QUERIES[i])} (TS ${tsMatches.length} matches, C# ${csMatches.length})`);
-        const at = tsMatches.findIndex((m, idx) => JSON.stringify(m) !== JSON.stringify(csMatches[idx]));
-        if (at !== -1) {
-          console.log(`  first difference at match #${at}:`);
-          console.log(`    TS: ${JSON.stringify(tsMatches[at])}`);
-          console.log(`    C#: ${JSON.stringify(csMatches[at])}`);
-        } else if (tsMatches.length !== csMatches.length) {
-          console.log(`  extra: ${JSON.stringify((tsMatches.length > csMatches.length ? tsMatches : csMatches).slice(Math.min(tsMatches.length, csMatches.length)))}`);
+    for (const file of ['valid_shader.txt', 'large_shader.txt']) {
+      const queryFile = path.join(inputsDir, file);
+      const queryText = normalize(fs.readFileSync(queryFile, 'utf8'));
+      const tsQueries = tsQueryDump(root, queryText, QUERIES);
+      const csQueries = csQueryDump(queryFile, QUERIES);
+      for (let i = 0; i < QUERIES.length; i++) {
+        const tsJson = JSON.stringify(tsQueries[i]);
+        const csJson = JSON.stringify(csQueries[i]);
+        if (tsJson !== csJson) {
+          queryFailures++;
+          const tsMatches = tsQueries[i] as any[];
+          const csMatches = csQueries[i] as any[];
+          console.log(`FAIL ${file} query ${JSON.stringify(QUERIES[i])} (TS ${tsMatches.length} matches, C# ${csMatches.length})`);
+          const at = tsMatches.findIndex((m, idx) => JSON.stringify(m) !== JSON.stringify(csMatches[idx]));
+          if (at !== -1) {
+            console.log(`  first difference at match #${at}:`);
+            console.log(`    TS: ${JSON.stringify(tsMatches[at])}`);
+            console.log(`    C#: ${JSON.stringify(csMatches[at])}`);
+          } else if (tsMatches.length !== csMatches.length) {
+            console.log(`  extra: ${JSON.stringify((tsMatches.length > csMatches.length ? tsMatches : csMatches).slice(Math.min(tsMatches.length, csMatches.length)))}`);
+          }
+        } else {
+          console.log(`ok   ${file} query ${JSON.stringify(QUERIES[i])} (${(tsQueries[i] as any[]).length} matches)`);
         }
-      } else {
-        console.log(`ok   query ${JSON.stringify(QUERIES[i])} (${(tsQueries[i] as any[]).length} matches)`);
       }
     }
     failures += queryFailures;

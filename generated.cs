@@ -1208,11 +1208,45 @@ namespace SyntaxEngine.Core
         /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
         public bool EnableDfaCache { get; set; } = true;
     }
+    /// <summary>Timing node for ParserContext.Profile: one per element parse call.</summary>
+    public class ProfilerNode
+    {
+        public string Name { get; set; }
+        public int Offset { get; set; }
+        public long StartTicks { get; set; }
+        public long DurationTicks { get; set; }
+        public long SelfTicks { get; set; }
+        public bool CacheHit { get; set; }
+        public List<ProfilerNode> Children { get; } = new List<ProfilerNode>();
+        public double DurationMs => DurationTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        public double SelfMs => SelfTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    }
     public class ParserContext
     {
         /// <summary>Points at the shared defaults unless the owning
         /// IncrementalParser (or a direct caller) assigns its own.</summary>
         public ParserOptions Options { get; set; } = ParserOptions.Default;
+        /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
+        public bool Profile { get; set; }
+        public ProfilerNode ProfileRoot { get; set; }
+        public List<ProfilerNode> ProfileStack { get; } = new List<ProfilerNode>();
+        public ProfilerNode BeginProfile(string name, int offset)
+        {
+            var node = new ProfilerNode { Name = name, Offset = offset, StartTicks = System.Diagnostics.Stopwatch.GetTimestamp() };
+            if (ProfileStack.Count > 0) ProfileStack[ProfileStack.Count - 1].Children.Add(node);
+            else ProfileRoot = node;
+            ProfileStack.Add(node);
+            return node;
+        }
+        public void EndProfile(ProfilerNode node)
+        {
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - node.StartTicks;
+            node.DurationTicks = elapsed;
+            long childrenTicks = 0;
+            foreach (var child in node.Children) childrenTicks += child.DurationTicks;
+            node.SelfTicks = Math.Max(0, elapsed - childrenTicks);
+            ProfileStack.RemoveAt(ProfileStack.Count - 1);
+        }
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
@@ -1656,9 +1690,16 @@ namespace SyntaxEngine.Core
         public List<QueryCapture> Captures { get; set; } = new List<QueryCapture>();
         public RedNode Node { get; set; }
     }
+    public enum QueryPatternType
+    {
+        Node,
+        Literal,
+        Wildcard,
+        Alternation
+    }
     public class QueryPattern
     {
-        public string Type { get; set; } // "node", "literal", "wildcard", "alternation"
+        public QueryPatternType Type { get; set; }
         public string NodeType { get; set; }
         public string LiteralValue { get; set; }
         public List<QueryPattern> Children { get; set; } = new List<QueryPattern>();
@@ -1873,17 +1914,17 @@ namespace SyntaxEngine.Core
             var token = tokens[index];
             if (token.Type == TokenType.WILDCARD)
             {
-                pattern = new QueryPattern { Type = "wildcard" };
+                pattern = new QueryPattern { Type = QueryPatternType.Wildcard };
                 index++;
             }
             else if (token.Type == TokenType.STRING)
             {
-                pattern = new QueryPattern { Type = "literal", LiteralValue = token.Value };
+                pattern = new QueryPattern { Type = QueryPatternType.Literal, LiteralValue = token.Value };
                 index++;
             }
             else if (token.Type == TokenType.IDENTIFIER)
             {
-                pattern = new QueryPattern { Type = "node", NodeType = token.Value };
+                pattern = new QueryPattern { Type = QueryPatternType.Node, NodeType = token.Value };
                 index++;
             }
             else if (token.Type == TokenType.LBRACKET)
@@ -1897,7 +1938,7 @@ namespace SyntaxEngine.Core
                     else index++;
                 }
                 if (index < tokens.Count) index++;
-                pattern = new QueryPattern { Type = "alternation", Alternatives = alts };
+                pattern = new QueryPattern { Type = QueryPatternType.Alternation, Alternatives = alts };
             }
             else if (token.Type == TokenType.LPAREN)
             {
@@ -1907,7 +1948,7 @@ namespace SyntaxEngine.Core
                 if (nextToken.Type == TokenType.IDENTIFIER || nextToken.Type == TokenType.WILDCARD)
                 {
                     string nodeType = (nextToken.Value == "_" || nextToken.Value == "*") ? null : nextToken.Value;
-                    string type = (nextToken.Value == "_" || nextToken.Value == "*") ? "wildcard" : "node";
+                    var type = (nextToken.Value == "_" || nextToken.Value == "*") ? QueryPatternType.Wildcard : QueryPatternType.Node;
                     index++;
                     var children = new List<QueryPattern>();
                     var predicates = new List<QueryPredicate>();
@@ -2428,9 +2469,9 @@ namespace SyntaxEngine.Core
 
         private static bool MatchPatternInner(RedNode node, QueryPattern pat, CaptureStack stack, Dictionary<int, string> ruleTokenNames)
         {
-            if (node == null && pat.Type != "wildcard") return false;
+            if (node == null && pat.Type != QueryPatternType.Wildcard) return false;
             int start = stack.Mark();
-            if (pat.Type == "wildcard")
+            if (pat.Type == QueryPatternType.Wildcard)
             {
                 if (!string.IsNullOrEmpty(pat.Capture))
                 {
@@ -2439,7 +2480,7 @@ namespace SyntaxEngine.Core
                 return EvaluatePredicates(pat, stack.Since(start));
             }
             if (node == null) return false;
-            if (pat.Type == "literal")
+            if (pat.Type == QueryPatternType.Literal)
             {
                 string textVal = node.Value;
                 if (textVal == pat.LiteralValue)
@@ -2452,7 +2493,7 @@ namespace SyntaxEngine.Core
                 }
                 return false;
             }
-            if (pat.Type == "alternation")
+            if (pat.Type == QueryPatternType.Alternation)
             {
                 foreach (var alt in pat.Alternatives)
                 {
@@ -2467,7 +2508,7 @@ namespace SyntaxEngine.Core
                 }
                 return false;
             }
-            if (pat.Type == "node")
+            if (pat.Type == QueryPatternType.Node)
             {
                 if (!string.IsNullOrEmpty(pat.NodeType) && pat.NodeType != "_")
                 {
@@ -4678,8 +4719,8 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 4: finalMatchLength = i; break;
-                case 5: finalMatchLength = i; break;
+                case 4: finalMatchLength = i; goto end_match;
+                case 5: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -4716,8 +4757,8 @@ public enum NodeType
             }
             switch (state)
             {
-                case 4: finalMatchLength = i; break;
-                case 5: finalMatchLength = i; break;
+                case 4: finalMatchLength = i; goto end_match;
+                case 5: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -4890,7 +4931,7 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 14: finalMatchLength = i; break;
+                case 14: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -4965,7 +5006,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 14: finalMatchLength = i; break;
+                case 14: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -4993,7 +5034,7 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -5086,7 +5127,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -5114,7 +5155,7 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -5207,7 +5248,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -5235,7 +5276,7 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 14: finalMatchLength = i; break;
+                case 14: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -5310,7 +5351,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 14: finalMatchLength = i; break;
+                case 14: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -5338,7 +5379,7 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -5431,7 +5472,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -5459,7 +5500,7 @@ public enum NodeType
             {
                 switch (state)
                 {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
                 }
                 char c = span[i];
                 switch (state)
@@ -5552,7 +5593,7 @@ public enum NodeType
             }
             switch (state)
             {
-                case 18: finalMatchLength = i; break;
+                case 18: finalMatchLength = i; goto end_match;
             }
         end_match:
             if (finalMatchLength != -1)
@@ -5867,6 +5908,15 @@ public enum NodeType
         }
         public ParseResult ParseShaderBody(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseShaderBodyCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ShaderBody", offset);
+            try { return ParseShaderBodyCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseShaderBodyCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 72;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -5885,6 +5935,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -6453,6 +6504,15 @@ public enum NodeType
 
         public ParseResult ParseLeadingTriva(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseLeadingTrivaCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("LeadingTriva", offset);
+            try { return ParseLeadingTrivaCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseLeadingTrivaCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 1;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -6471,6 +6531,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -6573,6 +6634,15 @@ public enum NodeType
 
         public ParseResult ParseTrailingTriva(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseTrailingTrivaCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("TrailingTriva", offset);
+            try { return ParseTrailingTrivaCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseTrailingTrivaCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 2;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -6591,6 +6661,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -6723,6 +6794,15 @@ public enum NodeType
 
         public ParseResult ParseString(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStringCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("String", offset);
+            try { return ParseStringCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStringCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 3;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -6741,6 +6821,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -6814,6 +6895,15 @@ public enum NodeType
 
         public ParseResult ParsePropertiesBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParsePropertiesBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("PropertiesBlock", offset);
+            try { return ParsePropertiesBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParsePropertiesBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 68;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -6832,6 +6922,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -7126,6 +7217,15 @@ public enum NodeType
 
         public ParseResult ParseProperty(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParsePropertyCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("Property", offset);
+            try { return ParsePropertyCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParsePropertyCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 67;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -7144,6 +7244,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -8262,6 +8363,15 @@ public enum NodeType
 
         public ParseResult ParseAttribute(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseAttributeCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("Attribute", offset);
+            try { return ParseAttributeCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseAttributeCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 63;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -8280,6 +8390,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -8563,6 +8674,15 @@ public enum NodeType
 
         public ParseResult ParseAttributeArgs(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseAttributeArgsCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("AttributeArgs", offset);
+            try { return ParseAttributeArgsCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseAttributeArgsCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 64;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -8581,6 +8701,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -8935,6 +9056,15 @@ public enum NodeType
 
         public ParseResult ParseRangeType(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseRangeTypeCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("RangeType", offset);
+            try { return ParseRangeTypeCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseRangeTypeCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 65;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -8953,6 +9083,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -9431,6 +9562,15 @@ public enum NodeType
 
         public ParseResult ParseVectorLiteral(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseVectorLiteralCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("VectorLiteral", offset);
+            try { return ParseVectorLiteralCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseVectorLiteralCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 4;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -9449,6 +9589,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -10152,6 +10293,15 @@ public enum NodeType
 
         public ParseResult ParseTextureDefault(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseTextureDefaultCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("TextureDefault", offset);
+            try { return ParseTextureDefaultCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseTextureDefaultCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 66;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -10170,6 +10320,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -10430,6 +10581,15 @@ public enum NodeType
 
         public ParseResult ParseSubShaderBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseSubShaderBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("SubShaderBlock", offset);
+            try { return ParseSubShaderBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseSubShaderBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 62;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -10448,6 +10608,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -10883,6 +11044,15 @@ public enum NodeType
 
         public ParseResult ParsePassBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParsePassBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("PassBlock", offset);
+            try { return ParsePassBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParsePassBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 59;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -10901,6 +11071,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -11300,6 +11471,15 @@ public enum NodeType
 
         public ParseResult ParseTagsBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseTagsBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("TagsBlock", offset);
+            try { return ParseTagsBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseTagsBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 55;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -11318,6 +11498,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -11638,6 +11819,15 @@ public enum NodeType
 
         public ParseResult ParseTagEntry(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseTagEntryCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("TagEntry", offset);
+            try { return ParseTagEntryCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseTagEntryCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 54;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -11656,6 +11846,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -11789,6 +11980,15 @@ public enum NodeType
 
         public ParseResult ParseNameDecl(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseNameDeclCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("NameDecl", offset);
+            try { return ParseNameDeclCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseNameDeclCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 58;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -11807,6 +12007,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -11925,6 +12126,15 @@ public enum NodeType
 
         public ParseResult ParseLODDecl(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseLODDeclCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("LODDecl", offset);
+            try { return ParseLODDeclCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseLODDeclCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 53;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -11943,6 +12153,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -12121,6 +12332,15 @@ public enum NodeType
 
         public ParseResult ParseRenderState(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseRenderStateCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("RenderState", offset);
+            try { return ParseRenderStateCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseRenderStateCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 52;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -12139,6 +12359,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -12532,6 +12753,15 @@ public enum NodeType
 
         public ParseResult ParseBlendCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendCommand", offset);
+            try { return ParseBlendCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 7;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -12550,6 +12780,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -12812,6 +13043,15 @@ public enum NodeType
 
         public ParseResult ParseBlendArgs(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendArgsCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendArgs", offset);
+            try { return ParseBlendArgsCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendArgsCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 8;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -12830,6 +13070,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -12974,6 +13215,15 @@ public enum NodeType
 
         public ParseResult ParseBlendFactor(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendFactorCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendFactor", offset);
+            try { return ParseBlendFactorCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendFactorCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 6;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -12992,6 +13242,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -13489,6 +13740,15 @@ public enum NodeType
 
         public ParseResult ParsePropertyReference(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParsePropertyReferenceCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("PropertyReference", offset);
+            try { return ParsePropertyReferenceCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParsePropertyReferenceCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 5;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -13507,6 +13767,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -13760,6 +14021,15 @@ public enum NodeType
 
         public ParseResult ParseBlendAlpha(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendAlphaCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendAlpha", offset);
+            try { return ParseBlendAlphaCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendAlphaCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 9;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -13778,6 +14048,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -13911,6 +14182,15 @@ public enum NodeType
 
         public ParseResult ParseBlendOpCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendOpCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendOpCommand", offset);
+            try { return ParseBlendOpCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendOpCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 11;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -13929,6 +14209,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -14133,6 +14414,15 @@ public enum NodeType
 
         public ParseResult ParseBlendOperation(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendOperationCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendOperation", offset);
+            try { return ParseBlendOperationCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendOperationCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 10;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -14151,6 +14441,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -15392,6 +15683,15 @@ public enum NodeType
 
         public ParseResult ParseBlendOpAlpha(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseBlendOpAlphaCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("BlendOpAlpha", offset);
+            try { return ParseBlendOpAlphaCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseBlendOpAlphaCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 12;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -15410,6 +15710,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -15528,6 +15829,15 @@ public enum NodeType
 
         public ParseResult ParseZWriteCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseZWriteCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ZWriteCommand", offset);
+            try { return ParseZWriteCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseZWriteCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 14;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -15546,6 +15856,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -15664,6 +15975,15 @@ public enum NodeType
 
         public ParseResult ParseOneOffValue(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseOneOffValueCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("OneOffValue", offset);
+            try { return ParseOneOffValueCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseOneOffValueCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 13;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -15682,6 +16002,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -15900,6 +16221,15 @@ public enum NodeType
 
         public ParseResult ParseZTestCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseZTestCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ZTestCommand", offset);
+            try { return ParseZTestCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseZTestCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 16;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -15918,6 +16248,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -16036,6 +16367,15 @@ public enum NodeType
 
         public ParseResult ParseCompareFunction(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseCompareFunctionCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("CompareFunction", offset);
+            try { return ParseCompareFunctionCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseCompareFunctionCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 15;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -16054,6 +16394,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -16489,6 +16830,15 @@ public enum NodeType
 
         public ParseResult ParseZClipCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseZClipCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ZClipCommand", offset);
+            try { return ParseZClipCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseZClipCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 17;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -16507,6 +16857,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -16625,6 +16976,15 @@ public enum NodeType
 
         public ParseResult ParseCullCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseCullCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("CullCommand", offset);
+            try { return ParseCullCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseCullCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 18;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -16643,6 +17003,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -16967,6 +17328,15 @@ public enum NodeType
 
         public ParseResult ParseOffsetCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseOffsetCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("OffsetCommand", offset);
+            try { return ParseOffsetCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseOffsetCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 19;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -16985,6 +17355,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -17481,6 +17852,15 @@ public enum NodeType
 
         public ParseResult ParseColorMaskCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseColorMaskCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ColorMaskCommand", offset);
+            try { return ParseColorMaskCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseColorMaskCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 20;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -17499,6 +17879,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -17848,6 +18229,15 @@ public enum NodeType
 
         public ParseResult ParseAlphaToMaskCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseAlphaToMaskCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("AlphaToMaskCommand", offset);
+            try { return ParseAlphaToMaskCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseAlphaToMaskCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 21;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -17866,6 +18256,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -17984,6 +18375,15 @@ public enum NodeType
 
         public ParseResult ParseStencilBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilBlock", offset);
+            try { return ParseStencilBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 39;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -18002,6 +18402,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -18563,6 +18964,15 @@ public enum NodeType
 
         public ParseResult ParseStencilCompBack(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilCompBackCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilCompBack", offset);
+            try { return ParseStencilCompBackCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilCompBackCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 31;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -18581,6 +18991,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -18699,6 +19110,15 @@ public enum NodeType
 
         public ParseResult ParseStencilPassBack(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilPassBackCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilPassBack", offset);
+            try { return ParseStencilPassBackCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilPassBackCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 32;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -18717,6 +19137,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -18835,6 +19256,15 @@ public enum NodeType
 
         public ParseResult ParseStencilOpValue(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilOpValueCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilOpValue", offset);
+            try { return ParseStencilOpValueCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilOpValueCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 23;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -18853,6 +19283,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -19257,6 +19688,15 @@ public enum NodeType
 
         public ParseResult ParseStencilFailBack(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilFailBackCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilFailBack", offset);
+            try { return ParseStencilFailBackCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilFailBackCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 33;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -19275,6 +19715,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -19393,6 +19834,15 @@ public enum NodeType
 
         public ParseResult ParseStencilZFailBack(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilZFailBackCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilZFailBack", offset);
+            try { return ParseStencilZFailBackCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilZFailBackCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 34;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -19411,6 +19861,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -19529,6 +19980,15 @@ public enum NodeType
 
         public ParseResult ParseStencilCompFront(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilCompFrontCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilCompFront", offset);
+            try { return ParseStencilCompFrontCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilCompFrontCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 35;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -19547,6 +20007,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -19665,6 +20126,15 @@ public enum NodeType
 
         public ParseResult ParseStencilPassFront(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilPassFrontCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilPassFront", offset);
+            try { return ParseStencilPassFrontCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilPassFrontCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 36;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -19683,6 +20153,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -19801,6 +20272,15 @@ public enum NodeType
 
         public ParseResult ParseStencilFailFront(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilFailFrontCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilFailFront", offset);
+            try { return ParseStencilFailFrontCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilFailFrontCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 37;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -19819,6 +20299,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -19937,6 +20418,15 @@ public enum NodeType
 
         public ParseResult ParseStencilZFailFront(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilZFailFrontCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilZFailFront", offset);
+            try { return ParseStencilZFailFrontCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilZFailFrontCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 38;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -19955,6 +20445,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20073,6 +20564,15 @@ public enum NodeType
 
         public ParseResult ParseStencilRef(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilRefCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilRef", offset);
+            try { return ParseStencilRefCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilRefCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 24;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20091,6 +20591,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20209,6 +20710,15 @@ public enum NodeType
 
         public ParseResult ParseStencilValue(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilValueCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilValue", offset);
+            try { return ParseStencilValueCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilValueCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 22;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20227,6 +20737,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20414,6 +20925,15 @@ public enum NodeType
 
         public ParseResult ParseStencilReadMask(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilReadMaskCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilReadMask", offset);
+            try { return ParseStencilReadMaskCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilReadMaskCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 25;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20432,6 +20952,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20550,6 +21071,15 @@ public enum NodeType
 
         public ParseResult ParseStencilWriteMask(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilWriteMaskCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilWriteMask", offset);
+            try { return ParseStencilWriteMaskCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilWriteMaskCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 26;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20568,6 +21098,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20686,6 +21217,15 @@ public enum NodeType
 
         public ParseResult ParseStencilComp(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilCompCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilComp", offset);
+            try { return ParseStencilCompCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilCompCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 27;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20704,6 +21244,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20822,6 +21363,15 @@ public enum NodeType
 
         public ParseResult ParseStencilPass(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilPassCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilPass", offset);
+            try { return ParseStencilPassCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilPassCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 28;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20840,6 +21390,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -20958,6 +21509,15 @@ public enum NodeType
 
         public ParseResult ParseStencilFail(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilFailCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilFail", offset);
+            try { return ParseStencilFailCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilFailCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 29;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -20976,6 +21536,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -21094,6 +21655,15 @@ public enum NodeType
 
         public ParseResult ParseStencilZFail(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseStencilZFailCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("StencilZFail", offset);
+            try { return ParseStencilZFailCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseStencilZFailCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 30;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -21112,6 +21682,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -21230,6 +21801,15 @@ public enum NodeType
 
         public ParseResult ParseColorMaterialCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseColorMaterialCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ColorMaterialCommand", offset);
+            try { return ParseColorMaterialCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseColorMaterialCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 40;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -21248,6 +21828,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -21510,6 +22091,15 @@ public enum NodeType
 
         public ParseResult ParseLightingCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseLightingCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("LightingCommand", offset);
+            try { return ParseLightingCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseLightingCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 41;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -21528,6 +22118,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -21646,6 +22237,15 @@ public enum NodeType
 
         public ParseResult ParseConservativeCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseConservativeCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ConservativeCommand", offset);
+            try { return ParseConservativeCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseConservativeCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 42;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -21664,6 +22264,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -21782,6 +22383,15 @@ public enum NodeType
 
         public ParseResult ParseAlphaTestCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseAlphaTestCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("AlphaTestCommand", offset);
+            try { return ParseAlphaTestCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseAlphaTestCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 44;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -21800,6 +22410,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -22062,6 +22673,15 @@ public enum NodeType
 
         public ParseResult ParseAlphaTestMode(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseAlphaTestModeCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("AlphaTestMode", offset);
+            try { return ParseAlphaTestModeCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseAlphaTestModeCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 43;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -22080,6 +22700,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -22282,6 +22903,15 @@ public enum NodeType
 
         public ParseResult ParseFogBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFogBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FogBlock", offset);
+            try { return ParseFogBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFogBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 50;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -22300,6 +22930,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -22680,6 +23311,15 @@ public enum NodeType
 
         public ParseResult ParseFogStateMode(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFogStateModeCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FogStateMode", offset);
+            try { return ParseFogStateModeCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFogStateModeCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 47;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -22698,6 +23338,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -22816,6 +23457,15 @@ public enum NodeType
 
         public ParseResult ParseFogMode(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFogModeCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FogMode", offset);
+            try { return ParseFogModeCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFogModeCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 45;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -22834,6 +23484,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -23114,6 +23765,15 @@ public enum NodeType
 
         public ParseResult ParseFogStateColor(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFogStateColorCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FogStateColor", offset);
+            try { return ParseFogStateColorCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFogStateColorCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 48;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -23132,6 +23792,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -23250,6 +23911,15 @@ public enum NodeType
 
         public ParseResult ParseFogStateDensity(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFogStateDensityCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FogStateDensity", offset);
+            try { return ParseFogStateDensityCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFogStateDensityCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 49;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -23268,6 +23938,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -23446,6 +24117,15 @@ public enum NodeType
 
         public ParseResult ParseFogStateRange(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFogStateRangeCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FogStateRange", offset);
+            try { return ParseFogStateRangeCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFogStateRangeCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 46;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -23464,6 +24144,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -23792,6 +24473,15 @@ public enum NodeType
 
         public ParseResult ParseSeparateSpecularCommand(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseSeparateSpecularCommandCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("SeparateSpecularCommand", offset);
+            try { return ParseSeparateSpecularCommandCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseSeparateSpecularCommandCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 51;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -23810,6 +24500,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -23928,6 +24619,15 @@ public enum NodeType
 
         public ParseResult ParseIncludeBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseIncludeBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("IncludeBlock", offset);
+            try { return ParseIncludeBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseIncludeBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 57;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -23946,6 +24646,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -24164,6 +24865,15 @@ public enum NodeType
 
         public ParseResult ParseProgramBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseProgramBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("ProgramBlock", offset);
+            try { return ParseProgramBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseProgramBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 56;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -24182,6 +24892,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -24493,6 +25204,15 @@ public enum NodeType
 
         public ParseResult ParseGrabPass(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseGrabPassCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("GrabPass", offset);
+            try { return ParseGrabPassCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseGrabPassCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 60;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -24511,6 +25231,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -24794,6 +25515,15 @@ public enum NodeType
 
         public ParseResult ParseUsePass(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseUsePassCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("UsePass", offset);
+            try { return ParseUsePassCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseUsePassCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 61;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -24812,6 +25542,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -24930,6 +25661,15 @@ public enum NodeType
 
         public ParseResult ParseCategoryBlock(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseCategoryBlockCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("CategoryBlock", offset);
+            try { return ParseCategoryBlockCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseCategoryBlockCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 69;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -24948,6 +25688,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -25462,6 +26203,15 @@ public enum NodeType
 
         public ParseResult ParseFallbackDecl(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseFallbackDeclCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("FallbackDecl", offset);
+            try { return ParseFallbackDeclCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseFallbackDeclCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 70;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -25480,6 +26230,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }
@@ -25742,6 +26493,15 @@ public enum NodeType
 
         public ParseResult ParseCustomEditorDecl(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return ParseCustomEditorDeclCore(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("CustomEditorDecl", offset);
+            try { return ParseCustomEditorDeclCore(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult ParseCustomEditorDeclCore(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = 71;
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -25760,6 +26520,7 @@ public enum NodeType
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }

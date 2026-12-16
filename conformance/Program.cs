@@ -37,8 +37,102 @@ class Program
             Console.WriteLine(DumpQueries(args[1], args.Skip(2).ToArray()));
             return 0;
         }
-        Console.Error.WriteLine("usage: Conformance --dump <file> | --selfcheck <inputs directory> | --query <file> <query> [query...]");
+        if (args.Length >= 2 && args[0] == "--profile")
+        {
+            return ProfileFile(args[1], args.Length >= 3 ? int.Parse(args[2]) : 15);
+        }
+        if (args.Length >= 2 && args[0] == "--bench")
+        {
+            return Bench(args[1], args.Length >= 3 ? int.Parse(args[2]) : 20);
+        }
+        Console.Error.WriteLine("usage: Conformance --dump <file> | --selfcheck <inputs directory> | --query <file> <query> [query...] | --profile <file> [top] | --bench <file> [rounds]");
         return 2;
+    }
+
+    /// <summary>Parses one input with ParserContext.Profile and prints the
+    /// per-element self time aggregates, hottest first.</summary>
+    static int ProfileFile(string path, int top)
+    {
+        var text = Normalize(File.ReadAllText(path));
+        var parser = new ShaderBodyParser();
+        // Warm up the JIT first: a cold first parse is dominated by method
+        // compilation and hides where the steady-state time goes.
+        parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
+        var ctx = new ParserContext { Profile = true };
+        parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), ctx);
+        if (ctx.ProfileRoot == null)
+        {
+            Console.WriteLine("no profile data");
+            return 1;
+        }
+
+        var totals = new Dictionary<string, (int calls, double total, double self, int cacheHits)>();
+        void Walk(ProfilerNode node)
+        {
+            totals.TryGetValue(node.Name, out var entry);
+            entry.calls++;
+            entry.total += node.DurationMs;
+            entry.self += node.SelfMs;
+            if (node.CacheHit) entry.cacheHits++;
+            totals[node.Name] = entry;
+            foreach (var child in node.Children) Walk(child);
+        }
+        Walk(ctx.ProfileRoot);
+
+        Console.WriteLine($"profile of {Path.GetFileName(path)} ({text.Length} chars)");
+        Console.WriteLine($"root {ctx.ProfileRoot.Name}: {ctx.ProfileRoot.DurationMs:F2} ms total, {ctx.ProfileRoot.SelfMs:F2} ms self");
+        Console.WriteLine($"  {"element",-28}{"calls",7}{"total ms",11}{"self ms",11}{"avg self us",13}{"cache hits",12}");
+        foreach (var kv in totals.OrderByDescending(kv => kv.Value.self).Take(top))
+        {
+            var v = kv.Value;
+            Console.WriteLine($"  {kv.Key,-28}{v.calls,7}{v.total,11:F2}{v.self,11:F2}{(v.self * 1000 / Math.Max(1, v.calls)),13:F1}{v.cacheHits,12}");
+        }
+        return 0;
+    }
+
+    /// <summary>Repeatable timing: best-of-N full parse plus incremental edits
+    /// in the memo modes. Compare with tiering off (DOTNET_TieredCompilation=0)
+    /// when numbers look surprising - tier-up timing skews microbenchmarks.</summary>
+    static int Bench(string path, int rounds)
+    {
+        var text = Normalize(File.ReadAllText(path));
+        var parser = new ShaderBodyParser();
+        for (int i = 0; i < 3; i++) parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
+
+        var sw = new System.Diagnostics.Stopwatch();
+        double best = double.MaxValue;
+        for (int r = 0; r < rounds; r++)
+        {
+            sw.Restart();
+            parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
+            best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
+        }
+        Console.WriteLine($"full parse: best {best:F3} ms over {rounds} rounds ({text.Length} chars)");
+
+        foreach (var mode in new[] { IncrementalMode.PackratMemo, IncrementalMode.Convergence, IncrementalMode.Both })
+        {
+            double bestInc = double.MaxValue;
+            int converged = 0;
+            for (int r = 0; r < Math.Max(3, rounds / 2); r++)
+            {
+                var inc = new IncrementalParser { Mode = mode };
+                inc.Parse(parser, text);
+                int pos = text.IndexOf('"') + 1;
+                var current = text;
+                converged = 0;
+                sw.Restart();
+                for (int k = 0; k < 20; k++)
+                {
+                    current = current.Substring(0, pos) + "x" + current.Substring(pos);
+                    inc.Parse(parser, new StringTextDocument(current), pos, 0, 1);
+                    pos++;
+                    if (inc.LastParseConverged) converged++;
+                }
+                bestInc = Math.Min(bestInc, sw.Elapsed.TotalMilliseconds);
+            }
+            Console.WriteLine($"incremental 20 edits [{mode}]: best {bestInc:F3} ms, converged {converged}/20");
+        }
+        return 0;
     }
 
     /// <summary>Runs each query against one input and dumps normalized matches:

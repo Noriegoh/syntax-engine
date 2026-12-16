@@ -1201,11 +1201,45 @@ namespace __NAMESPACE_NAME__
         /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
         public bool EnableDfaCache { get; set; } = true;
     }
+    /// <summary>Timing node for ParserContext.Profile: one per element parse call.</summary>
+    public class ProfilerNode
+    {
+        public string Name { get; set; }
+        public int Offset { get; set; }
+        public long StartTicks { get; set; }
+        public long DurationTicks { get; set; }
+        public long SelfTicks { get; set; }
+        public bool CacheHit { get; set; }
+        public List<ProfilerNode> Children { get; } = new List<ProfilerNode>();
+        public double DurationMs => DurationTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        public double SelfMs => SelfTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    }
     public class ParserContext
     {
         /// <summary>Points at the shared defaults unless the owning
         /// IncrementalParser (or a direct caller) assigns its own.</summary>
         public ParserOptions Options { get; set; } = ParserOptions.Default;
+        /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
+        public bool Profile { get; set; }
+        public ProfilerNode ProfileRoot { get; set; }
+        public List<ProfilerNode> ProfileStack { get; } = new List<ProfilerNode>();
+        public ProfilerNode BeginProfile(string name, int offset)
+        {
+            var node = new ProfilerNode { Name = name, Offset = offset, StartTicks = System.Diagnostics.Stopwatch.GetTimestamp() };
+            if (ProfileStack.Count > 0) ProfileStack[ProfileStack.Count - 1].Children.Add(node);
+            else ProfileRoot = node;
+            ProfileStack.Add(node);
+            return node;
+        }
+        public void EndProfile(ProfilerNode node)
+        {
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - node.StartTicks;
+            node.DurationTicks = elapsed;
+            long childrenTicks = 0;
+            foreach (var child in node.Children) childrenTicks += child.DurationTicks;
+            node.SelfTicks = Math.Max(0, elapsed - childrenTicks);
+            ProfileStack.RemoveAt(ProfileStack.Count - 1);
+        }
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
@@ -1649,9 +1683,16 @@ namespace __NAMESPACE_NAME__
         public List<QueryCapture> Captures { get; set; } = new List<QueryCapture>();
         public RedNode Node { get; set; }
     }
+    public enum QueryPatternType
+    {
+        Node,
+        Literal,
+        Wildcard,
+        Alternation
+    }
     public class QueryPattern
     {
-        public string Type { get; set; } // "node", "literal", "wildcard", "alternation"
+        public QueryPatternType Type { get; set; }
         public string NodeType { get; set; }
         public string LiteralValue { get; set; }
         public List<QueryPattern> Children { get; set; } = new List<QueryPattern>();
@@ -1866,17 +1907,17 @@ namespace __NAMESPACE_NAME__
             var token = tokens[index];
             if (token.Type == TokenType.WILDCARD)
             {
-                pattern = new QueryPattern { Type = "wildcard" };
+                pattern = new QueryPattern { Type = QueryPatternType.Wildcard };
                 index++;
             }
             else if (token.Type == TokenType.STRING)
             {
-                pattern = new QueryPattern { Type = "literal", LiteralValue = token.Value };
+                pattern = new QueryPattern { Type = QueryPatternType.Literal, LiteralValue = token.Value };
                 index++;
             }
             else if (token.Type == TokenType.IDENTIFIER)
             {
-                pattern = new QueryPattern { Type = "node", NodeType = token.Value };
+                pattern = new QueryPattern { Type = QueryPatternType.Node, NodeType = token.Value };
                 index++;
             }
             else if (token.Type == TokenType.LBRACKET)
@@ -1890,7 +1931,7 @@ namespace __NAMESPACE_NAME__
                     else index++;
                 }
                 if (index < tokens.Count) index++;
-                pattern = new QueryPattern { Type = "alternation", Alternatives = alts };
+                pattern = new QueryPattern { Type = QueryPatternType.Alternation, Alternatives = alts };
             }
             else if (token.Type == TokenType.LPAREN)
             {
@@ -1900,7 +1941,7 @@ namespace __NAMESPACE_NAME__
                 if (nextToken.Type == TokenType.IDENTIFIER || nextToken.Type == TokenType.WILDCARD)
                 {
                     string nodeType = (nextToken.Value == "_" || nextToken.Value == "*") ? null : nextToken.Value;
-                    string type = (nextToken.Value == "_" || nextToken.Value == "*") ? "wildcard" : "node";
+                    var type = (nextToken.Value == "_" || nextToken.Value == "*") ? QueryPatternType.Wildcard : QueryPatternType.Node;
                     index++;
                     var children = new List<QueryPattern>();
                     var predicates = new List<QueryPredicate>();
@@ -2421,9 +2462,9 @@ namespace __NAMESPACE_NAME__
 
         private static bool MatchPatternInner(RedNode node, QueryPattern pat, CaptureStack stack, Dictionary<int, string> ruleTokenNames)
         {
-            if (node == null && pat.Type != "wildcard") return false;
+            if (node == null && pat.Type != QueryPatternType.Wildcard) return false;
             int start = stack.Mark();
-            if (pat.Type == "wildcard")
+            if (pat.Type == QueryPatternType.Wildcard)
             {
                 if (!string.IsNullOrEmpty(pat.Capture))
                 {
@@ -2432,7 +2473,7 @@ namespace __NAMESPACE_NAME__
                 return EvaluatePredicates(pat, stack.Since(start));
             }
             if (node == null) return false;
-            if (pat.Type == "literal")
+            if (pat.Type == QueryPatternType.Literal)
             {
                 string textVal = node.Value;
                 if (textVal == pat.LiteralValue)
@@ -2445,7 +2486,7 @@ namespace __NAMESPACE_NAME__
                 }
                 return false;
             }
-            if (pat.Type == "alternation")
+            if (pat.Type == QueryPatternType.Alternation)
             {
                 foreach (var alt in pat.Alternatives)
                 {
@@ -2460,7 +2501,7 @@ namespace __NAMESPACE_NAME__
                 }
                 return false;
             }
-            if (pat.Type == "node")
+            if (pat.Type == QueryPatternType.Node)
             {
                 if (!string.IsNullOrEmpty(pat.NodeType) && pat.NodeType != "_")
                 {

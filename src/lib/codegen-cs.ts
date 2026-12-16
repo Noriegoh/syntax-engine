@@ -9,7 +9,8 @@ import {
   collectEnumMembers,
   BaseCodeGenerator,
   compileDFATransitions,
-  getRegexGeneratedId
+  getRegexGeneratedId,
+  hasLazyQuantifier
 } from './codegen-core';
 import { isSimpleCaseInsensitiveRegex } from './utils';
 
@@ -80,9 +81,12 @@ export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleI
   
   try {
     const { acceptingStateIds, transitions } = compileDFATransitions(regex);
-    
+    // Lazy patterns must stop at the first accepting position: a DFA naturally
+    // finds the longest match, which would make /A[\s\S]*?B/ swallow to the
+    // last B while the TS engine (a backtracking regex) stops at the first.
+    const lazy = hasLazyQuantifier(regex);
     const acceptingCases = acceptingStateIds
-      .map(id => `                case ${id}: finalMatchLength = i; break;`)
+      .map(id => lazy ? `                case ${id}: finalMatchLength = i; goto end_match;` : `                case ${id}: finalMatchLength = i; break;`)
       .join('\n');
     const acceptingStatesCases = acceptingCases;
     
@@ -2045,6 +2049,15 @@ ${choiceChecks.join("\n")}
     const instantiator = `SyntaxGreenNode.Create(NodeType.${elName}, NodeStructure.Node, results, ruleId, currentOffset - offset)`;
     return `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
+            // Profiling lives in a thin wrapper so the parse path stays unindented
+            // and unchanged; the extra call is negligible next to an element parse.
+            if (!ctx.Profile) return Parse${elName}Core(text, offset, memo, ctx);
+            var profilerNode = ctx.BeginProfile("${elName}", offset);
+            try { return Parse${elName}Core(text, offset, memo, ctx); }
+            finally { ctx.EndProfile(profilerNode); }
+        }
+        private ParseResult Parse${elName}Core(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
             int ruleId = ${el.id};
             if (memo.TryGet(ruleId, offset, out var cached))
             {
@@ -2063,6 +2076,7 @@ ${choiceChecks.join("\n")}
                             }
                         }
                     }
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
                     return cached;
                 }
             }

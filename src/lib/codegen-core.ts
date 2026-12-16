@@ -614,6 +614,28 @@ export interface CompiledDFATransitionConfig {
   }[];
 }
 
+/**
+ * True when the pattern contains a lazy quantifier (*?, +?, ??, {n,m}?).
+ * A DFA is inherently longest-match; for lazy patterns the target matcher must
+ * stop at the first accepting position instead (Perl-like leftmost-first for
+ * the common "scan until terminator" idiom, e.g. /CGPROGRAM[\s\S]*?ENDCG/).
+ */
+export function hasLazyQuantifier(regex: RegExp): boolean {
+  try {
+    const ast = regexpTree.parse(`/${regex.source}/${regex.flags.replace(/[gy]/g, '')}`);
+    let found = false;
+    regexpTree.traverse(ast, {
+      Repetition(path: any) {
+        const node = path.node ?? path;
+        if (node.quantifier && node.quantifier.greedy === false) found = true;
+      }
+    });
+    return found;
+  } catch {
+    return false;
+  }
+}
+
 export function compileDFATransitions(regex: RegExp): {
   acceptingStateIds: number[];
   transitions: CompiledDFATransitionConfig[];
