@@ -1,0 +1,854 @@
+package __PACKAGE_NAME__;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+
+/**
+ * Core runtime for the generated Java parser.
+ *
+ * Mirrors csharp-core.txt structurally: Java has no partial classes and only
+ * one public top-level type per file, so everything that is not
+ * grammar-specific lives as nested types of this class, and the generated
+ * parser (its own file) implements {@link IParserRunner}.
+ */
+public final class SyntaxEngineCore {
+    private SyntaxEngineCore() {}
+
+    // ======================================================================
+    // Cancellation
+    // ======================================================================
+
+    /** Cancellation token checked at element entry (Java has no built-in one). */
+    public static final class CancellationToken {
+        private volatile boolean cancelled;
+
+        public boolean isCancellationRequested() { return cancelled; }
+
+        public void cancel() { cancelled = true; }
+
+        public void throwIfCancellationRequested() {
+            if (cancelled) throw new CancellationException("parse cancelled");
+        }
+    }
+
+    // ======================================================================
+    // Green tree
+    // ======================================================================
+
+    public enum NodeStructure {
+        Literal,
+        Token,
+        Eof,
+        ErrorNode,
+        ZeroOrMore,
+        OneOrMore,
+        Node
+    }
+
+    /** Immutable parse tree node. Terminals hold a String value, nodes hold a
+     *  List of children. */
+    public static abstract class GreenNode {
+        public final int id;
+        public final NodeStructure structure;
+        public final Object value; // String or List<GreenNode>
+        public final int ruleId;
+        public final int width;
+
+        private static final AtomicInteger nextId = new AtomicInteger();
+
+        protected GreenNode(Object value, int ruleId, int width, NodeStructure structure) {
+            this.id = nextId.incrementAndGet();
+            this.value = value;
+            this.ruleId = ruleId;
+            this.width = width;
+            this.structure = structure;
+        }
+
+        /** The element type (generated enum constant): the stable identity.
+         *  ruleId is not identity - the node cache key omits it. */
+        public abstract Object typeObject();
+
+        public abstract GreenNode createWith(NodeStructure structure, Object value, int width);
+
+        public abstract RedNode createRedNode(RedNode parent, int offset);
+
+        @SuppressWarnings("unchecked")
+        public List<GreenNode> children() {
+            if (value instanceof List<?> list) return (List<GreenNode>) list;
+            return List.of();
+        }
+
+        public String asText() {
+            if (value instanceof String s) return s;
+            throw new IllegalStateException("This operation is only valid on a terminal token.");
+        }
+
+        public int asInteger() { return Integer.parseInt(asText()); }
+        public double asFloat() { return Double.parseDouble(asText()); }
+        public boolean asBoolean() { return Boolean.parseBoolean(asText()); }
+    }
+
+    static final class GreenNodeKey {
+        final Object type;
+        final NodeStructure structure;
+        final int width;
+        final Object value;
+
+        GreenNodeKey(Object type, NodeStructure structure, int width, Object value) {
+            this.type = type;
+            this.structure = structure;
+            this.width = width;
+            this.value = value;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (!(obj instanceof GreenNodeKey other)) return false;
+            if (!type.equals(other.type) || structure != other.structure || width != other.width) return false;
+            if (value == null && other.value == null) return true;
+            if (value == null || other.value == null) return false;
+            if (value instanceof String s1 && other.value instanceof String s2) return s1.equals(s2);
+            if (value instanceof List<?> l1 && other.value instanceof List<?> l2) {
+                if (l1.size() != l2.size()) return false;
+                for (int i = 0; i < l1.size(); i++) {
+                    GreenNode e1 = (GreenNode) l1.get(i);
+                    GreenNode e2 = (GreenNode) l2.get(i);
+                    if (e1 == null && e2 == null) continue;
+                    if (e1 == null || e2 == null || e1.id != e2.id) return false;
+                }
+                return true;
+            }
+            return value.equals(other.value);
+        }
+
+        @Override
+        public int hashCode() {
+            int hash = 17;
+            hash = hash * 23 + type.hashCode();
+            hash = hash * 23 + structure.ordinal();
+            hash = hash * 23 + width;
+            if (value instanceof String s) {
+                hash = hash * 23 + s.hashCode();
+            } else if (value instanceof List<?> list) {
+                for (Object child : list) {
+                    hash = hash * 23 + (child != null ? ((GreenNode) child).id : 0);
+                }
+            } else if (value != null) {
+                hash = hash * 23 + value.hashCode();
+            }
+            return hash;
+        }
+    }
+
+    /** Hash-consed green node: the cache key excludes ruleId (see AGENTS.md). */
+    public static final class SyntaxGreenNode<T extends Enum<T>> extends GreenNode {
+        public final T type;
+
+        private SyntaxGreenNode(T type, NodeStructure structure, Object value, int ruleId, int width) {
+            super(value, ruleId, width, structure);
+            this.type = type;
+        }
+
+        @Override
+        public Object typeObject() { return type; }
+
+        @Override
+        public GreenNode createWith(NodeStructure structure, Object value, int width) {
+            return create(type, structure, value, ruleId, width);
+        }
+
+        @Override
+        public RedNode createRedNode(RedNode parent, int offset) {
+            return new GenericSyntaxRedNode(this, parent, offset);
+        }
+
+        @Override
+        public String toString() { return String.valueOf(type); }
+
+        // Thread-local: parsing is typically per-thread (mirrors the C# cache).
+        private static final ThreadLocal<Map<GreenNodeKey, java.lang.ref.WeakReference<SyntaxGreenNode<?>>>> CACHE =
+            ThreadLocal.withInitial(HashMap::new);
+
+        @SuppressWarnings("unchecked")
+        public static <T extends Enum<T>> SyntaxGreenNode<T> create(T type, NodeStructure structure, Object value, int ruleId, int width) {
+            GreenNodeKey key = new GreenNodeKey(type, structure, width, value);
+            Map<GreenNodeKey, java.lang.ref.WeakReference<SyntaxGreenNode<?>>> cache = CACHE.get();
+            java.lang.ref.WeakReference<SyntaxGreenNode<?>> ref = cache.get(key);
+            if (ref != null) {
+                SyntaxGreenNode<?> cached = ref.get();
+                if (cached != null) return (SyntaxGreenNode<T>) cached;
+            }
+            SyntaxGreenNode<T> node = new SyntaxGreenNode<>(type, structure, value, ruleId, width);
+            cache.put(key, new java.lang.ref.WeakReference<>(node));
+            return node;
+        }
+
+        public static SyntaxGreenNode<BuiltinNodeType> createTerminal(NodeStructure structure, String value, int ruleId, int width) {
+            return create(BuiltinNodeType.None, structure, value, ruleId, width < 0 ? value.length() : width);
+        }
+    }
+
+    /** Runtime terminals have no grammar element type. The generated enum also
+     *  has a None member; this is only the fallback identity. */
+    public enum BuiltinNodeType { None }
+
+    // ======================================================================
+    // Parse results
+    // ======================================================================
+
+    public static final class ExpectedRule {
+        public final int ruleId;
+        public final String description;
+        public final String elementName;
+
+        public ExpectedRule(int ruleId, String description, String elementName) {
+            this.ruleId = ruleId;
+            this.description = description;
+            this.elementName = elementName;
+        }
+    }
+
+    public static final class ParseError {
+        public final String message;
+        public final int offset;
+        public final Integer recoveredOffset;
+        public final List<ExpectedRule> expectedRules;
+
+        public ParseError(String message, int offset, Integer recoveredOffset, List<ExpectedRule> expectedRules) {
+            this.message = message;
+            this.offset = offset;
+            this.recoveredOffset = recoveredOffset;
+            this.expectedRules = expectedRules;
+        }
+    }
+
+    public static final class ParseResult {
+        public boolean success;
+        public GreenNode node;
+        public int newOffset;
+        public String error;
+        public int ruleId;
+        public List<ParseError> recoveredErrors;
+        public int dependencyLimit;
+
+        private RedNode redNodeCache;
+
+        public RedNode root() {
+            if (redNodeCache != null) return redNodeCache;
+            if (node == null) return null;
+            redNodeCache = RedNode.createRedNode(node, null, 0);
+            return redNodeCache;
+        }
+    }
+
+    // ======================================================================
+    // Options and context
+    // ======================================================================
+
+    public static final class ParserOptions {
+        public static final ParserOptions Default = new ParserOptions();
+        public boolean enableRecovery = true;
+        public boolean populateExpectedRules = true;
+        public boolean enableDfaCache = true;
+    }
+
+    public static final class ParserContext {
+        public ParserOptions options = ParserOptions.Default;
+        public final List<Integer> activeRuleStack = new ArrayList<>();
+        public int maxOffset = -1;
+        public final List<ParseError> recoveredErrors = new ArrayList<>();
+        public boolean isRecoveringSkip = false;
+        public boolean forceRecover = false;
+        public final Map<Long, String> dfaCache = new HashMap<>();
+        public CancellationToken cancellationToken;
+        public int cancelledAtOffset = -1;
+
+        public void checkCancellation(int offset) {
+            if (cancellationToken != null && cancellationToken.isCancellationRequested()) {
+                cancelledAtOffset = offset;
+                cancellationToken.throwIfCancellationRequested();
+            }
+        }
+    }
+
+    // ======================================================================
+    // Text document
+    // ======================================================================
+
+    public interface TextDocument {
+        int length();
+        String text();
+        default char charAt(int offset) { return text().charAt(offset); }
+    }
+
+    public static final class StringTextDocument implements TextDocument {
+        private final String text;
+
+        public StringTextDocument(String text) {
+            this.text = text == null ? "" : text;
+        }
+
+        @Override public int length() { return text.length(); }
+        @Override public String text() { return text; }
+
+        /** Common prefix/suffix diff: {editOffset, removedLength, insertedLength}. */
+        public static int[] findDiff(String oldText, String newText) {
+            int max = Math.min(oldText.length(), newText.length());
+            int start = 0;
+            while (start < max && oldText.charAt(start) == newText.charAt(start)) start++;
+            int endOld = oldText.length(), endNew = newText.length();
+            while (endOld > start && endNew > start && oldText.charAt(endOld - 1) == newText.charAt(endNew - 1)) {
+                endOld--;
+                endNew--;
+            }
+            return new int[] { start, endOld - start, endNew - start };
+        }
+    }
+
+    // ======================================================================
+    // Spatial CST index (the memo)
+    // ======================================================================
+
+    public static final class CSTNode {
+        public final int ruleId;
+        public final int start;
+        public final int end;
+        public final int dependencyLimit;
+        public final ParseResult result;
+
+        public CSTNode(int ruleId, int start, int end, int dependencyLimit, ParseResult result) {
+            this.ruleId = ruleId;
+            this.start = start;
+            this.end = end;
+            this.dependencyLimit = dependencyLimit;
+            this.result = result;
+        }
+    }
+
+    public static class SpatialCSTIndex extends HashMap<String, ParseResult> {
+        public final Map<Integer, Map<Integer, CSTNode>> nodesByOffset = new HashMap<>();
+        public int totalNodes = 0;
+        public List<CSTNode> lastDiscardedNodes = new ArrayList<>();
+        public int lastInvalidatedStart = Integer.MAX_VALUE;
+        public int lastInvalidatedEnd = -1;
+
+        public ParseResult tryGet(int ruleId, int offset) {
+            Map<Integer, CSTNode> ruleMap = nodesByOffset.get(offset);
+            if (ruleMap == null) return null;
+            CSTNode node = ruleMap.get(ruleId);
+            return node == null ? null : node.result;
+        }
+
+        public boolean has(int ruleId, int offset) {
+            Map<Integer, CSTNode> ruleMap = nodesByOffset.get(offset);
+            return ruleMap != null && ruleMap.containsKey(ruleId);
+        }
+
+        public void trySet(int ruleId, int offset, ParseResult value) {
+            CSTNode node = new CSTNode(ruleId, offset, value.newOffset, value.dependencyLimit, value);
+            Map<Integer, CSTNode> ruleMap = nodesByOffset.computeIfAbsent(offset, k -> new HashMap<>());
+            if (!ruleMap.containsKey(ruleId)) totalNodes++;
+            ruleMap.put(ruleId, node);
+        }
+
+        @Override
+        public void clear() {
+            super.clear();
+            nodesByOffset.clear();
+            totalNodes = 0;
+            lastDiscardedNodes = new ArrayList<>();
+            lastInvalidatedStart = Integer.MAX_VALUE;
+            lastInvalidatedEnd = -1;
+        }
+
+        public void evictTainted() {
+            Map<Integer, Map<Integer, CSTNode>> next = new HashMap<>(nodesByOffset.size());
+            int nextTotal = 0;
+            for (Map.Entry<Integer, Map<Integer, CSTNode>> kvp : nodesByOffset.entrySet()) {
+                for (Map.Entry<Integer, CSTNode> ruleKvp : kvp.getValue().entrySet()) {
+                    ParseResult res = ruleKvp.getValue().result;
+                    if (res == null || !res.success || res.error != null || (res.recoveredErrors != null && !res.recoveredErrors.isEmpty())) {
+                        continue;
+                    }
+                    next.computeIfAbsent(kvp.getKey(), k -> new HashMap<>()).put(ruleKvp.getKey(), ruleKvp.getValue());
+                    nextTotal++;
+                }
+            }
+            nodesByOffset.clear();
+            nodesByOffset.putAll(next);
+            totalNodes = nextTotal;
+        }
+
+        /** Shifts/invalidates entries for one edit. */
+        public void applyEdit(int editOffset, int removedLength, int delta) {
+            Map<Integer, Map<Integer, CSTNode>> next = new HashMap<>(nodesByOffset.size());
+            int nextTotal = 0;
+            List<CSTNode> discarded = new ArrayList<>();
+            int minInvalid = Integer.MAX_VALUE, maxInvalid = -1;
+
+            for (Map.Entry<Integer, Map<Integer, CSTNode>> kvp : nodesByOffset.entrySet()) {
+                for (Map.Entry<Integer, CSTNode> ruleKvp : kvp.getValue().entrySet()) {
+                    CSTNode node = ruleKvp.getValue();
+                    if (node.start < editOffset) {
+                        if (node.dependencyLimit >= editOffset) {
+                            discarded.add(node);
+                            minInvalid = Math.min(minInvalid, node.start);
+                            maxInvalid = Math.max(maxInvalid, node.end);
+                            continue;
+                        }
+                        next.computeIfAbsent(node.start, k -> new HashMap<>(kvp.getValue().size())).put(ruleKvp.getKey(), node);
+                        nextTotal++;
+                    } else if (node.start >= editOffset && node.start < editOffset + removedLength) {
+                        discarded.add(node);
+                        minInvalid = Math.min(minInvalid, node.start);
+                        maxInvalid = Math.max(maxInvalid, node.end);
+                    } else {
+                        ParseResult shifted = new ParseResult();
+                        shifted.success = node.result.success;
+                        shifted.node = node.result.node;
+                        shifted.newOffset = node.result.newOffset + delta;
+                        shifted.error = node.result.error;
+                        shifted.ruleId = node.result.ruleId;
+                        shifted.dependencyLimit = node.dependencyLimit + delta;
+                        if (node.result.recoveredErrors != null) {
+                            List<ParseError> errs = new ArrayList<>();
+                            for (ParseError e : node.result.recoveredErrors) {
+                                errs.add(new ParseError(e.message, e.offset + delta, e.recoveredOffset == null ? null : e.recoveredOffset + delta, e.expectedRules));
+                            }
+                            shifted.recoveredErrors = errs;
+                        }
+                        CSTNode shiftedNode = new CSTNode(ruleKvp.getKey(), node.start + delta, node.end + delta, node.dependencyLimit + delta, shifted);
+                        next.computeIfAbsent(shiftedNode.start, k -> new HashMap<>(kvp.getValue().size())).put(ruleKvp.getKey(), shiftedNode);
+                        nextTotal++;
+                    }
+                }
+            }
+            nodesByOffset.clear();
+            nodesByOffset.putAll(next);
+            totalNodes = nextTotal;
+            lastDiscardedNodes = discarded;
+            lastInvalidatedStart = minInvalid;
+            lastInvalidatedEnd = maxInvalid;
+        }
+    }
+
+    // ======================================================================
+    // Red tree
+    // ======================================================================
+
+    /** Lazy, offset-aware view over the green tree. */
+    public static abstract class RedNode {
+        public GreenNode green;
+        public RedNode parent;
+        public int offset;
+
+        private Object valueCache;
+        private boolean valueResolved;
+
+        public RedNode(GreenNode green, RedNode parent, int offset) {
+            this.green = green;
+            this.parent = parent;
+            this.offset = offset;
+        }
+
+        public static RedNode createRedNode(GreenNode green, RedNode parent, int offset) {
+            if (green == null) return null;
+            return green.createRedNode(parent, offset);
+        }
+
+        public Object typeObject() { return green.typeObject(); }
+        public int ruleId() { return green.ruleId; }
+        public int start() { return offset; }
+        public int end() { return offset + green.width; }
+        public int width() { return green.width; }
+
+        public String value() {
+            Object val = childrenValue();
+            return val instanceof String s ? s : "";
+        }
+
+        public List<RedNode> children() {
+            Object val = childrenValue();
+            if (val instanceof List<?> list) {
+                @SuppressWarnings("unchecked")
+                List<RedNode> reds = (List<RedNode>) list;
+                return reds;
+            }
+            return List.of();
+        }
+
+        private Object childrenValue() {
+            if (valueResolved) return valueCache;
+            Object greenVal = green.value;
+            if (greenVal instanceof String s) {
+                valueCache = s;
+            } else if (greenVal instanceof List<?> greenChildren) {
+                int currentOffset = offset;
+                List<RedNode> redChildren = new ArrayList<>();
+                for (Object childGreen : greenChildren) {
+                    if (childGreen != null) {
+                        GreenNode child = (GreenNode) childGreen;
+                        redChildren.add(createRedNode(child, this, currentOffset));
+                        currentOffset += child.width;
+                    }
+                }
+                valueCache = redChildren;
+            } else {
+                valueCache = "";
+            }
+            valueResolved = true;
+            return valueCache;
+        }
+
+        @SuppressWarnings("unchecked")
+        public <T extends RedNode> T findChild(Class<T> type) {
+            for (RedNode child : children()) {
+                if (type.isInstance(child)) return (T) child;
+            }
+            return null;
+        }
+
+        public <T extends RedNode> List<T> findChildren(Class<T> type) {
+            List<T> out = new ArrayList<>();
+            for (RedNode child : children()) {
+                if (type.isInstance(child)) out.add(type.cast(child));
+            }
+            return out;
+        }
+    }
+
+    /** Red node with a typed green node. */
+    public static abstract class SyntaxRedNode<T extends Enum<T>> extends RedNode {
+        public SyntaxRedNode(SyntaxGreenNode<T> green, RedNode parent, int offset) {
+            super(green, parent, offset);
+        }
+
+        public T type() { return ((SyntaxGreenNode<T>) green).type; }
+    }
+
+    public static final class GenericSyntaxRedNode extends RedNode {
+        public GenericSyntaxRedNode(GreenNode green, RedNode parent, int offset) {
+            super(green, parent, offset);
+        }
+    }
+
+    // ======================================================================
+    // Matching helpers
+    // ======================================================================
+
+    public static final class ParserExtensions {
+        private ParserExtensions() {}
+
+        /** Anchored literal compare at the offset, no substring allocation. */
+        public static boolean matchLiteral(TextDocument text, int offset, String literal, boolean ignoreCase) {
+            String s = text.text();
+            if (offset + literal.length() > s.length()) return false;
+            return s.regionMatches(ignoreCase, offset, literal, 0, literal.length());
+        }
+
+        public static boolean matchCharacter(TextDocument text, int offset, char literal, boolean ignoreCase) {
+            if (offset >= text.length()) return false;
+            char c = text.charAt(offset);
+            if (ignoreCase) {
+                return Character.toLowerCase(c) == Character.toLowerCase(literal);
+            }
+            return c == literal;
+        }
+
+        /** Regex fallback (the DFA path is generated; this is only for patterns the DFA compiler rejects). */
+        public static String matchRegex(TextDocument text, int offset, java.util.regex.Pattern pattern) {
+            if (offset >= text.length()) return null;
+            java.util.regex.Matcher matcher = pattern.matcher(text.text());
+            matcher.region(offset, text.length());
+            matcher.useAnchoringBounds(false);
+            matcher.useTransparentBounds(true);
+            if (matcher.lookingAt()) return matcher.group();
+            return null;
+        }
+
+        /** First-set dispatch: can one of the ranges start at the offset? */
+        public static boolean firstSetMatches(TextDocument text, int offset, int[] ranges) {
+            if (ranges == null || ranges.length == 0 || offset >= text.length()) return true;
+            char c = text.charAt(offset);
+            for (int i = 0; i + 1 < ranges.length; i += 2) {
+                if (c >= ranges[i] && c <= ranges[i + 1]) return true;
+            }
+            return false;
+        }
+
+        /** Appends the terminal to the result list unless it is zero-width. */
+        public static void addIfValid(List<GreenNode> results, GreenNode node) {
+            if (node != null && (node.width > 0 || node.structure == NodeStructure.Eof)) {
+                results.add(node);
+            }
+        }
+
+        // ================================================================
+        // Recovery (mirrors TryRecover in csharp-core.txt)
+        // ================================================================
+
+        public interface RecoveryResult {
+            int getRecoveredOffset();
+            int getRecoveredRuleId();
+        }
+
+        /** Attempts error recovery from failStartOffset. Returns true when the
+         *  parser should continue (panicked cleared, currentOffset moved). */
+        public static boolean tryRecover(
+            TextDocument text,
+            IParserRunner parser,
+            int failStartOffset,
+            int ruleId,
+            int uniqueId,
+            String errorMsg,
+            int[] localMaxOffsetRef,
+            List<GreenNode> results,
+            int truncateResultsCount,
+            IntRef currentOffsetRef,
+            BoolRef panickedRef,
+            boolean hasCommitted,
+            ParserContext ctx,
+            ParseResultRef failResultRef)
+        {
+            failResultRef.value = null;
+            if (ctx != null && (ctx.isRecoveringSkip || !ctx.options.enableRecovery))
+            {
+                failResultRef.value = failResult(false, errorMsg, failStartOffset, ruleId, localMaxOffsetRef[0]);
+                return false;
+            }
+
+            boolean shouldRecover = hasCommitted || (ctx != null && ctx.forceRecover);
+
+            int recoveredOffset = -1;
+            int recoveredRuleId = -1;
+            // Sibling arrays never contain the rule itself, so no dedupe is needed
+            // for the initial fill; later stack-derived additions do overlap.
+            int[] sibs = parser.ruleNextSiblings().get(uniqueId);
+            List<Integer> candidateUniqueIds = new ArrayList<>((sibs == null ? 0 : sibs.length) + 1);
+            candidateUniqueIds.add(uniqueId);
+            if (sibs != null)
+            {
+                for (int sibId : sibs) candidateUniqueIds.add(sibId);
+            }
+            if (shouldRecover && ctx != null && ctx.activeRuleStack != null)
+            {
+                for (int sIdx = ctx.activeRuleStack.size() - 1; sIdx >= 0; sIdx--)
+                {
+                    int parentId = ctx.activeRuleStack.get(sIdx);
+                    if (parser.ruleIsLoop().contains(parentId) && !candidateUniqueIds.contains(parentId))
+                    {
+                        candidateUniqueIds.add(parentId);
+                    }
+                    int[] parentSibs = parser.ruleNextSiblings().get(parentId);
+                    if (parentSibs != null)
+                    {
+                        for (int sibId : parentSibs)
+                        {
+                            if (!candidateUniqueIds.contains(sibId)) candidateUniqueIds.add(sibId);
+                        }
+                    }
+                }
+            }
+
+            // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+            List<Integer> candidateRuleIds = new ArrayList<>(candidateUniqueIds.size());
+            for (int uid : candidateUniqueIds)
+            {
+                Integer mapped = parser.ruleIdMapping().get(uid);
+                candidateRuleIds.add(mapped != null ? mapped : uid);
+            }
+
+            if (shouldRecover && !candidateRuleIds.isEmpty())
+            {
+                var recoveryMemo = new SpatialCSTIndex();
+                var candidateCtx = new ParserContext();
+                candidateCtx.options = ctx != null ? ctx.options : ParserOptions.Default;
+                candidateCtx.cancellationToken = ctx != null ? ctx.cancellationToken : null;
+                if (ctx != null && ctx.activeRuleStack != null)
+                {
+                    candidateCtx.activeRuleStack.addAll(ctx.activeRuleStack);
+                }
+                candidateCtx.isRecoveringSkip = true;
+
+                int maxScanDep = failStartOffset;
+                int textLength = text.length();
+                for (int i = failStartOffset; i <= textLength; i++)
+                {
+                    for (int candId : candidateRuleIds)
+                    {
+                        ParseResult res = parser.parseRule(candId, text, i, recoveryMemo, candidateCtx);
+                        if (res != null && res.dependencyLimit > maxScanDep) maxScanDep = res.dependencyLimit;
+                        if (res != null && res.success && res.error == null && (res.newOffset > i || i == textLength))
+                        {
+                            recoveredOffset = i;
+                            recoveredRuleId = candId;
+                            break;
+                        }
+                    }
+                    if (recoveredOffset != -1) break;
+                }
+                localMaxOffsetRef[0] = Math.max(localMaxOffsetRef[0], recoveredOffset != -1 ? maxScanDep : textLength);
+            }
+
+            if (recoveredOffset != -1)
+            {
+                int len = recoveredOffset - failStartOffset;
+
+                // Refine only from the failed rule and its statically known next siblings.
+                int[] msgSibs = parser.ruleNextSiblings().get(uniqueId);
+                List<Integer> msgRuleIds = new ArrayList<>((msgSibs == null ? 0 : msgSibs.length) + 1);
+                msgRuleIds.add(uniqueId);
+                if (msgSibs != null)
+                {
+                    for (int sib : msgSibs) msgRuleIds.add(sib);
+                }
+                List<String> msgDescriptions = new ArrayList<>(msgRuleIds.size());
+                for (int uid : msgRuleIds)
+                {
+                    ExpectedRule[] templates = parser.ruleExpectations().get(uid);
+                    if (templates != null)
+                    {
+                        for (ExpectedRule t : templates)
+                        {
+                            if (t.description != null && !t.description.isEmpty() && !msgDescriptions.contains(t.description))
+                            {
+                                msgDescriptions.add(t.description);
+                            }
+                        }
+                    }
+                }
+
+                String elementName = "parser";
+                ExpectedRule[] ownTemplates = parser.ruleExpectations().get(uniqueId);
+                if (ownTemplates != null && ownTemplates.length > 0 && ownTemplates[0].elementName != null && !ownTemplates[0].elementName.isEmpty())
+                {
+                    elementName = ownTemplates[0].elementName;
+                }
+
+                String unexpected;
+                int messageDependencyEnd;
+                if (recoveredOffset > failStartOffset)
+                {
+                    unexpected = text.text().substring(failStartOffset, failStartOffset + len).trim();
+                    messageDependencyEnd = recoveredOffset;
+                }
+                else
+                {
+                    // Look ahead only as far as the next token.
+                    int scan = failStartOffset;
+                    while (scan < text.length() && Character.isWhitespace(text.charAt(scan))) scan++;
+                    int tokenStart = scan;
+                    while (scan < text.length() && !Character.isWhitespace(text.charAt(scan))) scan++;
+                    unexpected = scan > tokenStart ? text.text().substring(tokenStart, scan) : "EOF";
+                    messageDependencyEnd = scan;
+                }
+                // The message embeds this text: the cached result must declare the dependency.
+                localMaxOffsetRef[0] = Math.max(localMaxOffsetRef[0], messageDependencyEnd);
+
+                String refinedErrorMsg = errorMsg;
+                if (msgDescriptions.size() > 1)
+                {
+                    refinedErrorMsg = "Expected one of: " + String.join(", ", msgDescriptions) + ", got '" + unexpected + "'";
+                }
+                else if (msgDescriptions.size() == 1)
+                {
+                    String expectedDesc = msgDescriptions.get(0);
+                    String prefix = expectedDesc.toLowerCase().startsWith("expected") ? "" : "Expected ";
+                    refinedErrorMsg = prefix + expectedDesc + ", got '" + unexpected + "'";
+                }
+
+                String msg = "Syntax Error in " + elementName + ": " + refinedErrorMsg;
+                if (ctx != null)
+                {
+                    List<ExpectedRule> expectedRules = null;
+                    if (ctx.options.populateExpectedRules)
+                    {
+                        expectedRules = new ArrayList<>();
+                        List<String> expectedSeen = new ArrayList<>();
+                        for (int uid : candidateUniqueIds)
+                        {
+                            ExpectedRule[] templates = parser.ruleExpectations().get(uid);
+                            if (templates != null)
+                            {
+                                for (ExpectedRule t : templates)
+                                {
+                                    String key = t.ruleId + "|" + t.description + "|" + t.elementName;
+                                    if (!expectedSeen.contains(key))
+                                    {
+                                        expectedSeen.add(key);
+                                        expectedRules.add(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ctx.recoveredErrors.add(new ParseError(msg, failStartOffset, recoveredOffset, expectedRules));
+                }
+                results.add(SyntaxGreenNode.createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset));
+
+                if (recoveredRuleId == ruleId)
+                {
+                    ParseResult res = parser.parseRule(ruleId, text, recoveredOffset, new SpatialCSTIndex(), ctx);
+                    if (res != null && res.node != null) results.add(res.node);
+                    currentOffsetRef.value = res != null ? res.newOffset : recoveredOffset;
+                    panickedRef.value = false;
+                    return true;
+                }
+
+                currentOffsetRef.value = recoveredOffset;
+                panickedRef.value = false;
+                return true;
+            }
+
+            failResultRef.value = failResult(false, errorMsg, failStartOffset, ruleId, localMaxOffsetRef[0]);
+            return false;
+        }
+
+        private static ParseResult failResult(boolean success, String errorMsg, int offset, int ruleId, int dependencyLimit)
+        {
+            ParseResult r = new ParseResult();
+            r.success = success;
+            r.error = errorMsg;
+            r.newOffset = offset;
+            r.ruleId = ruleId;
+            r.dependencyLimit = dependencyLimit;
+            return r;
+        }
+    }
+
+    /** Mutable int passed through helper calls (Java has no ref parameters). */
+    public static final class IntRef { public int value; public IntRef(int v) { value = v; } }
+    /** Mutable boolean passed through helper calls. */
+    public static final class BoolRef { public boolean value; public BoolRef(boolean v) { value = v; } }
+    /** Mutable ParseResult passed through helper calls. */
+    public static final class ParseResultRef { public ParseResult value; }
+
+    // ======================================================================
+    // Parser runner contract
+    // ======================================================================
+
+    public static final class RuleIdSpace {
+        public static final int ElementCaseBase = 1_000_000;
+    }
+
+    public interface IParserRunner {
+        Map<Integer, Integer> ruleIdMapping();
+        Map<Integer, int[]> ruleNextSiblings();
+        Set<Integer> ruleIsLoop();
+        Map<Integer, ExpectedRule[]> ruleExpectations();
+
+        /** Maps a green node's type to the element id it was produced by.
+         *  Returns the element id or -1 (GreenNode.ruleId is not identity). */
+        int getElementRuleId(Object typeObject);
+
+        ParseResult parse(TextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+        ParseResult parseRule(int ruleId, TextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+    }
+}
