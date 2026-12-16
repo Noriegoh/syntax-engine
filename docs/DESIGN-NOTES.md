@@ -174,16 +174,26 @@ harness exists.
    - Measured **slower**: Both mode 13.2ms vs 11.3ms average over 100 edits on
      a 6.8KB shader input (Packrat 20.1 vs 18.1). Map mutation overhead beats
      rebuilding. Reverted.
-3. *Lazy offset translation.* Keep the index in the last full-parse coordinate
-   space plus a pending-edit list; translate offsets on lookup.
-   - Pros: `applyEdit` becomes O(1).
-   - Cons: every memo hit pays translation; newly parsed nodes live in current
-     coordinates, so the index would mix coordinate spaces (needs epoch tags);
-     invalidation still needs an O(nodes) scan without an interval index, and
-     Both mode scans for discarded nodes on every edit anyway. Likely a
-     regression for the default mode.
-   - If pursued: needs an interval index over node spans and epoch-tagged
-     entries - a project, not a tweak.
+3. *Lazy offset translation with a pending-edit list (implemented).* The
+   memo stays in the coordinates of the last compaction; edits are queued and
+   lookups go through `TranslatedMemo` (TS) / `TranslatedCSTIndex` (C#), which
+   inverse-map offsets, reject entries that could have observed edited text
+   (span + `dependencyLimit` checks mirroring `applyEdit`'s discard rules),
+   and forward-shift served results. Writes from a candidate parse stay in
+   the view and are discarded with it. Compaction (the O(memo) rebuild)
+   happens once every `MAX_PENDING` edits or before a fallback full parse.
+   - Measured (TS, 30 KB shader, 20 single-char edits): Both 39.4 -> 14.0 ms,
+     Convergence 1.9 -> 0.75 ms. C#: 16.0 -> 12.2 MB allocated per 20 edits.
+   - Invariants learned the hard way (the fuzz harness caught each):
+     - Compaction must apply queued edits at their *sequence* offsets: each
+       `applyEdit` transforms the index into the next coordinate space. The
+       base-mapped offset is only for validity checks.
+     - A lookup is served only if `forward(base) == requested offset`. The
+       mapping is ambiguous at insertion boundaries (a lookup exactly at an
+       insertion point maps to the entry that now starts after the inserted
+       text).
+     - An edit offset inside previously inserted text clamps to that edit's
+       start when mapped back.
 
 ## Convergence patch soundness
 

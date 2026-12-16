@@ -1184,6 +1184,128 @@ namespace __NAMESPACE_NAME__
             }
         }
     }
+
+    /// <summary>One queued edit kept by IncrementalParser: Offset is in sequence
+    /// coordinates (relative to the document after the preceding queued edits),
+    /// BaseStart/BaseEnd are the same span in the memo's coordinates.</summary>
+    public readonly struct PendingEdit
+    {
+        public int Offset { get; }
+        public int RemovedLength { get; }
+        public int InsertedLength { get; }
+        public int Delta => InsertedLength - RemovedLength;
+        public int BaseStart { get; }
+        public int BaseEnd { get; }
+
+        public PendingEdit(int offset, int removedLength, int insertedLength, int baseStart)
+        {
+            Offset = offset;
+            RemovedLength = removedLength;
+            InsertedLength = insertedLength;
+            BaseStart = baseStart;
+            BaseEnd = baseStart + removedLength;
+        }
+    }
+
+    public static class MemoOffsetMap
+    {
+        /// <summary>Inverse-maps an offset through queued edits (newest first).</summary>
+        public static int ToBase(IReadOnlyList<PendingEdit> pending, int offset)
+        {
+            int o = offset;
+            for (int i = pending.Count - 1; i >= 0; i--)
+            {
+                var p = pending[i];
+                if (o >= p.Offset + p.InsertedLength) o -= p.Delta;
+                else if (o > p.Offset) o = p.Offset; // inside inserted text: clamp
+            }
+            return o;
+        }
+    }
+
+    /// <summary>Memo view used while edits are queued instead of applied:
+    /// lookups translate current offsets back into the memo's coordinate space
+    /// and are rejected when the entry could have observed edited text. Writes
+    /// stay in this view and are discarded with it, so the shared memo is never
+    /// poisoned by a candidate parse. Mirrors the TS TranslatedMemo.</summary>
+    public class TranslatedCSTIndex : SpatialCSTIndex
+    {
+        private readonly SpatialCSTIndex _inner;
+        private readonly IReadOnlyList<PendingEdit> _pending;
+
+        public TranslatedCSTIndex(SpatialCSTIndex inner, IReadOnlyList<PendingEdit> pending)
+        {
+            _inner = inner;
+            _pending = pending;
+        }
+
+        private bool IsInvalid(int start, int dependencyLimit)
+        {
+            foreach (var p in _pending)
+            {
+                if (start < p.BaseStart)
+                {
+                    if (dependencyLimit >= p.BaseStart) return true;
+                }
+                else if (start < p.BaseEnd)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public override bool TryGet(int ruleId, int offset, out ParseResult cached)
+        {
+            if (base.TryGet(ruleId, offset, out cached)) return true;
+
+            int baseOffset = MemoOffsetMap.ToBase(_pending, offset);
+            if (!_inner.TryGet(ruleId, baseOffset, out var entry))
+            {
+                cached = null;
+                return false;
+            }
+            if (IsInvalid(baseOffset, entry.DependencyLimit))
+            {
+                cached = null;
+                return false;
+            }
+
+            int shift = 0;
+            foreach (var p in _pending)
+            {
+                if (p.BaseStart <= baseOffset) shift += p.Delta;
+            }
+            // The mapping is ambiguous at edit boundaries: only serve the entry
+            // if it actually starts here in the current document.
+            if (baseOffset + shift != offset)
+            {
+                cached = null;
+                return false;
+            }
+            if (shift == 0)
+            {
+                cached = entry;
+                return true;
+            }
+            cached = new ParseResult
+            {
+                Success = entry.Success,
+                Node = entry.Node,
+                NewOffset = entry.NewOffset + shift,
+                Error = entry.Error,
+                RuleId = entry.RuleId,
+                DependencyLimit = entry.DependencyLimit + shift,
+                RecoveredErrors = entry.RecoveredErrors?.Select(err => new ParseError
+                {
+                    Message = err.Message,
+                    Offset = err.Offset + shift,
+                    RecoveredOffset = err.RecoveredOffset.HasValue ? err.RecoveredOffset + shift : (int?)null
+                }).ToList()
+            };
+            return true;
+        }
+    }
     public enum IncrementalMode
     {
         None = 0,
@@ -1304,6 +1426,10 @@ namespace __NAMESPACE_NAME__
         // the document _lastResult was produced from.
         private List<TextEdit> _pendingEdits = new List<TextEdit>();
         private ITextDocument _pendingText = null;
+        // Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+        // Compaction applies them all at once, amortizing the O(memo) rebuild.
+        private List<PendingEdit> _pendingMemoEdits = new List<PendingEdit>();
+        private const int MaxPendingMemoEdits = 8;
         /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
         public IncrementalMode Mode { get; set; } = IncrementalMode.Both;
         /// <summary>Options assigned to every ParserContext this parser creates.
@@ -1320,6 +1446,7 @@ namespace __NAMESPACE_NAME__
             _failedParseEnd = -1;
             _pendingEdits.Clear();
             _pendingText = null;
+            _pendingMemoEdits.Clear();
             LastParseConverged = false;
         }
         /// <summary>Queue an edit. It is applied to the memo (and the document
@@ -1344,6 +1471,37 @@ namespace __NAMESPACE_NAME__
                 throw new InvalidOperationException(
                     "ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.");
             }
+        }
+
+        /// <summary>Records an edit in sequence coordinates without touching the memo.</summary>
+        private void QueueMemoEdit(int offset, int removedLength, int insertedLength)
+        {
+            int baseStart = MemoOffsetMap.ToBase(_pendingMemoEdits, offset);
+            _pendingMemoEdits.Add(new PendingEdit(offset, removedLength, insertedLength, baseStart));
+        }
+
+        /// <summary>Applies every queued edit to the memo in one pass (the O(memo) rebuild).</summary>
+        private void CompactPendingMemoEdits()
+        {
+            if (_pendingMemoEdits.Count == 0) return;
+            foreach (var p in _pendingMemoEdits)
+            {
+                if (p.RemovedLength > 0 || p.InsertedLength > 0)
+                {
+                    // Sequence offsets: each ApplyEdit leaves the index in the
+                    // coordinate space the next queued edit was expressed in.
+                    // BaseStart is only for TranslatedCSTIndex's validity checks.
+                    _memo.ApplyEdit(p.Offset, p.RemovedLength, p.Delta);
+                }
+            }
+            _pendingMemoEdits.Clear();
+        }
+
+        /// <summary>Drops the memo (non-persistent modes); queued edits describe it, so they go too.</summary>
+        private void ResetMemo()
+        {
+            _memo.Clear();
+            _pendingMemoEdits.Clear();
         }
         public ParseResult Parse(IParserRunner parser, string newText)
         {
@@ -1392,7 +1550,7 @@ namespace __NAMESPACE_NAME__
                 {
                     _failedParseEnd = -1;
                 }
-                if (Mode == IncrementalMode.Convergence) _memo.Clear();
+                if (Mode == IncrementalMode.Convergence) ResetMemo();
                 return _lastResult;
             }
             
@@ -1426,16 +1584,23 @@ namespace __NAMESPACE_NAME__
                 }
                 delta = prefixDelta;
 
-                // Apply every edit to the memo in sequence order. The public
-                // ApplyEdit overload also replaces _lastText, which the
-                // convergence check below still needs, so it is not used here.
+                // Record the edits instead of applying them: the whole-memo
+                // rebuild is deferred and amortized (see CompactPendingMemoEdits).
                 foreach (var edit in edits)
                 {
                     if (edit.RemovedLength > 0 || edit.InsertedLength > 0)
                     {
-                        _memo.ApplyEdit(edit.EditOffset, edit.RemovedLength, edit.Delta);
+                        QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength);
                     }
                 }
+            }
+
+            // Applying queued edits to the whole memo is the expensive part, so
+            // it is deferred: once enough edits accumulate they are compacted
+            // in one pass.
+            if (_pendingMemoEdits.Count >= MaxPendingMemoEdits)
+            {
+                CompactPendingMemoEdits();
             }
 
             // Entries in the failed tail (or produced via recovery/failure) can under-report
@@ -1465,7 +1630,20 @@ namespace __NAMESPACE_NAME__
                 // local: a failed candidate must not poison the fallback full
                 // parse below (context-dependent truncation, mixed coordinates),
                 // so the buffer is committed only once the patch is accepted.
-                var candidateMemo = new TransactionalCSTIndex(_memo);
+                // With queued memo edits the view also translates offsets; its
+                // writes are discarded with it (they are in current coordinates).
+                SpatialCSTIndex candidateMemo;
+                bool commitCandidate;
+                if (_pendingMemoEdits.Count > 0)
+                {
+                    candidateMemo = new TranslatedCSTIndex(_memo, _pendingMemoEdits);
+                    commitCandidate = false;
+                }
+                else
+                {
+                    candidateMemo = new TransactionalCSTIndex(_memo);
+                    commitCandidate = true;
+                }
                 var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateElementId, newText, candidateStart, candidateMemo, candidateCtx);
                 // A zero-width result is rejected: it can shrink trivia to
                 // nothing without re-checking the token boundary it was
@@ -1488,7 +1666,7 @@ namespace __NAMESPACE_NAME__
 
                     if (matched && replacedRoot != null)
                     {
-                        candidateMemo.Commit();
+                        if (commitCandidate) ((TransactionalCSTIndex)candidateMemo).Commit();
                         var finalResult = new ParseResult
                         {
                             Success = _lastResult.Success,
@@ -1508,7 +1686,7 @@ namespace __NAMESPACE_NAME__
                         _lastResult = finalResult;
                         _failedParseEnd = -1;
                         LastParseConverged = true;
-                        if (Mode == IncrementalMode.Convergence) _memo.Clear();
+                        if (Mode == IncrementalMode.Convergence) ResetMemo();
                         return finalResult;
                     }
                 }
@@ -1516,6 +1694,8 @@ namespace __NAMESPACE_NAME__
             // --- CONVERGENCE CHECK END ---
             
             // Run regular incremental parsing, the nodes didn't converge.
+            // The memo must be in current coordinates before a full parse writes into it.
+            CompactPendingMemoEdits();
             var ctx = new ParserContext { Options = Options };
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
@@ -1530,7 +1710,7 @@ namespace __NAMESPACE_NAME__
             {
                 _failedParseEnd = -1;
             }
-            if (Mode == IncrementalMode.Convergence) _memo.Clear();
+            if (Mode == IncrementalMode.Convergence) ResetMemo();
             return _lastResult;
         }
         /// <summary>Consumes edits queued with ApplyEdit through the convergence
@@ -1549,6 +1729,8 @@ namespace __NAMESPACE_NAME__
             {
                 throw new InvalidOperationException("No document has been parsed yet. Call Parse(parser, document) first.");
             }
+            // A re-parse reads the memo from offset 0: it must be current.
+            CompactPendingMemoEdits();
             var ctx = new ParserContext { Options = Options };
             var nextRes = parser.Parse(_lastText, 0, _memo, ctx);
             _lastResult = nextRes;

@@ -280,8 +280,96 @@ export class SpatialCSTIndex extends Map<string, ParseResult> {
   }
 }
 
-function getElementByName(name: string): SyntaxElement | undefined {
-  for (const el of SyntaxElement.registry.values()) {
+/**
+ * One queued edit kept by IncrementalParser: `offset` is in sequence
+ * coordinates (relative to the document after the preceding queued edits),
+ * `baseStart`/`baseEnd` are the same span in the memo's coordinates.
+ */
+interface PendingEdit {
+  offset: number;
+  removedLength: number;
+  insertedLength: number;
+  delta: number;
+  baseStart: number;
+  baseEnd: number;
+}
+
+/** Inverse-maps an offset through queued edits (newest first). */
+function mapOffsetToBase(pending: PendingEdit[], offset: number): number {
+  let o = offset;
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const p = pending[i];
+    if (o >= p.offset + p.insertedLength) {
+      o -= p.delta;
+    } else if (o > p.offset) {
+      // Inside inserted text: clamp to where it started.
+      o = p.offset;
+    }
+  }
+  return o;
+}
+
+/**
+ * Memo view used while edits are queued instead of applied: lookups translate
+ * current offsets back into the memo's coordinate space and are rejected when
+ * the entry could have observed edited text. Writes stay in this view and are
+ * discarded with it, so the shared memo is never poisoned by a candidate parse.
+ * Translation costs O(queued edits) per lookup; compaction bounds that.
+ */
+class TranslatedMemo extends SpatialCSTIndex {
+  constructor(private inner: SpatialCSTIndex, private pending: PendingEdit[]) {
+    super();
+  }
+
+  private toBase(offset: number): number {
+    return mapOffsetToBase(this.pending, offset);
+  }
+
+  /** True when an entry spanning [start, dependencyLimit) may have seen edited text. */
+  private isInvalid(start: number, dependencyLimit: number): boolean {
+    for (const p of this.pending) {
+      if (start < p.baseStart) {
+        if (dependencyLimit >= p.baseStart) return true;
+      } else if (start < p.baseEnd) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  override tryGet(ruleId: number, offset: number): ParseResult | undefined {
+    const local = super.tryGet(ruleId, offset);
+    if (local) return local;
+
+    const base = this.toBase(offset);
+    const entry = this.inner.tryGet(ruleId, base);
+    if (!entry) return undefined;
+    const dependencyLimit = entry.dependencyLimit !== undefined ? entry.dependencyLimit : entry.newOffset;
+    if (this.isInvalid(base, dependencyLimit)) return undefined;
+
+    let shift = 0;
+    for (const p of this.pending) {
+      if (p.baseStart <= base) shift += p.delta;
+    }
+    // Round-trip check: the mapping is ambiguous at edit boundaries (a lookup
+    // exactly at an insertion point maps to the entry that starts after the
+    // inserted text). Only serve the entry if it actually starts here now.
+    if (base + shift !== offset) return undefined;
+    if (shift === 0) return entry;
+    return {
+      ...entry,
+      newOffset: entry.newOffset + shift,
+      dependencyLimit: entry.dependencyLimit !== undefined ? entry.dependencyLimit + shift : undefined,
+      recoveredErrors: entry.recoveredErrors?.map(err => ({
+        ...err,
+        offset: err.offset + shift,
+        recoveredOffset: typeof err.recoveredOffset === 'number' ? err.recoveredOffset + shift : undefined
+      }))
+    };
+  }
+}
+
+function getElementByName(name: string): SyntaxElement | undefined {  for (const el of SyntaxElement.registry.values()) {
     if (el.name === name) {
       return el;
     }
@@ -446,6 +534,10 @@ export class IncrementalParser {
   // Offset where the last parse stopped failing, or -1 after a clean parse.
   // Entries at or after it were explored against broken text.
   private failedParseEnd: number = -1;
+  // Edits recorded but not yet applied to the memo (see TranslatedMemo).
+  // Compaction applies them all at once, amortizing the O(memo) rebuild.
+  private pendingEdits: PendingEdit[] = [];
+  private static readonly MAX_PENDING_EDITS = 8;
   /** Summary of the last parse call (see IncrementalParseStats). */
   public lastStats: IncrementalParseStats = IncrementalParser.emptyStats(IncrementalMode.Both);
   public options: ParserOptions;
@@ -477,6 +569,45 @@ export class IncrementalParser {
     }
   }
 
+  /** Maps a current offset back into the memo's coordinates through queued edits. */
+  private toBaseOffset(offset: number): number {
+    return mapOffsetToBase(this.pendingEdits, offset);
+  }
+
+  /** Records an edit in sequence coordinates without touching the memo. */
+  private queueEdit(offset: number, removedLength: number, insertedLength: number): void {
+    const baseStart = this.toBaseOffset(offset);
+    this.pendingEdits.push({
+      offset,
+      removedLength,
+      insertedLength,
+      delta: insertedLength - removedLength,
+      baseStart,
+      baseEnd: baseStart + removedLength
+    });
+  }
+
+  /** Applies every queued edit to the memo in one pass (the O(memo) rebuild). */
+  private compactPending(recordInvalidation?: () => void): void {
+    if (this.pendingEdits.length === 0) return;
+    for (const p of this.pendingEdits) {
+      if (p.removedLength > 0 || p.insertedLength > 0) {
+        // Sequence offsets: each applyEdit leaves the index in the coordinate
+        // space the next queued edit was expressed in. baseStart is only for
+        // the TranslatedMemo validity checks (it is in the original space).
+        this.memo.applyEdit(p.offset, p.removedLength, p.delta);
+        recordInvalidation?.();
+      }
+    }
+    this.pendingEdits = [];
+  }
+
+  /** Drops the memo (non-persistent modes); queued edits describe it, so they go too. */
+  private resetMemo(): void {
+    this.memo.clear();
+    this.pendingEdits = [];
+  }
+
   private finishStats(ctx: any, started: number) {
     this.lastStats.cacheHits = ctx?.cacheHits ?? 0;
     this.lastStats.cacheMisses = ctx?.cacheMisses ?? 0;
@@ -490,6 +621,7 @@ export class IncrementalParser {
     this.lastResult = null;
     this.lastContext = null;
     this.failedParseEnd = -1;
+    this.pendingEdits = [];
     this.lastStats = IncrementalParser.emptyStats(this.options.mode);
   }
 
@@ -552,7 +684,7 @@ export class IncrementalParser {
       
       // Clear memo if in non-persistent mode
       if (this.options.mode === IncrementalMode.Convergence) {
-        this.memo.clear();
+        this.resetMemo();
       }
 
       this.finishStats(ctx, started);
@@ -568,6 +700,12 @@ export class IncrementalParser {
       invalidStart = Math.min(invalidStart, this.memo.lastInvalidatedStart);
       invalidEnd = Math.max(invalidEnd, this.memo.lastInvalidatedEnd);
     };
+
+    // Applying queued edits to the whole memo is the expensive part, so it is
+    // deferred: once enough edits accumulate they are compacted in one pass.
+    if (this.pendingEdits.length >= IncrementalParser.MAX_PENDING_EDITS) {
+      this.compactPending(recordInvalidation);
+    }
 
     // Span of the changed text in the previous text's coordinates. Edit offsets
     // are expressed against the document as it was after the preceding edits, so
@@ -586,14 +724,9 @@ export class IncrementalParser {
         editStart = Math.min(editStart, oldOffset);
         editEnd = Math.max(editEnd, oldOffset + edit.removedLength);
         prefixDelta += edit.insertedText.length - edit.removedLength;
+        this.queueEdit(edit.editOffset, edit.removedLength, edit.insertedText.length);
       }
       delta = prefixDelta;
-
-      // Eagerly apply the precise event-driven edits
-      for (const edit of edits) {
-        this.memo.applyEdit(edit.editOffset, edit.removedLength, edit.insertedText.length - edit.removedLength);
-        recordInvalidation();
-      }
     } else {
       // Fallback: calculate the diff
       const diff = findDiff(this.lastText, newText);
@@ -601,10 +734,8 @@ export class IncrementalParser {
       editEnd = diff.editOffset + diff.removedLength;
       delta = diff.insertedText.length - diff.removedLength;
 
-      // Shift/invalidate the spatial CST index
       if (diff.removedLength > 0 || diff.insertedText.length > 0) {
-        this.memo.applyEdit(diff.editOffset, diff.removedLength, delta);
-        recordInvalidation();
+        this.queueEdit(diff.editOffset, diff.removedLength, diff.insertedText.length);
       }
     }
     this.lastStats.discardedNodes = discarded;
@@ -649,9 +780,21 @@ export class IncrementalParser {
         ctx.cacheHits = 0;
         ctx.cacheMisses = 0;
 
-        // Re-parse candidate at its original start offset
-        const txMemo = new TransactionalMemo(this.memo);
-        const result = candidateElement.parse(newText, candidateStart, txMemo, ctx);
+        // Reads fall through to the persistent memo while writes stay local, so
+        // a failed candidate cannot poison the fallback parse below. With queued
+        // edits the view also translates offsets; its writes are discarded with
+        // it (they are in current coordinates, not the memo's).
+        let memoView: Map<string, ParseResult>;
+        let commitView: (() => void) | null;
+        if (this.pendingEdits.length > 0) {
+          memoView = new TranslatedMemo(this.memo, this.pendingEdits);
+          commitView = null;
+        } else {
+          const tx = new TransactionalMemo(this.memo);
+          memoView = tx;
+          commitView = () => tx.commit();
+        }
+        const result = candidateElement.parse(newText, candidateStart, memoView, ctx);
 
         // Check if the result converged. A zero-width result is rejected: it
         // can shrink trivia to nothing without re-checking the token boundary
@@ -670,7 +813,7 @@ export class IncrementalParser {
           );
 
           if (replaceRes.matched && replaceRes.node) {
-            txMemo.commit();
+            commitView?.();
             const finalResult: ParseResult = {
               ...this.lastResult,
               ast: replaceRes.node,
@@ -688,7 +831,7 @@ export class IncrementalParser {
 
             // Clear memo if non-persistent
             if (this.options.mode === IncrementalMode.Convergence) {
-              this.memo.clear();
+              this.resetMemo();
             }
 
             this.emit({ type: 'converged', element: candidateElement.name, start: candidateStart, end: candidateEnd });
@@ -708,6 +851,8 @@ export class IncrementalParser {
     }
 
     // Fallback: Full top-down parse with the updated memo cache
+    // The memo must be in current coordinates before a full parse writes into it.
+    this.compactPending(recordInvalidation);
     ctx.cacheHits = 0;
     ctx.cacheMisses = 0;
     ctx.expectedPaths = [];
@@ -734,7 +879,7 @@ export class IncrementalParser {
 
     // Clear memo if non-persistent
     if (this.options.mode === IncrementalMode.Convergence) {
-      this.memo.clear();
+      this.resetMemo();
     }
 
     this.finishStats(ctx, started);
