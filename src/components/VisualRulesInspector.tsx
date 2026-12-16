@@ -1148,34 +1148,6 @@ export const VisualRulesInspector: React.FC<VisualRulesInspectorProps> = ({
                                  rule.type === 'eof' ? "EOF boundary: verifies the parser head has completed parsing the entire code document." : ""}
                               </p>
 
-                              {/* Recovery Boundaries Feature */}
-                              {rule.recoveryPatterns && rule.recoveryPatterns.length > 0 && (
-                                <div className="mt-2.5 pt-2 border-t border-white/5">
-                                  <details className="group border border-white/5 rounded-lg bg-black/20 overflow-hidden transition-all">
-                                    <summary className="flex items-center justify-between gap-1.5 px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-indigo-400 cursor-pointer hover:bg-white/[0.03] select-none list-none [&::-webkit-details-marker]:hidden">
-                                      <div className="flex items-center gap-1.5">
-                                        <Zap className="w-3.5 h-3.5 text-indigo-400" />
-                                        <span>Precomputed Recovery Patterns ({rule.recoveryPatterns.length})</span>
-                                      </div>
-                                      <span className="text-[10px] text-indigo-400/70 transition-transform duration-200 group-open:rotate-180 font-bold font-mono">
-                                        ▼
-                                      </span>
-                                    </summary>
-                                    <div className="px-3 pb-3 pt-2.5 border-t border-white/5 bg-black/10">
-                                      <div className="flex flex-wrap gap-1.5">
-                                        {rule.recoveryPatterns.map((pattern: any, pIdx: number) => (
-                                          <div
-                                            key={pIdx}
-                                            className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-black/30 border border-white/5 text-[10.5px] font-mono"
-                                          >
-                                            <RenderPattern val={pattern} onExplore={selectElementWithHistory} />
-                                          </div>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  </details>
-                                </div>
-                              )}
                             </div>
                           </div>
                         );

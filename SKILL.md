@@ -149,7 +149,6 @@ const trailingTrivia = Element('TrailingTriva')
 ### 2. Automatic Synced Backups
 Do not crowd rules and schemas with unnecessary custom recovery setups on every single element.
 * Built-in parsers naturally compute healing paths and automatically synchronize grammar sequences back using active `.EndScope(...)` bounds whenever parsing defects are matched.
-* Use explicit recovery helpers (like `.RecoverWith(...)`) primarily for complex deep segments that require structural sync anchors (e.g. scanning semicolon lines inside classes).
 
 ---
 

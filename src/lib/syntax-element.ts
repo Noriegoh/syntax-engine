@@ -30,7 +30,6 @@ export const GRAMMAR_SUGGESTIONS: SuggestionItem[] = [
   { label: 'WithError', insertText: 'WithError(', type: 'method', description: 'Attach a custom user-defined manual error message to the last defined rule' },
   { label: 'Inline', insertText: 'Inline()', type: 'method', description: 'Inline this element, copying its rules directly into any receiving element at runtime' },
   { label: 'InlinedElement', insertText: 'InlinedElement()', type: 'method', description: 'Helper to return a new anonymous, inlined SyntaxElement' },
-  { label: 'RecoverWith', insertText: 'RecoverWith(', type: 'method', description: 'Register explicit manual recovery delimiters for automated parser healing' },
   { label: 'MapToEnum', insertText: 'MapToEnum(', type: 'method', description: 'Map matched string tokens to target C# compilation enumerations' },
   { label: 'SeparatedBy', insertText: 'SeparatedBy(', type: 'method', description: 'Sequence matcher for elements separated by distinct separator literal/token' },
   { label: 'SeparatedByToken', insertText: 'SeparatedByToken(', type: 'method', description: 'Sequence matcher for elements separated by separator while skipping trivia' },
@@ -94,8 +93,6 @@ export interface Rule {
   primitiveType?: string;
   requiredIndices?: Set<number>;
   customErrorMessage?: string;
-  recoveryPatterns?: (string | RegExp | SyntaxElement)[];
-  recoveryStructuralBreak?: number;
   isBeginScope?: boolean;
   isEndScope?: boolean;
   parentElement?: SyntaxElement;
@@ -942,14 +939,6 @@ export class SyntaxElement {
   }
 
   // Builder Methods
-
-  public recoverySkipRules: any[] = [];
-
-  RecoverWith(...patterns: any[]): this {
-    this.checkInliningRecursion(patterns);
-    this.recoverySkipRules.push(...patterns);
-    return this;
-  }
 
   MapToEnum(enumName: string): this {
     if (this.isInlined) {

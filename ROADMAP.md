@@ -176,7 +176,10 @@ Idea backlog (not committed):
       children, and a captured node with width would make a parent's width
       smaller than the sum of its children. Needs a field side-channel keyed
       by rule id, not a tree node.
-- [ ] Custom error messages and recovery hints per element.
+- [x] Custom error messages per element (`WithError`), wired into TS errors
+      and the generated C# recovery messages. Per-element recovery hints were
+      dropped: `RecoverWith` was never consumed by the recovery scan, which
+      derives sync points from static follow rules instead.
 - [x] Incremental observation hooks: `IncrementalParser.lastStats`
       (`IncrementalParseStats`: converged, fallbackReason, candidate,
       discardedNodes, cache hits/misses, memo size, duration) and an optional
