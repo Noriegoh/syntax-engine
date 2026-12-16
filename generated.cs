@@ -1303,6 +1303,11 @@ namespace SyntaxEngine.Core
         private ParseResult _lastResult = null;
         // Offset where the last parse stopped failing, or -1 after a clean parse.
         private int _failedParseEnd = -1;
+        // Edits queued by ApplyEdit, consumed by the next Parse(parser). The
+        // text they lead to is kept separately so _lastText keeps describing
+        // the document _lastResult was produced from.
+        private List<TextEdit> _pendingEdits = new List<TextEdit>();
+        private ITextDocument _pendingText = null;
         /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
         public IncrementalMode Mode { get; set; } = IncrementalMode.Both;
         /// <summary>Options assigned to every ParserContext this parser creates.
@@ -1317,19 +1322,30 @@ namespace SyntaxEngine.Core
             _memo.Clear();
             _lastResult = null;
             _failedParseEnd = -1;
+            _pendingEdits.Clear();
+            _pendingText = null;
             LastParseConverged = false;
         }
+        /// <summary>Queue an edit. It is applied to the memo (and the document
+        /// advances) on the next Parse(parser) call, which runs the convergence
+        /// check for the whole queued batch. Do not mix with the Parse overloads
+        /// that take explicit edits.</summary>
         public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
         {
-            int delta = insertedLength - removedLength;
-            if (removedLength > 0 || insertedLength > 0)
+            _pendingEdits.Add(new TextEdit(editOffset, removedLength, insertedLength));
+            _pendingText = newText;
+        }
+        private void EnsureNoPendingEdits()
+        {
+            if (_pendingEdits.Count > 0)
             {
-                _memo.ApplyEdit(editOffset, removedLength, delta);
+                throw new InvalidOperationException(
+                    "ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.");
             }
-            _lastText = newText;
         }
         public ParseResult Parse(IParserRunner parser, string newText)
         {
+            EnsureNoPendingEdits();
             var newTextStr = new StringTextDocument(newText);
             if (_lastText == null)
             {
@@ -1347,6 +1363,7 @@ namespace SyntaxEngine.Core
         /// after the preceding edits.</summary>
         public ParseResult Parse(IParserRunner parser, ITextDocument newText, IReadOnlyList<TextEdit> edits)
         {
+            EnsureNoPendingEdits();
             LastParseConverged = false;
 
             // Baseline: full parse without the persistent memo (the memo is left untouched).
@@ -1514,8 +1531,18 @@ namespace SyntaxEngine.Core
             if (Mode == IncrementalMode.Convergence) _memo.Clear();
             return _lastResult;
         }
+        /// <summary>Consumes edits queued with ApplyEdit through the convergence
+        /// path, or re-parses the current document when nothing is queued.</summary>
         public ParseResult Parse(IParserRunner parser)
         {
+            if (_pendingEdits.Count > 0)
+            {
+                var edits = _pendingEdits;
+                var text = _pendingText;
+                _pendingEdits = new List<TextEdit>();
+                _pendingText = null;
+                return Parse(parser, text, edits);
+            }
             if (_lastText == null)
             {
                 throw new InvalidOperationException("No document has been parsed yet. Call Parse(parser, document) first.");

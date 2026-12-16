@@ -313,7 +313,22 @@ class Program
                 var batch = new List<TextEdit>();
                 void Flush()
                 {
-                    var inc = parser.Parse(runner, new StringTextDocument(current), batch);
+                    // Alternate the two ways of delivering one batch: explicit
+                    // edits in the parse call, and edits queued via ApplyEdit
+                    // then consumed by Parse(parser). Both must equal a fresh parse.
+                    ParseResult inc;
+                    if (batches % 2 == 0)
+                    {
+                        inc = parser.Parse(runner, new StringTextDocument(current), batch);
+                    }
+                    else
+                    {
+                        foreach (var edit in batch)
+                        {
+                            parser.ApplyEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength, new StringTextDocument(current));
+                        }
+                        inc = parser.Parse(runner);
+                    }
                     var fresh = new IncrementalParser { Mode = IncrementalMode.None }.Parse(runner, current);
                     var incDump = DumpResult(inc, includeMessages: true);
                     var freshDump = DumpResult(fresh, includeMessages: true);

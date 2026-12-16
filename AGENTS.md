@@ -46,7 +46,9 @@ editors and AI agents.
   every memo mode; the memo's `lastDiscardedNodes` only holds the last edit's
   discards. The C# `IncrementalParser` exposes the same batch overload
   (`Parse(parser, newText, IReadOnlyList<TextEdit>)`); the single-edit overload
-  delegates to it.
+  delegates to it. `ApplyEdit` only queues edits: the next `Parse(parser)`
+  consumes the queue through the convergence path, and mixing it with the
+  explicit-edit overloads throws.
 - **A failed convergence candidate must not poison the memo.** The TS engine
   re-parses candidates through `TransactionalMemo` and commits only on success
   (a memo key is `(ruleId, offset)` with no context, so a context-dependent
