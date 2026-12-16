@@ -6,6 +6,7 @@ import {
   formatChar, 
   escapeString, 
   collectElements,
+  collectEnumMembers,
   BaseCodeGenerator,
   compileDFATransitions,
   getRegexGeneratedId
@@ -666,25 +667,13 @@ export function generateStronglyTypedNodeClasses(rootElement: SyntaxElement, nam
   let enumsCode = "";
   for (const el of elements) {
     if (el.isEnumTarget && el.enumName) {
-      const enumValues = new Set<string>();
-      for (const rule of el.rules) {
-        if (rule.type === 'choice') {
-          for (const choice of rule.value) {
-            if (typeof choice === 'string') {
-              const sanitized = sanitize(choice);
-              if (sanitized && sanitized !== "_") {
-                enumValues.add(sanitized);
-              }
-            } else if (choice instanceof SyntaxElement) {
-              const label = choice.rules.length > 0 ? choice.rules[choice.rules.length - 1].label : null;
-              if (label) enumValues.add(label);
-              else enumValues.add(sanitize(choice.name));
-            }
-          }
-        }
-      }
-      
-      enumsCode += `    public enum ${el.enumName}\n    {\n        None,\n${Array.from(enumValues).map(v => `        ${v}`).join(",\n")}\n    }\n\n`;
+      // Shared with the diagnostics pass so every target derives members the
+      // same way. No implicit sentinel: a grammar that wants None declares it.
+      const enumValues = Array.from(new Set(
+        collectEnumMembers(el).map(m => m.member).filter(m => m && m !== "_")
+      ));
+      const memberLines = enumValues.map(v => `        ${v}`).join(",\n");
+      enumsCode += `    public enum ${el.enumName}\n    {\n${memberLines}${memberLines ? "\n" : ""}    }\n\n`;
     }
   }
 
@@ -803,7 +792,7 @@ ${enumsCode}${visibleElements.map(el => {
     // Enum helper logic inside the class
     let enumHelper = "";
     if (el.isEnumTarget && el.enumName) {
-       enumHelper = `\n        private ${el.enumName}? _kindCache = null;\n        public ${el.enumName} Kind\n        {\n            get\n            {\n                if (_kindCache.HasValue) return _kindCache.Value;\n                string val = this.Value;\n                ${el.enumName} result = ${el.enumName}.None;\n                Enum.TryParse(val, true, out result);\n                _kindCache = result;\n                return result;\n            }\n        }\n`;
+       enumHelper = `\n        private ${el.enumName}? _kindCache = null;\n        public ${el.enumName} Kind\n        {\n            get\n            {\n                if (_kindCache.HasValue) return _kindCache.Value;\n                string val = this.Value;\n                ${el.enumName} result;\n                // Unmatched values fall back to default (the first member).\n                Enum.TryParse(val, true, out result);\n                _kindCache = result;\n                return result;\n            }\n        }\n`;
     }
 
     return `    public class ${elName}Node : SyntaxRedNode

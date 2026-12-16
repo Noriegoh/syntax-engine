@@ -1,5 +1,5 @@
 import { SyntaxElement, RuleHelper } from "./syntax-element";
-import { sanitize } from "./codegen-core";
+import { collectEnumMembers } from "./codegen-core";
 import { isSimpleCaseInsensitiveRegex, matchRegex } from "./utils";
 
 export interface Diagnostic {
@@ -395,7 +395,9 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
     }
 
     // Rule D: Regex inside an Enum-mapped SyntaxElement (Warning)
-    if (el.isEnumTarget) {
+    // Requires a name: MapToEnum() without one sets isEnumTarget but no target
+    // emits an enum for it (codegen guards on enumName too).
+    if (el.isEnumTarget && el.enumName) {
       let notLiteral = false;
       let regexPattern = "";
       for (const rule of el.rules) {
@@ -425,27 +427,13 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
         });
       }
 
-      // Enum member hazards: the C# emitter builds the enum members from the
-      // choice alternatives, silently dropping empty ones and collapsing
-      // duplicates into a Set.
+      // Enum member hazards: targets build the enum members from the choice
+      // alternatives (collectEnumMembers), silently dropping empty ones and
+      // collapsing duplicates.
       const memberSources = new Map<string, string[]>();
-      for (const rule of el.rules) {
-        if (rule.type !== 'choice' || !Array.isArray(rule.value)) continue;
-        for (const choice of rule.value) {
-          let source: string | null = null;
-          let member = "";
-          if (typeof choice === 'string') {
-            source = choice;
-            member = sanitize(choice);
-          } else if (choice instanceof SyntaxElement) {
-            const label = choice.rules.length > 0 ? choice.rules[choice.rules.length - 1].label : null;
-            source = label || choice.name;
-            member = label || sanitize(choice.name);
-          }
-          if (source === null) continue;
-          if (!memberSources.has(member)) memberSources.set(member, []);
-          memberSources.get(member)!.push(source);
-        }
+      for (const { member, source } of collectEnumMembers(el)) {
+        if (!memberSources.has(member)) memberSources.set(member, []);
+        memberSources.get(member)!.push(source);
       }
 
       for (const [member, sources] of memberSources.entries()) {
@@ -455,13 +443,6 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
             nodeName: elName,
             message: `Enum member dropped: alternative "${sources[0]}" sanitizes to "${member}" and is silently omitted from enum ${el.enumName}.`,
             suggestion: "Use an alternative that yields a valid C# identifier (letters, digits, underscores, not starting with a digit)."
-          });
-        } else if (member === "None") {
-          diagnostics.push({
-            type: "warning",
-            nodeName: elName,
-            message: `Enum member collision: alternative "${sources[0]}" maps to "None", which is the generated enum's sentinel member.`,
-            suggestion: "Rename the alternative or the enum value so it does not shadow the None default."
           });
         } else if (member === el.enumName) {
           diagnostics.push({

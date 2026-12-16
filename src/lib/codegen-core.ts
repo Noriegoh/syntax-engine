@@ -41,6 +41,29 @@ export function escapeString(str: any): string {
 }
 
 /**
+ * Enum members derived from an element's choice alternatives, as every target
+ * sees them: strings are sanitized, chained elements use the label of their
+ * last rule (or their sanitized name). `source` is the alternative as written,
+ * for diagnostics. Members that sanitize to nothing are returned too (as ""
+ * or "_") so callers can report or drop them explicitly.
+ */
+export function collectEnumMembers(el: SyntaxElement): { member: string; source: string }[] {
+  const members: { member: string; source: string }[] = [];
+  for (const rule of el.rules) {
+    if (rule.type !== 'choice' || !Array.isArray(rule.value)) continue;
+    for (const choice of rule.value) {
+      if (typeof choice === 'string') {
+        members.push({ member: sanitize(choice), source: choice });
+      } else if (choice instanceof SyntaxElement) {
+        const label = choice.rules.length > 0 ? choice.rules[choice.rules.length - 1].label : null;
+        members.push({ member: label || sanitize(choice.name), source: label || choice.name });
+      }
+    }
+  }
+  return members;
+}
+
+/**
  * Collects all unique SyntaxElements reachable from root.
  */
 export function collectElements(root: SyntaxElement): SyntaxElement[] {

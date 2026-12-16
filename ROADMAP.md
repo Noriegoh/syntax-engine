@@ -153,12 +153,16 @@ Idea backlog (not committed):
       diagnostic).
       (C# red nodes have no `_fields` map - fields are typed properties - so
       there is nothing to mirror.)
-- [x] Enum mapping diagnostics: for `MapToEnum` elements the emitter builds
-      members from choice alternatives, silently dropping empty ones and
-      collapsing duplicates. Diagnostics now reports members that sanitize to
-      nothing, collide with the `None` sentinel, equal the enum's own name
-      (invalid C#: CS0542), or collapse several alternatives into one member.
-      (Scope APIs were removed together with the scope pipeline.)
+- [x] Enum mapping diagnostics and shared derivation:
+      `collectEnumMembers` (codegen-core) is the single source of truth for
+      how targets derive enum members from choice alternatives; the C# emitter
+      and diagnostics both use it. Diagnostics reports members that sanitize
+      to nothing, equal the enum's own name (invalid C#: CS0542), or collapse
+      several alternatives into one member - only for elements that actually
+      emit an enum (`MapToEnum` with a name). The generator no longer adds a
+      `None` sentinel: a grammar that wants it declares it, and the `Kind`
+      helper falls back to `default`. (Scope APIs were removed with the scope
+      pipeline.)
 - [x] More expressive assertions / lookahead / negative matching (messages
       and validation; capturing lookahead is out of scope, see below):
       - `Not`/`Assert` failure messages now name the pattern(s), in both the
