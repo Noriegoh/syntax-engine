@@ -2121,17 +2121,22 @@ export class SyntaxElement {
     return info;
   }
 
-  /** False only when the alternative provably cannot start at the offset. */
-  private static canStartPattern(first: FirstInfo | null, text: string, offset: number): boolean {
-    if (!first || first.unknown) return true;
-    if (SyntaxElement.firstMatches(first, text, offset) !== false) return true;
-    if (first.nullable) return true;
-    // Leading trivia may precede the token: only skip when it provably cannot
-    // match here (unknown trivia shapes keep the attempt).
+  /** Can default leading trivia match at this offset? Computed once per
+   *  alternative sweep, not once per alternative. */
+  public static canStartAfterTrivia(text: string, offset: number): boolean {
     const triviaFirst = SyntaxElement.getDefaultTriviaFirstInfo();
     if (!triviaFirst) return false;
     if (triviaFirst.unknown) return true;
     return SyntaxElement.firstMatches(triviaFirst, text, offset) !== false;
+  }
+
+  /** False only when the alternative provably cannot start at the offset. */
+  private static canStartPattern(first: FirstInfo | null, text: string, offset: number, triviaMayMatch: boolean): boolean {
+    if (!first || first.unknown) return true;
+    if (SyntaxElement.firstMatches(first, text, offset) !== false) return true;
+    if (first.nullable) return true;
+    // Leading trivia may precede the token: the sweep computed this once.
+    return triviaMayMatch;
   }
 
   public gatherFollowPatterns(rules: Rule[], startIndex: number, visitedElements: Set<number>): [any[], number] {
@@ -2801,10 +2806,11 @@ export class SyntaxElement {
         errors: ParseError[]; 
       } | null = null;
 
+      const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, currentOffset);
       for (let patIdx = 0; patIdx < patterns.length; patIdx++) {
         const pattern = patterns[patIdx];
         // Skip alternatives that provably cannot start here (first-set dispatch).
-        if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, patIdx), text, currentOffset)) {
+        if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, patIdx), text, currentOffset, triviaMayMatch)) {
           localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
           continue;
         }
@@ -2982,9 +2988,10 @@ export class SyntaxElement {
       if (isArray) {
         if (ctx) ctx.choiceDepth = (ctx.choiceDepth || 0) + 1;
         try {
+          const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, currentOffset);
           for (let altIdx = 0; altIdx < rule.value.length; altIdx++) {
             const pattern = rule.value[altIdx];
-            if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset)) {
+            if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset, triviaMayMatch)) {
               localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
               continue;
             }
@@ -3063,9 +3070,10 @@ export class SyntaxElement {
       if (isArray) {
         if (ctx) ctx.choiceDepth = (ctx.choiceDepth || 0) + 1;
         try {
+          const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, currentOffset);
           for (let altIdx = 0; altIdx < rule.value.length; altIdx++) {
             const pattern = rule.value[altIdx];
-            if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset)) {
+            if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset, triviaMayMatch)) {
               localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
               continue;
             }
