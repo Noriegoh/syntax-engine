@@ -104,9 +104,30 @@ approximate and methodology-dependent.
   11.3 ms/edit), DFA cache pre-sizing (no gain), including `ruleId` in the
   green cache key (less sharing; the old fast path had been patching the
   wrong node).
+- **CST query engine** (valid_shader, 8 queries, best-of-8):
+  - Cache keyed by query text (plus token names) instead of the `CSTQuery`
+    instance: a fresh query per render used to re-walk the tree. Warm runs
+    went from ~420 ms to ~2.7 ms for 800 query runs (~150x).
+  - Lazy candidate traversal (a wrapper-flattening cursor) instead of
+    materializing each node's subtree: cold queries ~30% faster.
+  - Capture stack mutated in place (backtracking truncates it), normalized
+    name memoization, compiled predicate regexes cached, field reflection
+    cached per pattern.
+  - `RedNode.Children` returns a shared empty list for terminals.
+- **`ParserContext.Options` points at a shared `ParserOptions.Default`**
+  instead of allocating one per context (the parser assigns its own
+  `Options` into the contexts it creates). No measurable parse-time win on
+  its own; it removes a per-context allocation and makes the parser the
+  single owner of the setting.
+- **`ExpectedRule` is one readonly struct** shared by the static
+  expectation table and the per-error payload (was two identical classes).
 - **Benchmark methodology matters:** global warm-up plus best-of-10-rounds
   reporting. Tiered JIT and CPU frequency drift make averages
-  non-comparable across scenarios.
+  non-comparable across scenarios. A measured "3x parse regression" from
+  these changes disappeared with `DOTNET_TieredCompilation=0` (old 0.56-0.60
+  vs new 0.54-0.55 ms), i.e. it was tier-up timing in the microbenchmark,
+  not code cost. Compare with tiering off when a change looks suspiciously
+  slow.
 
 ## Porting checklist for a new target
 

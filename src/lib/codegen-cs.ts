@@ -979,9 +979,9 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
         descriptions.push(SyntaxElement.getPatternDescription(rule.value));
       }
       const templates = descriptions.map(d =>
-        `new ExpectedRuleTemplate { RuleId = ${rule.id}, Description = "${escapeString(d)}", ElementName = "${escapeString(el.name)}" }`
+        `new ExpectedRule { RuleId = ${rule.id}, Description = "${escapeString(d)}", ElementName = "${escapeString(el.name)}" }`
       );
-      ruleExpectationEntries.push(`            { ${uId}, new ExpectedRuleTemplate[] { ${templates.join(", ")} } }`);
+      ruleExpectationEntries.push(`            { ${uId}, new ExpectedRule[] { ${templates.join(", ")} } }`);
     });
   });
 
@@ -2370,7 +2370,7 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
         };
 
-        private static readonly Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations = new Dictionary<int, ExpectedRuleTemplate[]>
+        private static readonly Dictionary<int, ExpectedRule[]> RuleExpectations = new Dictionary<int, ExpectedRule[]>
         {
 ${ruleExpectationsMapping}
         };
@@ -2385,7 +2385,7 @@ ${elementRuleIdsMapping}
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
-        Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
+        Dictionary<int, ExpectedRule[]> IParserRunner.RuleExpectations => RuleExpectations;
         bool IParserRunner.TryGetElementRuleId(object typeObject, out int elementId)
         {
             if (typeObject is NodeType type && ElementRuleIds.TryGetValue(type, out elementId))

@@ -518,7 +518,7 @@ namespace __NAMESPACE_NAME__
             if (shouldRecover && candidateRuleIds.Count > 0)
             {
                 var recoveryMemo = new SpatialCSTIndex();
-                var candidateCtx = new ParserContext();
+                var candidateCtx = new ParserContext { Options = ctx?.Options ?? ParserOptions.Default };
                 if (ctx != null && ctx.ActiveRuleStack != null)
                 {
                     candidateCtx.ActiveRuleStack = new List<int>(ctx.ActiveRuleStack);
@@ -740,18 +740,14 @@ namespace __NAMESPACE_NAME__
 
         public override string ToString() => _text;
     }
-    public class ExpectedRule
+    /// <summary>One expected-rule entry: both the static table data and the
+    /// per-error payload. A readonly struct keeps table arrays and payload
+    /// lists allocation-free per entry.</summary>
+    public readonly struct ExpectedRule
     {
-        public int RuleId { get; set; }
-        public string Description { get; set; }
-        public string ElementName { get; set; }
-    }
-
-    public class ExpectedRuleTemplate
-    {
-        public int RuleId { get; set; }
-        public string Description { get; set; }
-        public string ElementName { get; set; }
+        public int RuleId { get; init; }
+        public string Description { get; init; }
+        public string ElementName { get; init; }
     }
 
     public class ParseError
@@ -1194,6 +1190,10 @@ namespace __NAMESPACE_NAME__
     }
     public class ParserOptions
     {
+        /// <summary>Shared default instance. Contexts and parsers point here
+        /// unless a caller assigns their own; mutate a private copy instead of
+        /// this instance to change one parse's behavior.</summary>
+        public static readonly ParserOptions Default = new ParserOptions();
         /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
         public bool EnableRecovery { get; set; } = true;
         /// <summary>Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).</summary>
@@ -1203,7 +1203,9 @@ namespace __NAMESPACE_NAME__
     }
     public class ParserContext
     {
-        public ParserOptions Options { get; set; } = new ParserOptions();
+        /// <summary>Points at the shared defaults unless the owning
+        /// IncrementalParser (or a direct caller) assigns its own.</summary>
+        public ParserOptions Options { get; set; } = ParserOptions.Default;
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
@@ -1242,7 +1244,7 @@ namespace __NAMESPACE_NAME__
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
-        Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations { get; }
+        Dictionary<int, ExpectedRule[]> RuleExpectations { get; }
         /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
         /// element id it was produced by. GreenNode.RuleId is not identity -
         /// the node cache omits it - so candidate selection must use the type.</summary>
@@ -1262,6 +1264,9 @@ namespace __NAMESPACE_NAME__
         private int _failedParseEnd = -1;
         /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
         public IncrementalMode Mode { get; set; } = IncrementalMode.Both;
+        /// <summary>Options assigned to every ParserContext this parser creates.
+        /// Defaults to the shared instance; assign a private copy to customize.</summary>
+        public ParserOptions Options { get; set; } = ParserOptions.Default;
         public bool LastParseConverged { get; private set; }
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
@@ -1306,7 +1311,7 @@ namespace __NAMESPACE_NAME__
             // Baseline: full parse without the persistent memo (the memo is left untouched).
             if (Mode == IncrementalMode.None)
             {
-                var noneCtx = new ParserContext();
+                var noneCtx = new ParserContext { Options = Options };
                 var noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
                 _lastText = newText;
                 _lastResult = noneRes;
@@ -1315,7 +1320,7 @@ namespace __NAMESPACE_NAME__
 
             if (_lastText == null)
             {
-                var context = new ParserContext();
+                var context = new ParserContext { Options = Options };
                 var res = parser.Parse(newText, 0, _memo, context);
                 _lastText = newText;
                 _lastResult = res;
@@ -1395,7 +1400,7 @@ namespace __NAMESPACE_NAME__
             if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete &&
                 FindTreeCandidate(parser, _lastResult.Node, editStart, editEnd, out int candidateElementId, out int candidateStart, out int candidateEnd))
             {
-                var candidateCtx = new ParserContext();
+                var candidateCtx = new ParserContext { Options = Options };
                 // Reads fall through to the persistent memo while writes stay
                 // local: a failed candidate must not poison the fallback full
                 // parse below (context-dependent truncation, mixed coordinates),
@@ -1451,7 +1456,7 @@ namespace __NAMESPACE_NAME__
             // --- CONVERGENCE CHECK END ---
             
             // Run regular incremental parsing, the nodes didn't converge.
-            var ctx = new ParserContext();
+            var ctx = new ParserContext { Options = Options };
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
             _lastResult = nextRes;
@@ -1474,7 +1479,7 @@ namespace __NAMESPACE_NAME__
             {
                 throw new InvalidOperationException("No document has been parsed yet. Call Parse(parser, document) first.");
             }
-            var ctx = new ParserContext();
+            var ctx = new ParserContext { Options = Options };
             var nextRes = parser.Parse(_lastText, 0, _memo, ctx);
             _lastResult = nextRes;
             return _lastResult;
@@ -1656,12 +1661,36 @@ namespace __NAMESPACE_NAME__
         public char? Quantifier { get; set; } // '*', '+', '?'
         public bool IsDescendant { get; set; }
         public List<QueryPredicate> Predicates { get; set; } = new List<QueryPredicate>();
+        private System.Reflection.PropertyInfo _fieldProperty;
+        private Type _fieldPropertyType;
+        /// <summary>Reflection lookup for the field pattern, cached per node type.</summary>
+        public System.Reflection.PropertyInfo GetFieldProperty(Type nodeType)
+        {
+            if (_fieldPropertyType == nodeType) return _fieldProperty;
+            var name = Field;
+            var capitalized = char.ToUpper(name[0]) + name.Substring(1);
+            _fieldProperty = nodeType.GetProperty(name) ?? nodeType.GetProperty(capitalized);
+            _fieldPropertyType = nodeType;
+            return _fieldProperty;
+        }
+    }
+    public enum QueryPredicateOperator
+    {
+        /// <summary>Unrecognized operator: matches everything (legacy behavior).</summary>
+        Unknown = 0,
+        Eq,
+        NotEq,
+        Match
     }
     public class QueryPredicate
     {
-        public string Operator { get; set; } // "#eq?", "#not-eq?", "#match?"
+        public QueryPredicateOperator Operator { get; set; }
         public string Capture { get; set; }
         public string Value { get; set; }
+        /// <summary>Compiled pattern for Match, created on first use.</summary>
+        private System.Text.RegularExpressions.Regex _compiled;
+        public System.Text.RegularExpressions.Regex CompiledPattern =>
+            _compiled ??= new System.Text.RegularExpressions.Regex(Value);
     }
     public class RelativeQueryCapture
     {
@@ -1676,14 +1705,35 @@ namespace __NAMESPACE_NAME__
     }
     public class CSTQuery
     {
+        /// <summary>Query text; also the cache key (with the token names).</summary>
+        public string Source { get; }
         public Dictionary<int, string> RuleTokenNames { get; set; }
-        private static readonly ConditionalWeakTable<GreenNode, Dictionary<CSTQuery, List<RelativeQueryMatch>>> _greenQueryCache =
-            new ConditionalWeakTable<GreenNode, Dictionary<CSTQuery, List<RelativeQueryMatch>>>();
+        private static readonly ConditionalWeakTable<GreenNode, Dictionary<string, List<RelativeQueryMatch>>> _greenQueryCache =
+            new ConditionalWeakTable<GreenNode, Dictionary<string, List<RelativeQueryMatch>>>();
         public List<QueryPattern> Patterns { get; set; }
         public CSTQuery(string queryStr, Dictionary<int, string> ruleTokenNames = null)
         {
+            Source = queryStr;
             Patterns = ParseQuery(queryStr);
             RuleTokenNames = ruleTokenNames ?? new Dictionary<int, string>();
+        }
+        private string _cacheKey;
+        /// <summary>Keyed by text (not instance) so a fresh CSTQuery per render
+        /// still hits the cache, and by token names since they affect matching.</summary>
+        private string GetCacheKey()
+        {
+            if (_cacheKey != null) return _cacheKey;
+            var sb = new System.Text.StringBuilder(Source);
+            if (RuleTokenNames.Count > 0)
+            {
+                sb.Append('\0');
+                foreach (var kv in RuleTokenNames.OrderBy(k => k.Key))
+                {
+                    sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
+                }
+            }
+            _cacheKey = sb.ToString();
+            return _cacheKey;
         }
         private enum TokenType
         {
@@ -1882,7 +1932,7 @@ namespace __NAMESPACE_NAME__
                                 }
                             }
                             if (index < tokens.Count) index++;
-                            predicates.Add(new QueryPredicate { Operator = op, Capture = cap, Value = val });
+                            predicates.Add(new QueryPredicate { Operator = ParsePredicateOperator(op), Capture = cap, Value = val });
                         }
                         else if (tokens[index].Type == TokenType.CAPTURE)
                         {
@@ -1948,7 +1998,7 @@ namespace __NAMESPACE_NAME__
                                 }
                                 if (index < tokens.Count) index++;
                                 if (pattern.Predicates == null) pattern.Predicates = new List<QueryPredicate>();
-                                pattern.Predicates.Add(new QueryPredicate { Operator = op, Capture = cap, Value = val });
+                                pattern.Predicates.Add(new QueryPredicate { Operator = ParsePredicateOperator(op), Capture = cap, Value = val });
                             }
                             else
                             {
@@ -2038,13 +2088,9 @@ namespace __NAMESPACE_NAME__
         public List<RelativeQueryMatch> GetMatchesForNode(RedNode node)
         {
             if (node == null) return new List<RelativeQueryMatch>();
-            if (!_greenQueryCache.TryGetValue(node.Green, out var cacheMap))
-            {
-                cacheMap = new Dictionary<CSTQuery, List<RelativeQueryMatch>>();
-                _greenQueryCache.Remove(node.Green);
-                _greenQueryCache.Add(node.Green, cacheMap);
-            }
-            if (cacheMap.TryGetValue(this, out var cached))
+            var cacheMap = _greenQueryCache.GetValue(node.Green, _ => new Dictionary<string, List<RelativeQueryMatch>>());
+            var cacheKey = GetCacheKey();
+            if (cacheMap.TryGetValue(cacheKey, out var cached))
             {
                 return cached;
             }
@@ -2104,7 +2150,7 @@ namespace __NAMESPACE_NAME__
                     }
                 }
             }
-            cacheMap[this] = localMatches;
+            cacheMap[cacheKey] = localMatches;
             return localMatches;
         }
         public List<QueryMatch> Run(RedNode ast)
@@ -2133,32 +2179,43 @@ namespace __NAMESPACE_NAME__
             }
             return results;
         }
-        private static bool EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures)
+        private static QueryPredicateOperator ParsePredicateOperator(string op)
+        {
+            switch (op)
+            {
+                case "#eq?": return QueryPredicateOperator.Eq;
+                case "#not-eq?": return QueryPredicateOperator.NotEq;
+                case "#match?": return QueryPredicateOperator.Match;
+                default: return QueryPredicateOperator.Unknown;
+            }
+        }
+
+        private static bool EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures, int startIndex = 0)
         {
             if (pat.Predicates == null || pat.Predicates.Count == 0) return true;
             foreach (var pred in pat.Predicates)
             {
-                var targetCaptures = captures.Where(c => c.Name == pred.Capture).ToList();
-                if (targetCaptures.Count == 0) continue;
-                foreach (var cap in targetCaptures)
+                // Iterating instead of Where(...).ToList(): no allocation per
+                // predicate, and only the captures added since the pattern began.
+                for (int i = startIndex; i < captures.Count; i++)
                 {
+                    var cap = captures[i];
+                    if (cap.Name != pred.Capture) continue;
                     string val = GetNodeText(cap.Node);
-                    if (pred.Operator == "#eq?")
+                    switch (pred.Operator)
                     {
-                        if (val != pred.Value) return false;
-                    }
-                    else if (pred.Operator == "#not-eq?")
-                    {
-                        if (val == pred.Value) return false;
-                    }
-                    else if (pred.Operator == "#match?")
-                    {
-                        try
-                        {
-                            var r = new System.Text.RegularExpressions.Regex(pred.Value);
+                        case QueryPredicateOperator.Eq:
+                            if (val != pred.Value) return false;
+                            break;
+                        case QueryPredicateOperator.NotEq:
+                            if (val == pred.Value) return false;
+                            break;
+                        case QueryPredicateOperator.Match:
+                            System.Text.RegularExpressions.Regex r;
+                            try { r = pred.CompiledPattern; }
+                            catch { return false; }
                             if (!r.IsMatch(val)) return false;
-                        }
-                        catch { return false; }
+                            break;
                     }
                 }
             }
@@ -2169,81 +2226,132 @@ namespace __NAMESPACE_NAME__
             if (n == null) return string.Empty;
             return n.Value;
         }
-        public static List<RedNode> GetStructuralNodes(RedNode node)
-        {
-            var result = new List<RedNode>();
-            if (node == null) return result;
-            
-            if (node.Green.Structure != NodeStructure.ZeroOrMore && node.Green.Structure != NodeStructure.OneOrMore)
-            {
-                result.Add(node);
-            }
-            else
-            {
-                foreach (var child in node.Children)
-                {
-                    result.AddRange(GetStructuralNodes(child));
-                }
-            }
-            return result;
-        }
-        /// <summary>Structural view of a node's children (wrappers flattened).</summary>
-        public static List<RedNode> GetStructuralChildren(RedNode node)
-        {
-            var result = new List<RedNode>();
-            if (node == null) return result;
-            foreach (var child in node.Children)
-            {
-                result.AddRange(GetStructuralNodes(child));
-            }
-            return result;
-        }
         public class CandInfo
         {
             public RedNode Node { get; set; }
             public bool IsDirect { get; set; }
         }
+        /// <summary>
+        /// Pre-order walk over structural nodes, materialized on demand. Matching
+        /// only needs candidates up to the position it is testing, so a failed
+        /// pattern at a shallow node no longer walks its whole subtree (the eager
+        /// version was O(subtree) per node and O(n^2) overall on typical queries).
+        /// </summary>
+        public sealed class CandidateCursor
+        {
+            private struct Frame
+            {
+                public List<RedNode> Nodes;
+                public int Index;
+                public bool IsDirect;
+            }
+            private readonly List<CandInfo> _items = new List<CandInfo>();
+            private readonly List<Frame> _stack = new List<Frame>();
+            private bool _exhausted;
+
+            public CandidateCursor(IEnumerable<RedNode> nodes)
+            {
+                _stack.Add(new Frame { Nodes = new List<RedNode>(nodes), Index = 0, IsDirect = true });
+            }
+
+            /// <summary>Materialize up to index; false when the stream is shorter.</summary>
+            public bool Ensure(int index)
+            {
+                while (_items.Count <= index && !_exhausted) Step();
+                return index < _items.Count;
+            }
+
+            public CandInfo Get(int index) => _items[index];
+
+            private static bool IsWrapper(RedNode n)
+                => n.Green.Structure == NodeStructure.ZeroOrMore || n.Green.Structure == NodeStructure.OneOrMore;
+
+            private void Step()
+            {
+                while (_stack.Count > 0)
+                {
+                    int top = _stack.Count - 1;
+                    var frame = _stack[top];
+                    if (frame.Index >= frame.Nodes.Count)
+                    {
+                        _stack.RemoveAt(top);
+                        continue;
+                    }
+                    var node = frame.Nodes[frame.Index++];
+                    _stack[top] = frame;
+                    if (node == null) continue;
+                    if (IsWrapper(node))
+                    {
+                        // Flatten wrappers in place instead of recursing into them.
+                        _stack.Add(new Frame { Nodes = node.Children, Index = 0, IsDirect = frame.IsDirect });
+                        continue;
+                    }
+                    _items.Add(new CandInfo { Node = node, IsDirect = frame.IsDirect });
+                    _stack.Add(new Frame { Nodes = node.Children, Index = 0, IsDirect = false });
+                    return;
+                }
+                _exhausted = true;
+            }
+        }
         public static List<CandInfo> GetPreOrderCandidates(List<RedNode> nodes)
         {
+            var cursor = new CandidateCursor(nodes);
             var result = new List<CandInfo>();
-            void Traverse(RedNode n, bool isDirect)
+            for (int i = 0; cursor.Ensure(i); i++)
             {
-                if (n == null) return;
-                result.Add(new CandInfo { Node = n, IsDirect = isDirect });
-                foreach (var child in GetStructuralChildren(n))
-                {
-                    Traverse(child, false);
-                }
-            }
-            foreach (var n in nodes)
-            {
-                Traverse(n, true);
+                result.Add(cursor.Get(i));
             }
             return result;
         }
+
+        /// <summary>
+        /// Capture stack mutated in place: backtracking truncates it back to a
+        /// saved mark instead of copying the capture list for every candidate.
+        /// </summary>
+        private sealed class CaptureStack
+        {
+            private readonly List<QueryCapture> _items = new List<QueryCapture>();
+            public int Mark() => _items.Count;
+            public void Push(QueryCapture capture) => _items.Add(capture);
+            public void Rollback(int mark)
+            {
+                if (_items.Count > mark) _items.RemoveRange(mark, _items.Count - mark);
+            }
+            public List<QueryCapture> Since(int mark) => _items.GetRange(mark, _items.Count - mark);
+            public List<QueryCapture> Snapshot() => new List<QueryCapture>(_items);
+        }
+
+        // Normalizing names allocates, and the same handful of names is checked
+        // against every node, so results are memoized.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _normalizedNameCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
+        public static string NormalizeQueryName(string name)
+        {
+            if (name == null) return null;
+            return _normalizedNameCache.GetOrAdd(name, n => n.ToLowerInvariant().Replace("_", string.Empty));
+        }
+
         private static bool MatchChildren(
             RedNode parent,
-            List<CandInfo> candidates,
+            CandidateCursor candidates,
             List<QueryPattern> childPatterns,
             int childIdx,
             int nodeIdx,
-            List<QueryCapture> captures,
-            out List<QueryCapture> result,
-            Dictionary<int, string> ruleTokenNames = null)
+            CaptureStack captures,
+            Dictionary<int, string> ruleTokenNames = null,
+            bool repeating = false)
         {
-            result = null;
             if (childIdx >= childPatterns.Count)
             {
-                result = captures;
                 return true;
             }
             var pat = childPatterns[childIdx];
-            char? q = pat.Quantifier;
+            // Inside a repeat the pattern behaves like '*': zero or more.
+            char? q = repeating ? '*' : pat.Quantifier;
             bool isDescendantPat = pat.IsDescendant;
             if (!string.IsNullOrEmpty(pat.Field))
             {
-                var fieldNameCapitalized = char.ToUpper(pat.Field[0]) + pat.Field.Substring(1);
-                var prop = parent.GetType().GetProperty(pat.Field) ?? parent.GetType().GetProperty(fieldNameCapitalized);
+                var prop = pat.GetFieldProperty(parent.GetType());
                 object targetVal = prop?.GetValue(parent);
                 if (targetVal != null)
                 {
@@ -2252,108 +2360,88 @@ namespace __NAMESPACE_NAME__
                     else if (targetVal is IEnumerable<RedNode> en) targetNodes.AddRange(en);
                     foreach (var tn in targetNodes)
                     {
-                        var localCaptures = new List<QueryCapture>();
-                        if (ExecutePatternMatch(tn, pat, localCaptures, ruleTokenNames))
+                        int mark = captures.Mark();
+                        if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                            MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames))
                         {
-                            var newCaps = new List<QueryCapture>(captures);
-                            newCaps.AddRange(localCaptures);
-                            if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, newCaps, out var res, ruleTokenNames))
-                            {
-                                result = res;
-                                return true;
-                            }
+                            return true;
                         }
+                        captures.Rollback(mark);
                     }
                 }
+                // A '*' or '?' quantifier implies the field is optional.
                 if (q == '*' || q == '?')
                 {
-                    if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, out var res, ruleTokenNames))
-                    {
-                        result = res;
-                        return true;
-                    }
+                    return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
                 }
                 return false;
             }
-            for (int i = nodeIdx; i < candidates.Count; i++)
+            for (int i = nodeIdx; candidates.Ensure(i); i++)
             {
-                var cand = candidates[i];
+                var cand = candidates.Get(i);
                 if (!isDescendantPat && !cand.IsDirect)
                 {
                     continue;
                 }
-                var localCaptures = new List<QueryCapture>();
-                if (ExecutePatternMatch(cand.Node, pat, localCaptures, ruleTokenNames))
+                int mark = captures.Mark();
+                if (MatchPattern(cand.Node, pat, captures, ruleTokenNames))
                 {
-                    if (q == '?' || q == null)
+                    if (q == '*' || q == '+')
                     {
-                        var newCaps = new List<QueryCapture>(captures);
-                        newCaps.AddRange(localCaptures);
-                        if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, newCaps, out var res, ruleTokenNames))
+                        // Greedily repeat, then fall through to the next
+                        // pattern once the repeat is exhausted.
+                        if (MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, true))
                         {
-                            result = res;
                             return true;
                         }
                     }
-                    else if (q == '*' || q == '+')
+                    else if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames))
                     {
-                        var modifiedPat = new QueryPattern
-                        {
-                            Type = pat.Type,
-                            NodeType = pat.NodeType,
-                            LiteralValue = pat.LiteralValue,
-                            Children = pat.Children,
-                            Alternatives = pat.Alternatives,
-                            Capture = pat.Capture,
-                            Field = pat.Field,
-                            Quantifier = '*',
-                            IsDescendant = pat.IsDescendant,
-                            Predicates = pat.Predicates
-                        };
-                        var newPatterns = new List<QueryPattern>(childPatterns);
-                        newPatterns[childIdx] = modifiedPat;
-                        var newCaps = new List<QueryCapture>(captures);
-                        newCaps.AddRange(localCaptures);
-                        if (MatchChildren(parent, candidates, newPatterns, childIdx, i + 1, newCaps, out var res, ruleTokenNames))
-                        {
-                            result = res;
-                            return true;
-                        }
+                        return true;
                     }
                 }
+                captures.Rollback(mark);
             }
             if (q == '*' || q == '?')
             {
-                if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, out var res, ruleTokenNames))
-                {
-                    result = res;
-                    return true;
-                }
+                return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
             }
             return false;
         }
-        public static bool ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures, Dictionary<int, string> ruleTokenNames = null)
+
+        /// <summary>Matches one pattern against one node. Atomic: on failure the
+        /// capture stack is rolled back to where it was before the call.</summary>
+        private static bool MatchPattern(RedNode node, QueryPattern pat, CaptureStack stack, Dictionary<int, string> ruleTokenNames)
+        {
+            int start = stack.Mark();
+            if (MatchPatternInner(node, pat, stack, ruleTokenNames)) return true;
+            stack.Rollback(start);
+            return false;
+        }
+
+        private static bool MatchPatternInner(RedNode node, QueryPattern pat, CaptureStack stack, Dictionary<int, string> ruleTokenNames)
         {
             if (node == null && pat.Type != "wildcard") return false;
-            int startCapturesLen = captures.Count;
+            int start = stack.Mark();
             if (pat.Type == "wildcard")
             {
                 if (!string.IsNullOrEmpty(pat.Capture))
                 {
-                    captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                    stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                 }
-                return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                return EvaluatePredicates(pat, stack.Since(start));
             }
+            if (node == null) return false;
             if (pat.Type == "literal")
             {
-                string textVal = node?.Value;
+                string textVal = node.Value;
                 if (textVal == pat.LiteralValue)
                 {
                     if (!string.IsNullOrEmpty(pat.Capture))
                     {
-                        captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                        stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                     }
-                    return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                    return EvaluatePredicates(pat, stack.Since(start));
                 }
                 return false;
             }
@@ -2361,15 +2449,13 @@ namespace __NAMESPACE_NAME__
             {
                 foreach (var alt in pat.Alternatives)
                 {
-                    var altCaptures = new List<QueryCapture>();
-                    if (ExecutePatternMatch(node, alt, altCaptures, ruleTokenNames))
+                    if (MatchPattern(node, alt, stack, ruleTokenNames))
                     {
-                        captures.AddRange(altCaptures);
                         if (!string.IsNullOrEmpty(pat.Capture))
                         {
-                            captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                            stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                         }
-                        return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                        return EvaluatePredicates(pat, stack.Since(start));
                     }
                 }
                 return false;
@@ -2378,16 +2464,14 @@ namespace __NAMESPACE_NAME__
             {
                 if (!string.IsNullOrEmpty(pat.NodeType) && pat.NodeType != "_")
                 {
-                    string target = pat.NodeType.ToLowerInvariant().Replace("_", string.Empty);
-                    string currentType = node.GetType().Name.ToLowerInvariant().Replace("node", string.Empty).Replace("_", string.Empty);
-                    string nodeTypeName = node.TypeObject.ToString().ToLowerInvariant().Replace("_", string.Empty);
-                    
+                    string target = NormalizeQueryName(pat.NodeType);
+                    string currentType = NormalizeQueryName(node.GetType().Name).Replace("node", string.Empty);
+                    string nodeTypeName = NormalizeQueryName(node.TypeObject.ToString());
                     string ruleTokenName = null;
                     if (ruleTokenNames != null && ruleTokenNames.TryGetValue(node.RuleId, out var rName))
                     {
-                        ruleTokenName = rName.ToLowerInvariant().Replace("_", string.Empty);
+                        ruleTokenName = NormalizeQueryName(rName);
                     }
-                    
                     if (currentType != target && nodeTypeName != target && ruleTokenName != target)
                     {
                         return false;
@@ -2395,21 +2479,27 @@ namespace __NAMESPACE_NAME__
                 }
                 if (pat.Children != null && pat.Children.Count > 0)
                 {
-                    var childrenNodes = GetStructuralChildren(node);
-                    var candidates = GetPreOrderCandidates(childrenNodes);
-                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, new List<QueryCapture>(), out var childMatchCaptures, ruleTokenNames))
+                    var candidates = new CandidateCursor(node.Children);
+                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames))
                     {
                         return false;
                     }
-                    captures.AddRange(childMatchCaptures);
                 }
                 if (!string.IsNullOrEmpty(pat.Capture))
                 {
-                    captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                    stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                 }
-                return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                return EvaluatePredicates(pat, stack.Since(start));
             }
             return false;
+        }
+
+        public static bool ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures, Dictionary<int, string> ruleTokenNames = null)
+        {
+            var stack = new CaptureStack();
+            if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
+            captures.AddRange(stack.Snapshot());
+            return true;
         }
     }
 
@@ -2447,13 +2537,16 @@ namespace __NAMESPACE_NAME__
                 return string.Empty;
             }
         }
+        // Shared: terminal nodes have no children, and traversal reads this
+        // property constantly. Do not mutate.
+        private static readonly List<RedNode> EmptyChildren = new List<RedNode>();
         public List<RedNode> Children
         {
             get
             {
                 var val = this.ChildrenValue;
                 if (val is List<RedNode> list) return list;
-                return new List<RedNode>();
+                return EmptyChildren;
             }
         }
         private object ChildrenValue

@@ -525,7 +525,7 @@ namespace SyntaxEngine.Core
             if (shouldRecover && candidateRuleIds.Count > 0)
             {
                 var recoveryMemo = new SpatialCSTIndex();
-                var candidateCtx = new ParserContext();
+                var candidateCtx = new ParserContext { Options = ctx?.Options ?? ParserOptions.Default };
                 if (ctx != null && ctx.ActiveRuleStack != null)
                 {
                     candidateCtx.ActiveRuleStack = new List<int>(ctx.ActiveRuleStack);
@@ -616,7 +616,7 @@ namespace SyntaxEngine.Core
                 else if (msgDescriptions.Count == 1)
                 {
                     string expectedDesc = msgDescriptions[0];
-                    string prefix = expectedDesc.ToLowerInvariant().StartsWith("expected") ? "" : "Expected ";
+                    string prefix = expectedDesc.ToLowerInvariant().StartsWith("expected") ? string.Empty : "Expected ";
                     refinedErrorMsg = $"{prefix}{expectedDesc}, got '{unexpected}'";
                 }
 
@@ -692,7 +692,7 @@ namespace SyntaxEngine.Core
 
         public StringTextDocument(string text)
         {
-            _text = text ?? "";
+            _text = text ?? string.Empty;
             _memory = _text.AsMemory();
         }
 
@@ -747,18 +747,14 @@ namespace SyntaxEngine.Core
 
         public override string ToString() => _text;
     }
-    public class ExpectedRule
+    /// <summary>One expected-rule entry: both the static table data and the
+    /// per-error payload. A readonly struct keeps table arrays and payload
+    /// lists allocation-free per entry.</summary>
+    public readonly struct ExpectedRule
     {
-        public int RuleId { get; set; }
-        public string Description { get; set; }
-        public string ElementName { get; set; }
-    }
-
-    public class ExpectedRuleTemplate
-    {
-        public int RuleId { get; set; }
-        public string Description { get; set; }
-        public string ElementName { get; set; }
+        public int RuleId { get; init; }
+        public string Description { get; init; }
+        public string ElementName { get; init; }
     }
 
     public class ParseError
@@ -1201,6 +1197,10 @@ namespace SyntaxEngine.Core
     }
     public class ParserOptions
     {
+        /// <summary>Shared default instance. Contexts and parsers point here
+        /// unless a caller assigns their own; mutate a private copy instead of
+        /// this instance to change one parse's behavior.</summary>
+        public static readonly ParserOptions Default = new ParserOptions();
         /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
         public bool EnableRecovery { get; set; } = true;
         /// <summary>Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).</summary>
@@ -1210,7 +1210,9 @@ namespace SyntaxEngine.Core
     }
     public class ParserContext
     {
-        public ParserOptions Options { get; set; } = new ParserOptions();
+        /// <summary>Points at the shared defaults unless the owning
+        /// IncrementalParser (or a direct caller) assigns its own.</summary>
+        public ParserOptions Options { get; set; } = ParserOptions.Default;
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();
@@ -1249,7 +1251,7 @@ namespace SyntaxEngine.Core
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
-        Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations { get; }
+        Dictionary<int, ExpectedRule[]> RuleExpectations { get; }
         /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
         /// element id it was produced by. GreenNode.RuleId is not identity -
         /// the node cache omits it - so candidate selection must use the type.</summary>
@@ -1269,6 +1271,9 @@ namespace SyntaxEngine.Core
         private int _failedParseEnd = -1;
         /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
         public IncrementalMode Mode { get; set; } = IncrementalMode.Both;
+        /// <summary>Options assigned to every ParserContext this parser creates.
+        /// Defaults to the shared instance; assign a private copy to customize.</summary>
+        public ParserOptions Options { get; set; } = ParserOptions.Default;
         public bool LastParseConverged { get; private set; }
         public SpatialCSTIndex Memo => _memo;
         public ITextDocument LastText => _lastText;
@@ -1313,7 +1318,7 @@ namespace SyntaxEngine.Core
             // Baseline: full parse without the persistent memo (the memo is left untouched).
             if (Mode == IncrementalMode.None)
             {
-                var noneCtx = new ParserContext();
+                var noneCtx = new ParserContext { Options = Options };
                 var noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
                 _lastText = newText;
                 _lastResult = noneRes;
@@ -1322,7 +1327,7 @@ namespace SyntaxEngine.Core
 
             if (_lastText == null)
             {
-                var context = new ParserContext();
+                var context = new ParserContext { Options = Options };
                 var res = parser.Parse(newText, 0, _memo, context);
                 _lastText = newText;
                 _lastResult = res;
@@ -1402,7 +1407,7 @@ namespace SyntaxEngine.Core
             if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete &&
                 FindTreeCandidate(parser, _lastResult.Node, editStart, editEnd, out int candidateElementId, out int candidateStart, out int candidateEnd))
             {
-                var candidateCtx = new ParserContext();
+                var candidateCtx = new ParserContext { Options = Options };
                 // Reads fall through to the persistent memo while writes stay
                 // local: a failed candidate must not poison the fallback full
                 // parse below (context-dependent truncation, mixed coordinates),
@@ -1458,7 +1463,7 @@ namespace SyntaxEngine.Core
             // --- CONVERGENCE CHECK END ---
             
             // Run regular incremental parsing, the nodes didn't converge.
-            var ctx = new ParserContext();
+            var ctx = new ParserContext { Options = Options };
             var nextRes = parser.Parse(newText, 0, _memo, ctx);
             _lastText = newText;
             _lastResult = nextRes;
@@ -1481,7 +1486,7 @@ namespace SyntaxEngine.Core
             {
                 throw new InvalidOperationException("No document has been parsed yet. Call Parse(parser, document) first.");
             }
-            var ctx = new ParserContext();
+            var ctx = new ParserContext { Options = Options };
             var nextRes = parser.Parse(_lastText, 0, _memo, ctx);
             _lastResult = nextRes;
             return _lastResult;
@@ -1663,12 +1668,36 @@ namespace SyntaxEngine.Core
         public char? Quantifier { get; set; } // '*', '+', '?'
         public bool IsDescendant { get; set; }
         public List<QueryPredicate> Predicates { get; set; } = new List<QueryPredicate>();
+        private System.Reflection.PropertyInfo _fieldProperty;
+        private Type _fieldPropertyType;
+        /// <summary>Reflection lookup for the field pattern, cached per node type.</summary>
+        public System.Reflection.PropertyInfo GetFieldProperty(Type nodeType)
+        {
+            if (_fieldPropertyType == nodeType) return _fieldProperty;
+            var name = Field;
+            var capitalized = char.ToUpper(name[0]) + name.Substring(1);
+            _fieldProperty = nodeType.GetProperty(name) ?? nodeType.GetProperty(capitalized);
+            _fieldPropertyType = nodeType;
+            return _fieldProperty;
+        }
+    }
+    public enum QueryPredicateOperator
+    {
+        /// <summary>Unrecognized operator: matches everything (legacy behavior).</summary>
+        Unknown = 0,
+        Eq,
+        NotEq,
+        Match
     }
     public class QueryPredicate
     {
-        public string Operator { get; set; } // "#eq?", "#not-eq?", "#match?"
+        public QueryPredicateOperator Operator { get; set; }
         public string Capture { get; set; }
         public string Value { get; set; }
+        /// <summary>Compiled pattern for Match, created on first use.</summary>
+        private System.Text.RegularExpressions.Regex _compiled;
+        public System.Text.RegularExpressions.Regex CompiledPattern =>
+            _compiled ??= new System.Text.RegularExpressions.Regex(Value);
     }
     public class RelativeQueryCapture
     {
@@ -1683,14 +1712,35 @@ namespace SyntaxEngine.Core
     }
     public class CSTQuery
     {
+        /// <summary>Query text; also the cache key (with the token names).</summary>
+        public string Source { get; }
         public Dictionary<int, string> RuleTokenNames { get; set; }
-        private static readonly ConditionalWeakTable<GreenNode, Dictionary<CSTQuery, List<RelativeQueryMatch>>> _greenQueryCache =
-            new ConditionalWeakTable<GreenNode, Dictionary<CSTQuery, List<RelativeQueryMatch>>>();
+        private static readonly ConditionalWeakTable<GreenNode, Dictionary<string, List<RelativeQueryMatch>>> _greenQueryCache =
+            new ConditionalWeakTable<GreenNode, Dictionary<string, List<RelativeQueryMatch>>>();
         public List<QueryPattern> Patterns { get; set; }
         public CSTQuery(string queryStr, Dictionary<int, string> ruleTokenNames = null)
         {
+            Source = queryStr;
             Patterns = ParseQuery(queryStr);
             RuleTokenNames = ruleTokenNames ?? new Dictionary<int, string>();
+        }
+        private string _cacheKey;
+        /// <summary>Keyed by text (not instance) so a fresh CSTQuery per render
+        /// still hits the cache, and by token names since they affect matching.</summary>
+        private string GetCacheKey()
+        {
+            if (_cacheKey != null) return _cacheKey;
+            var sb = new System.Text.StringBuilder(Source);
+            if (RuleTokenNames.Count > 0)
+            {
+                sb.Append('\0');
+                foreach (var kv in RuleTokenNames.OrderBy(k => k.Key))
+                {
+                    sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
+                }
+            }
+            _cacheKey = sb.ToString();
+            return _cacheKey;
         }
         private enum TokenType
         {
@@ -1738,7 +1788,7 @@ namespace SyntaxEngine.Core
                 {
                     char quote = queryStr[i];
                     i++;
-                    var val = "";
+                    var val = string.Empty;
                     while (i < queryStr.Length && queryStr[i] != quote)
                     {
                         if (queryStr[i] == '\\' && i + 1 < queryStr.Length)
@@ -1759,7 +1809,7 @@ namespace SyntaxEngine.Core
                 if (queryStr[i] == '@')
                 {
                     i++;
-                    var val = "";
+                    var val = string.Empty;
                     while (i < queryStr.Length && (char.IsLetterOrDigit(queryStr[i]) || queryStr[i] == '_' || queryStr[i] == '-'))
                     {
                         val += queryStr[i];
@@ -1869,8 +1919,8 @@ namespace SyntaxEngine.Core
                         {
                             index += 2;
                             string op = tokens[index - 1].Value;
-                            string cap = "";
-                            string val = "";
+                            string cap = string.Empty;
+                            string val = string.Empty;
                             while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
                             {
                                 if (tokens[index].Type == TokenType.CAPTURE)
@@ -1889,7 +1939,7 @@ namespace SyntaxEngine.Core
                                 }
                             }
                             if (index < tokens.Count) index++;
-                            predicates.Add(new QueryPredicate { Operator = op, Capture = cap, Value = val });
+                            predicates.Add(new QueryPredicate { Operator = ParsePredicateOperator(op), Capture = cap, Value = val });
                         }
                         else if (tokens[index].Type == TokenType.CAPTURE)
                         {
@@ -1934,8 +1984,8 @@ namespace SyntaxEngine.Core
                             {
                                 index += 2;
                                 string op = tokens[index - 1].Value;
-                                string cap = "";
-                                string val = "";
+                                string cap = string.Empty;
+                                string val = string.Empty;
                                 while (index < tokens.Count && tokens[index].Type != TokenType.RPAREN)
                                 {
                                     if (tokens[index].Type == TokenType.CAPTURE)
@@ -1955,7 +2005,7 @@ namespace SyntaxEngine.Core
                                 }
                                 if (index < tokens.Count) index++;
                                 if (pattern.Predicates == null) pattern.Predicates = new List<QueryPredicate>();
-                                pattern.Predicates.Add(new QueryPredicate { Operator = op, Capture = cap, Value = val });
+                                pattern.Predicates.Add(new QueryPredicate { Operator = ParsePredicateOperator(op), Capture = cap, Value = val });
                             }
                             else
                             {
@@ -2045,13 +2095,9 @@ namespace SyntaxEngine.Core
         public List<RelativeQueryMatch> GetMatchesForNode(RedNode node)
         {
             if (node == null) return new List<RelativeQueryMatch>();
-            if (!_greenQueryCache.TryGetValue(node.Green, out var cacheMap))
-            {
-                cacheMap = new Dictionary<CSTQuery, List<RelativeQueryMatch>>();
-                _greenQueryCache.Remove(node.Green);
-                _greenQueryCache.Add(node.Green, cacheMap);
-            }
-            if (cacheMap.TryGetValue(this, out var cached))
+            var cacheMap = _greenQueryCache.GetValue(node.Green, _ => new Dictionary<string, List<RelativeQueryMatch>>());
+            var cacheKey = GetCacheKey();
+            if (cacheMap.TryGetValue(cacheKey, out var cached))
             {
                 return cached;
             }
@@ -2111,7 +2157,7 @@ namespace SyntaxEngine.Core
                     }
                 }
             }
-            cacheMap[this] = localMatches;
+            cacheMap[cacheKey] = localMatches;
             return localMatches;
         }
         public List<QueryMatch> Run(RedNode ast)
@@ -2140,32 +2186,43 @@ namespace SyntaxEngine.Core
             }
             return results;
         }
-        private static bool EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures)
+        private static QueryPredicateOperator ParsePredicateOperator(string op)
+        {
+            switch (op)
+            {
+                case "#eq?": return QueryPredicateOperator.Eq;
+                case "#not-eq?": return QueryPredicateOperator.NotEq;
+                case "#match?": return QueryPredicateOperator.Match;
+                default: return QueryPredicateOperator.Unknown;
+            }
+        }
+
+        private static bool EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures, int startIndex = 0)
         {
             if (pat.Predicates == null || pat.Predicates.Count == 0) return true;
             foreach (var pred in pat.Predicates)
             {
-                var targetCaptures = captures.Where(c => c.Name == pred.Capture).ToList();
-                if (targetCaptures.Count == 0) continue;
-                foreach (var cap in targetCaptures)
+                // Iterating instead of Where(...).ToList(): no allocation per
+                // predicate, and only the captures added since the pattern began.
+                for (int i = startIndex; i < captures.Count; i++)
                 {
+                    var cap = captures[i];
+                    if (cap.Name != pred.Capture) continue;
                     string val = GetNodeText(cap.Node);
-                    if (pred.Operator == "#eq?")
+                    switch (pred.Operator)
                     {
-                        if (val != pred.Value) return false;
-                    }
-                    else if (pred.Operator == "#not-eq?")
-                    {
-                        if (val == pred.Value) return false;
-                    }
-                    else if (pred.Operator == "#match?")
-                    {
-                        try
-                        {
-                            var r = new System.Text.RegularExpressions.Regex(pred.Value);
+                        case QueryPredicateOperator.Eq:
+                            if (val != pred.Value) return false;
+                            break;
+                        case QueryPredicateOperator.NotEq:
+                            if (val == pred.Value) return false;
+                            break;
+                        case QueryPredicateOperator.Match:
+                            System.Text.RegularExpressions.Regex r;
+                            try { r = pred.CompiledPattern; }
+                            catch { return false; }
                             if (!r.IsMatch(val)) return false;
-                        }
-                        catch { return false; }
+                            break;
                     }
                 }
             }
@@ -2173,84 +2230,135 @@ namespace SyntaxEngine.Core
         }
         private static string GetNodeText(RedNode n)
         {
-            if (n == null) return "";
+            if (n == null) return string.Empty;
             return n.Value;
-        }
-        public static List<RedNode> GetStructuralNodes(RedNode node)
-        {
-            var result = new List<RedNode>();
-            if (node == null) return result;
-            
-            if (node.Green.Structure != NodeStructure.ZeroOrMore && node.Green.Structure != NodeStructure.OneOrMore)
-            {
-                result.Add(node);
-            }
-            else
-            {
-                foreach (var child in node.Children)
-                {
-                    result.AddRange(GetStructuralNodes(child));
-                }
-            }
-            return result;
-        }
-        /// <summary>Structural view of a node's children (wrappers flattened).</summary>
-        public static List<RedNode> GetStructuralChildren(RedNode node)
-        {
-            var result = new List<RedNode>();
-            if (node == null) return result;
-            foreach (var child in node.Children)
-            {
-                result.AddRange(GetStructuralNodes(child));
-            }
-            return result;
         }
         public class CandInfo
         {
             public RedNode Node { get; set; }
             public bool IsDirect { get; set; }
         }
+        /// <summary>
+        /// Pre-order walk over structural nodes, materialized on demand. Matching
+        /// only needs candidates up to the position it is testing, so a failed
+        /// pattern at a shallow node no longer walks its whole subtree (the eager
+        /// version was O(subtree) per node and O(n^2) overall on typical queries).
+        /// </summary>
+        public sealed class CandidateCursor
+        {
+            private struct Frame
+            {
+                public List<RedNode> Nodes;
+                public int Index;
+                public bool IsDirect;
+            }
+            private readonly List<CandInfo> _items = new List<CandInfo>();
+            private readonly List<Frame> _stack = new List<Frame>();
+            private bool _exhausted;
+
+            public CandidateCursor(IEnumerable<RedNode> nodes)
+            {
+                _stack.Add(new Frame { Nodes = new List<RedNode>(nodes), Index = 0, IsDirect = true });
+            }
+
+            /// <summary>Materialize up to index; false when the stream is shorter.</summary>
+            public bool Ensure(int index)
+            {
+                while (_items.Count <= index && !_exhausted) Step();
+                return index < _items.Count;
+            }
+
+            public CandInfo Get(int index) => _items[index];
+
+            private static bool IsWrapper(RedNode n)
+                => n.Green.Structure == NodeStructure.ZeroOrMore || n.Green.Structure == NodeStructure.OneOrMore;
+
+            private void Step()
+            {
+                while (_stack.Count > 0)
+                {
+                    int top = _stack.Count - 1;
+                    var frame = _stack[top];
+                    if (frame.Index >= frame.Nodes.Count)
+                    {
+                        _stack.RemoveAt(top);
+                        continue;
+                    }
+                    var node = frame.Nodes[frame.Index++];
+                    _stack[top] = frame;
+                    if (node == null) continue;
+                    if (IsWrapper(node))
+                    {
+                        // Flatten wrappers in place instead of recursing into them.
+                        _stack.Add(new Frame { Nodes = node.Children, Index = 0, IsDirect = frame.IsDirect });
+                        continue;
+                    }
+                    _items.Add(new CandInfo { Node = node, IsDirect = frame.IsDirect });
+                    _stack.Add(new Frame { Nodes = node.Children, Index = 0, IsDirect = false });
+                    return;
+                }
+                _exhausted = true;
+            }
+        }
         public static List<CandInfo> GetPreOrderCandidates(List<RedNode> nodes)
         {
+            var cursor = new CandidateCursor(nodes);
             var result = new List<CandInfo>();
-            void Traverse(RedNode n, bool isDirect)
+            for (int i = 0; cursor.Ensure(i); i++)
             {
-                if (n == null) return;
-                result.Add(new CandInfo { Node = n, IsDirect = isDirect });
-                foreach (var child in GetStructuralChildren(n))
-                {
-                    Traverse(child, false);
-                }
-            }
-            foreach (var n in nodes)
-            {
-                Traverse(n, true);
+                result.Add(cursor.Get(i));
             }
             return result;
         }
+
+        /// <summary>
+        /// Capture stack mutated in place: backtracking truncates it back to a
+        /// saved mark instead of copying the capture list for every candidate.
+        /// </summary>
+        private sealed class CaptureStack
+        {
+            private readonly List<QueryCapture> _items = new List<QueryCapture>();
+            public int Mark() => _items.Count;
+            public void Push(QueryCapture capture) => _items.Add(capture);
+            public void Rollback(int mark)
+            {
+                if (_items.Count > mark) _items.RemoveRange(mark, _items.Count - mark);
+            }
+            public List<QueryCapture> Since(int mark) => _items.GetRange(mark, _items.Count - mark);
+            public List<QueryCapture> Snapshot() => new List<QueryCapture>(_items);
+        }
+
+        // Normalizing names allocates, and the same handful of names is checked
+        // against every node, so results are memoized.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _normalizedNameCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
+        public static string NormalizeQueryName(string name)
+        {
+            if (name == null) return null;
+            return _normalizedNameCache.GetOrAdd(name, n => n.ToLowerInvariant().Replace("_", string.Empty));
+        }
+
         private static bool MatchChildren(
             RedNode parent,
-            List<CandInfo> candidates,
+            CandidateCursor candidates,
             List<QueryPattern> childPatterns,
             int childIdx,
             int nodeIdx,
-            List<QueryCapture> captures,
-            out List<QueryCapture> result,
-            Dictionary<int, string> ruleTokenNames = null)
+            CaptureStack captures,
+            Dictionary<int, string> ruleTokenNames = null,
+            bool repeating = false)
         {
-            result = null;
             if (childIdx >= childPatterns.Count)
             {
-                result = captures;
                 return true;
             }
             var pat = childPatterns[childIdx];
-            char? q = pat.Quantifier;
+            // Inside a repeat the pattern behaves like '*': zero or more.
+            char? q = repeating ? '*' : pat.Quantifier;
             bool isDescendantPat = pat.IsDescendant;
             if (!string.IsNullOrEmpty(pat.Field))
             {
-                var fieldNameCapitalized = char.ToUpper(pat.Field[0]) + pat.Field.Substring(1);
-                var prop = parent.GetType().GetProperty(pat.Field) ?? parent.GetType().GetProperty(fieldNameCapitalized);
+                var prop = pat.GetFieldProperty(parent.GetType());
                 object targetVal = prop?.GetValue(parent);
                 if (targetVal != null)
                 {
@@ -2259,108 +2367,88 @@ namespace SyntaxEngine.Core
                     else if (targetVal is IEnumerable<RedNode> en) targetNodes.AddRange(en);
                     foreach (var tn in targetNodes)
                     {
-                        var localCaptures = new List<QueryCapture>();
-                        if (ExecutePatternMatch(tn, pat, localCaptures, ruleTokenNames))
+                        int mark = captures.Mark();
+                        if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                            MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames))
                         {
-                            var newCaps = new List<QueryCapture>(captures);
-                            newCaps.AddRange(localCaptures);
-                            if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, newCaps, out var res, ruleTokenNames))
-                            {
-                                result = res;
-                                return true;
-                            }
+                            return true;
                         }
+                        captures.Rollback(mark);
                     }
                 }
+                // A '*' or '?' quantifier implies the field is optional.
                 if (q == '*' || q == '?')
                 {
-                    if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, out var res, ruleTokenNames))
-                    {
-                        result = res;
-                        return true;
-                    }
+                    return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
                 }
                 return false;
             }
-            for (int i = nodeIdx; i < candidates.Count; i++)
+            for (int i = nodeIdx; candidates.Ensure(i); i++)
             {
-                var cand = candidates[i];
+                var cand = candidates.Get(i);
                 if (!isDescendantPat && !cand.IsDirect)
                 {
                     continue;
                 }
-                var localCaptures = new List<QueryCapture>();
-                if (ExecutePatternMatch(cand.Node, pat, localCaptures, ruleTokenNames))
+                int mark = captures.Mark();
+                if (MatchPattern(cand.Node, pat, captures, ruleTokenNames))
                 {
-                    if (q == '?' || q == null)
+                    if (q == '*' || q == '+')
                     {
-                        var newCaps = new List<QueryCapture>(captures);
-                        newCaps.AddRange(localCaptures);
-                        if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, newCaps, out var res, ruleTokenNames))
+                        // Greedily repeat, then fall through to the next
+                        // pattern once the repeat is exhausted.
+                        if (MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, true))
                         {
-                            result = res;
                             return true;
                         }
                     }
-                    else if (q == '*' || q == '+')
+                    else if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames))
                     {
-                        var modifiedPat = new QueryPattern
-                        {
-                            Type = pat.Type,
-                            NodeType = pat.NodeType,
-                            LiteralValue = pat.LiteralValue,
-                            Children = pat.Children,
-                            Alternatives = pat.Alternatives,
-                            Capture = pat.Capture,
-                            Field = pat.Field,
-                            Quantifier = '*',
-                            IsDescendant = pat.IsDescendant,
-                            Predicates = pat.Predicates
-                        };
-                        var newPatterns = new List<QueryPattern>(childPatterns);
-                        newPatterns[childIdx] = modifiedPat;
-                        var newCaps = new List<QueryCapture>(captures);
-                        newCaps.AddRange(localCaptures);
-                        if (MatchChildren(parent, candidates, newPatterns, childIdx, i + 1, newCaps, out var res, ruleTokenNames))
-                        {
-                            result = res;
-                            return true;
-                        }
+                        return true;
                     }
                 }
+                captures.Rollback(mark);
             }
             if (q == '*' || q == '?')
             {
-                if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, out var res, ruleTokenNames))
-                {
-                    result = res;
-                    return true;
-                }
+                return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
             }
             return false;
         }
-        public static bool ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures, Dictionary<int, string> ruleTokenNames = null)
+
+        /// <summary>Matches one pattern against one node. Atomic: on failure the
+        /// capture stack is rolled back to where it was before the call.</summary>
+        private static bool MatchPattern(RedNode node, QueryPattern pat, CaptureStack stack, Dictionary<int, string> ruleTokenNames)
+        {
+            int start = stack.Mark();
+            if (MatchPatternInner(node, pat, stack, ruleTokenNames)) return true;
+            stack.Rollback(start);
+            return false;
+        }
+
+        private static bool MatchPatternInner(RedNode node, QueryPattern pat, CaptureStack stack, Dictionary<int, string> ruleTokenNames)
         {
             if (node == null && pat.Type != "wildcard") return false;
-            int startCapturesLen = captures.Count;
+            int start = stack.Mark();
             if (pat.Type == "wildcard")
             {
                 if (!string.IsNullOrEmpty(pat.Capture))
                 {
-                    captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                    stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                 }
-                return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                return EvaluatePredicates(pat, stack.Since(start));
             }
+            if (node == null) return false;
             if (pat.Type == "literal")
             {
-                string textVal = node?.Value;
+                string textVal = node.Value;
                 if (textVal == pat.LiteralValue)
                 {
                     if (!string.IsNullOrEmpty(pat.Capture))
                     {
-                        captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                        stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                     }
-                    return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                    return EvaluatePredicates(pat, stack.Since(start));
                 }
                 return false;
             }
@@ -2368,15 +2456,13 @@ namespace SyntaxEngine.Core
             {
                 foreach (var alt in pat.Alternatives)
                 {
-                    var altCaptures = new List<QueryCapture>();
-                    if (ExecutePatternMatch(node, alt, altCaptures, ruleTokenNames))
+                    if (MatchPattern(node, alt, stack, ruleTokenNames))
                     {
-                        captures.AddRange(altCaptures);
                         if (!string.IsNullOrEmpty(pat.Capture))
                         {
-                            captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                            stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                         }
-                        return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                        return EvaluatePredicates(pat, stack.Since(start));
                     }
                 }
                 return false;
@@ -2385,16 +2471,14 @@ namespace SyntaxEngine.Core
             {
                 if (!string.IsNullOrEmpty(pat.NodeType) && pat.NodeType != "_")
                 {
-                    string target = pat.NodeType.ToLowerInvariant().Replace("_", "");
-                    string currentType = node.GetType().Name.ToLowerInvariant().Replace("node", "").Replace("_", "");
-                    string nodeTypeName = node.TypeObject.ToString().ToLowerInvariant().Replace("_", "");
-                    
+                    string target = NormalizeQueryName(pat.NodeType);
+                    string currentType = NormalizeQueryName(node.GetType().Name).Replace("node", string.Empty);
+                    string nodeTypeName = NormalizeQueryName(node.TypeObject.ToString());
                     string ruleTokenName = null;
                     if (ruleTokenNames != null && ruleTokenNames.TryGetValue(node.RuleId, out var rName))
                     {
-                        ruleTokenName = rName.ToLowerInvariant().Replace("_", "");
+                        ruleTokenName = NormalizeQueryName(rName);
                     }
-                    
                     if (currentType != target && nodeTypeName != target && ruleTokenName != target)
                     {
                         return false;
@@ -2402,21 +2486,27 @@ namespace SyntaxEngine.Core
                 }
                 if (pat.Children != null && pat.Children.Count > 0)
                 {
-                    var childrenNodes = GetStructuralChildren(node);
-                    var candidates = GetPreOrderCandidates(childrenNodes);
-                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, new List<QueryCapture>(), out var childMatchCaptures, ruleTokenNames))
+                    var candidates = new CandidateCursor(node.Children);
+                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames))
                     {
                         return false;
                     }
-                    captures.AddRange(childMatchCaptures);
                 }
                 if (!string.IsNullOrEmpty(pat.Capture))
                 {
-                    captures.Add(new QueryCapture { Name = pat.Capture, Node = node });
+                    stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                 }
-                return EvaluatePredicates(pat, captures.Skip(startCapturesLen).ToList());
+                return EvaluatePredicates(pat, stack.Since(start));
             }
             return false;
+        }
+
+        public static bool ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures, Dictionary<int, string> ruleTokenNames = null)
+        {
+            var stack = new CaptureStack();
+            if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
+            captures.AddRange(stack.Snapshot());
+            return true;
         }
     }
 
@@ -2451,16 +2541,19 @@ namespace SyntaxEngine.Core
             {
                 var val = this.ChildrenValue;
                 if (val is string s) return s;
-                return "";
+                return string.Empty;
             }
         }
+        // Shared: terminal nodes have no children, and traversal reads this
+        // property constantly. Do not mutate.
+        private static readonly List<RedNode> EmptyChildren = new List<RedNode>();
         public List<RedNode> Children
         {
             get
             {
                 var val = this.ChildrenValue;
                 if (val is List<RedNode> list) return list;
-                return new List<RedNode>();
+                return EmptyChildren;
             }
         }
         private object ChildrenValue
@@ -3744,454 +3837,454 @@ public enum NodeType
             431
         };
 
-        private static readonly Dictionary<int, ExpectedRuleTemplate[]> RuleExpectations = new Dictionary<int, ExpectedRuleTemplate[]>
+        private static readonly Dictionary<int, ExpectedRule[]> RuleExpectations = new Dictionary<int, ExpectedRule[]>
         {
-            { 1, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
-            { 2, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 112, Description = "Shader", ElementName = "ShaderBody" } } },
-            { 3, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
-            { 4, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
-            { 5, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "ShaderBody" } } },
-            { 6, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
-            { 7, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
-            { 8, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "ShaderBody" } } },
-            { 9, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
-            { 10, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 113, Description = "PropertiesBlock", ElementName = "ShaderBody" } } },
-            { 11, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 114, Description = "\"[object Object],[object Object]\"", ElementName = "ShaderBody" } } },
-            { 12, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 115, Description = "\"[object Object],[object Object]\"", ElementName = "ShaderBody" } } },
-            { 13, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
-            { 14, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "ShaderBody" } } },
-            { 15, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
-            { 16, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 1, Description = "\"/\\s+/,/\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\//\"", ElementName = "LeadingTriva" } } },
-            { 17, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 2, Description = "\"/[ \\t]+/,/\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\//\"", ElementName = "TrailingTriva" } } },
-            { 18, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 3, Description = "\\r?\\n", ElementName = "TrailingTriva" } } },
-            { 19, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 4, Description = "\"\"\"", ElementName = "string" } } },
-            { 20, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 5, Description = "([^\"\\\\]|\\\\.)*", ElementName = "string" } } },
-            { 21, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 4, Description = "\"\"\"", ElementName = "string" } } },
-            { 22, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
-            { 23, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 102, Description = "Properties", ElementName = "PropertiesBlock" } } },
-            { 24, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
-            { 25, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
-            { 26, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "PropertiesBlock" } } },
-            { 27, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
-            { 28, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 103, Description = "Property", ElementName = "PropertiesBlock" } } },
-            { 29, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
-            { 30, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "PropertiesBlock" } } },
-            { 31, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
-            { 32, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 99, Description = "Attribute", ElementName = "Property" } } },
-            { 33, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 34, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "Property" } } },
-            { 35, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 36, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 37, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "Property" } } },
-            { 38, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 39, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "Property" } } },
-            { 40, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 41, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "Property" } } },
-            { 42, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 43, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 44, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 100, Description = "RangeType", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "CubeArray", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "2DArray", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Color", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "3D", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "2D", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Cube", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Integer", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Int", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Float", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Vector", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 100, Description = "Any", ElementName = "Property" } } },
-            { 45, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 46, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 47, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "Property" } } },
-            { 48, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 49, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 50, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 82, Description = "\"=\"", ElementName = "Property" } } },
-            { 51, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 52, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
-            { 53, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 101, Description = "VectorLiteral", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 101, Description = "TextureDefault", ElementName = "Property" }, new ExpectedRuleTemplate { RuleId = 101, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "Property" } } },
-            { 54, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
-            { 55, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
-            { 56, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 12, Description = "\"[\"", ElementName = "Attribute" } } },
-            { 57, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
-            { 58, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
-            { 59, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "Attribute" } } },
-            { 60, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
-            { 61, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 96, Description = "AttributeArgs", ElementName = "Attribute" } } },
-            { 62, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
-            { 63, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 14, Description = "\"]\"", ElementName = "Attribute" } } },
-            { 64, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
-            { 65, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AttributeArgs" } } },
-            { 66, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "AttributeArgs" } } },
-            { 67, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AttributeArgs" } } },
-            { 68, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 95, Description = "string", ElementName = "AttributeArgs" }, new ExpectedRuleTemplate { RuleId = 95, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "AttributeArgs" } } },
-            { 69, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AttributeArgs" } } },
-            { 70, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "AttributeArgs" } } },
-            { 71, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AttributeArgs" } } },
-            { 72, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
-            { 73, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 97, Description = "Range", ElementName = "RangeType" } } },
-            { 74, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
-            { 75, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
-            { 76, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "RangeType" } } },
-            { 77, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
-            { 78, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
-            { 79, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "RangeType" } } },
-            { 80, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
-            { 81, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
-            { 82, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "RangeType" } } },
-            { 83, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
-            { 84, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
-            { 85, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "RangeType" } } },
-            { 86, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
-            { 87, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
-            { 88, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "RangeType" } } },
-            { 89, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
-            { 90, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 91, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 7, Description = "\"(\"", ElementName = "VectorLiteral" } } },
-            { 92, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 93, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 94, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
-            { 95, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 96, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 97, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
-            { 98, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 99, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 100, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
-            { 101, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 102, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 103, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
-            { 104, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 105, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 106, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
-            { 107, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 108, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 109, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
-            { 110, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 111, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 112, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
-            { 113, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 114, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
-            { 115, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 11, Description = "\")\"", ElementName = "VectorLiteral" } } },
-            { 116, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
-            { 117, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "TextureDefault" } } },
-            { 118, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TextureDefault" } } },
-            { 119, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "TextureDefault" } } },
-            { 120, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TextureDefault" } } },
-            { 121, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 98, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "TextureDefault" } } },
-            { 122, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TextureDefault" } } },
-            { 123, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "TextureDefault" } } },
-            { 124, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TextureDefault" } } },
-            { 125, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
-            { 126, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 93, Description = "SubShader", ElementName = "SubShaderBlock" } } },
-            { 127, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
-            { 128, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
-            { 129, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "SubShaderBlock" } } },
-            { 130, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
-            { 131, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 94, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "SubShaderBlock" } } },
-            { 132, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
-            { 133, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "SubShaderBlock" } } },
-            { 134, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
-            { 135, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
-            { 136, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 88, Description = "Pass", ElementName = "PassBlock" } } },
-            { 137, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
-            { 138, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
-            { 139, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "PassBlock" } } },
-            { 140, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
-            { 141, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 89, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "PassBlock" } } },
-            { 142, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
-            { 143, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "PassBlock" } } },
-            { 144, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
-            { 145, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
-            { 146, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 83, Description = "Tags", ElementName = "TagsBlock" } } },
-            { 147, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
-            { 148, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
-            { 149, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "TagsBlock" } } },
-            { 150, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
-            { 151, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 84, Description = "TagEntry", ElementName = "TagsBlock" } } },
-            { 152, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
-            { 153, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "TagsBlock" } } },
-            { 154, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
-            { 155, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "TagEntry" } } },
-            { 156, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "TagEntry" } } },
-            { 157, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 82, Description = "\"=\"", ElementName = "TagEntry" } } },
-            { 158, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "TagEntry" } } },
-            { 159, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "TagEntry" } } },
-            { 160, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "NameDecl" } } },
-            { 161, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 87, Description = "Name", ElementName = "NameDecl" } } },
-            { 162, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "NameDecl" } } },
-            { 163, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "NameDecl" } } },
-            { 164, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "LODDecl" } } },
-            { 165, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 79, Description = "\"[object Object]\"", ElementName = "LODDecl" } } },
-            { 166, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "LODDecl" } } },
-            { 167, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "LODDecl" } } },
-            { 168, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 80, Description = "-?[0-9]+", ElementName = "LODDecl" } } },
-            { 169, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "LODDecl" } } },
-            { 170, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 116, Description = "SubShader", ElementName = "RenderState" } } },
-            { 171, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 78, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "RenderState" } } },
-            { 172, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendCommand" } } },
-            { 173, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 16, Description = "\"[object Object]\"", ElementName = "BlendCommand" } } },
-            { 174, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendCommand" } } },
-            { 175, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendCommand" } } },
-            { 176, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 20, Description = "\"/Off/i\"", ElementName = "BlendCommand" }, new ExpectedRuleTemplate { RuleId = 20, Description = "BlendArgs", ElementName = "BlendCommand" } } },
-            { 177, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendCommand" } } },
-            { 178, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 17, Description = "-?[0-9]+", ElementName = "BlendArgs" } } },
-            { 179, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendArgs" } } },
-            { 180, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendArgs" } } },
-            { 181, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 19, Description = "BlendAlpha", ElementName = "BlendArgs" } } },
-            { 182, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendFactor" } } },
-            { 183, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 15, Description = "PropertyReference", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusSrcColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusSrcAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusDstColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/OneMinusDstAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/SrcAlphaSaturate/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/SrcColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/SrcAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/DstColor/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/DstAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/One/i\"", ElementName = "BlendFactor" }, new ExpectedRuleTemplate { RuleId = 15, Description = "\"/Zero/i\"", ElementName = "BlendFactor" } } },
-            { 184, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendFactor" } } },
-            { 185, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
-            { 186, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 12, Description = "\"[\"", ElementName = "PropertyReference" } } },
-            { 187, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
-            { 188, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
-            { 189, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "PropertyReference" } } },
-            { 190, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
-            { 191, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
-            { 192, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 14, Description = "\"]\"", ElementName = "PropertyReference" } } },
-            { 193, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
-            { 194, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendAlpha" } } },
-            { 195, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "BlendAlpha" } } },
-            { 196, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendAlpha" } } },
-            { 197, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendAlpha" } } },
-            { 198, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 18, Description = "BlendFactor", ElementName = "BlendAlpha" } } },
-            { 199, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOpCommand" } } },
-            { 200, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 22, Description = "\"[object Object]\"", ElementName = "BlendOpCommand" } } },
-            { 201, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOpCommand" } } },
-            { 202, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 17, Description = "-?[0-9]+", ElementName = "BlendOpCommand" } } },
-            { 203, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 23, Description = "BlendOperation", ElementName = "BlendOpCommand" } } },
-            { 204, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 24, Description = "BlendOpAlpha", ElementName = "BlendOpCommand" } } },
-            { 205, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOperation" } } },
-            { 206, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalAndReverse/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalAndInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalOrReverse/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalOrInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalCopyInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalClear/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalSet/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalCopy/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalNoop/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalInvert/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalAnd/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalNand/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalOr/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalNor/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalXor/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/LogicalEquiv/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Multiply/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Screen/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Overlay/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Darken/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Lighten/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/ColorDodge/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/ColorBurn/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HardLight/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/SoftLight/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Difference/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Exclusion/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLHue/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLSaturation/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLColor/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/HSLLuminosity/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/RevSub/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Add/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Sub/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Min/i\"", ElementName = "BlendOperation" }, new ExpectedRuleTemplate { RuleId = 21, Description = "\"/Max/i\"", ElementName = "BlendOperation" } } },
-            { 207, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOperation" } } },
-            { 208, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOpAlpha" } } },
-            { 209, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "BlendOpAlpha" } } },
-            { 210, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOpAlpha" } } },
-            { 211, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 23, Description = "BlendOperation", ElementName = "BlendOpAlpha" } } },
-            { 212, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ZWriteCommand" } } },
-            { 213, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 26, Description = "\"[object Object]\"", ElementName = "ZWriteCommand" } } },
-            { 214, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ZWriteCommand" } } },
-            { 215, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "ZWriteCommand" } } },
-            { 216, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OneOffValue" } } },
-            { 217, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 25, Description = "PropertyReference", ElementName = "OneOffValue" }, new ExpectedRuleTemplate { RuleId = 25, Description = "\"/On/i\"", ElementName = "OneOffValue" }, new ExpectedRuleTemplate { RuleId = 25, Description = "\"/Off/i\"", ElementName = "OneOffValue" } } },
-            { 218, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OneOffValue" } } },
-            { 219, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ZTestCommand" } } },
-            { 220, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 29, Description = "\"[object Object]\"", ElementName = "ZTestCommand" } } },
-            { 221, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ZTestCommand" } } },
-            { 222, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "ZTestCommand" } } },
-            { 223, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CompareFunction" } } },
-            { 224, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 28, Description = "PropertyReference", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/LEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/GEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Less/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Greater/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Equal/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/NotEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Always/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Never/i\"", ElementName = "CompareFunction" }, new ExpectedRuleTemplate { RuleId = 28, Description = "\"/Off/i\"", ElementName = "CompareFunction" } } },
-            { 225, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CompareFunction" } } },
-            { 226, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ZClipCommand" } } },
-            { 227, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 31, Description = "\"[object Object]\"", ElementName = "ZClipCommand" } } },
-            { 228, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ZClipCommand" } } },
-            { 229, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "ZClipCommand" } } },
-            { 230, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CullCommand" } } },
-            { 231, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 32, Description = "\"[object Object]\"", ElementName = "CullCommand" } } },
-            { 232, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CullCommand" } } },
-            { 233, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CullCommand" } } },
-            { 234, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 33, Description = "PropertyReference", ElementName = "CullCommand" }, new ExpectedRuleTemplate { RuleId = 33, Description = "\"/Back/i\"", ElementName = "CullCommand" }, new ExpectedRuleTemplate { RuleId = 33, Description = "\"/Front/i\"", ElementName = "CullCommand" }, new ExpectedRuleTemplate { RuleId = 33, Description = "\"/Off/i\"", ElementName = "CullCommand" } } },
-            { 235, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CullCommand" } } },
-            { 236, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
-            { 237, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 34, Description = "\"[object Object]\"", ElementName = "OffsetCommand" } } },
-            { 238, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
-            { 239, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
-            { 240, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 35, Description = "PropertyReference", ElementName = "OffsetCommand" }, new ExpectedRuleTemplate { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "OffsetCommand" } } },
-            { 241, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
-            { 242, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
-            { 243, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "OffsetCommand" } } },
-            { 244, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
-            { 245, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
-            { 246, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 35, Description = "PropertyReference", ElementName = "OffsetCommand" }, new ExpectedRuleTemplate { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "OffsetCommand" } } },
-            { 247, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
-            { 248, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaskCommand" } } },
-            { 249, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 36, Description = "\"[object Object]\"", ElementName = "ColorMaskCommand" } } },
-            { 250, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaskCommand" } } },
-            { 251, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaskCommand" } } },
-            { 252, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 37, Description = "PropertyReference", ElementName = "ColorMaskCommand" }, new ExpectedRuleTemplate { RuleId = 37, Description = "-?[0-9]+", ElementName = "ColorMaskCommand" }, new ExpectedRuleTemplate { RuleId = 37, Description = "[RGBA]+", ElementName = "ColorMaskCommand" } } },
-            { 253, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaskCommand" } } },
-            { 254, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 17, Description = "-?[0-9]+", ElementName = "ColorMaskCommand" } } },
-            { 255, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaToMaskCommand" } } },
-            { 256, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 38, Description = "\"[object Object]\"", ElementName = "AlphaToMaskCommand" } } },
-            { 257, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaToMaskCommand" } } },
-            { 258, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "AlphaToMaskCommand" } } },
-            { 259, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
-            { 260, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 58, Description = "Stencil", ElementName = "StencilBlock" } } },
-            { 261, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
-            { 262, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
-            { 263, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "StencilBlock" } } },
-            { 264, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
-            { 265, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 60, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "StencilBlock" } } },
-            { 266, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
-            { 267, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "StencilBlock" } } },
-            { 268, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
-            { 269, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilCompBack" } } },
-            { 270, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 50, Description = "\"[object Object]\"", ElementName = "StencilCompBack" } } },
-            { 271, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilCompBack" } } },
-            { 272, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "StencilCompBack" } } },
-            { 273, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPassBack" } } },
-            { 274, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 51, Description = "\"[object Object]\"", ElementName = "StencilPassBack" } } },
-            { 275, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPassBack" } } },
-            { 276, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPassBack" } } },
-            { 277, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilOpValue" } } },
-            { 278, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 40, Description = "PropertyReference", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Keep/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Zero/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Replace/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/IncrSat/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/DecrSat/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/Invert/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/IncrWrap/i\"", ElementName = "StencilOpValue" }, new ExpectedRuleTemplate { RuleId = 40, Description = "\"/DecrWrap/i\"", ElementName = "StencilOpValue" } } },
-            { 279, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilOpValue" } } },
-            { 280, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFailBack" } } },
-            { 281, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 52, Description = "\"[object Object]\"", ElementName = "StencilFailBack" } } },
-            { 282, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFailBack" } } },
-            { 283, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFailBack" } } },
-            { 284, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFailBack" } } },
-            { 285, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 53, Description = "\"[object Object]\"", ElementName = "StencilZFailBack" } } },
-            { 286, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFailBack" } } },
-            { 287, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFailBack" } } },
-            { 288, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilCompFront" } } },
-            { 289, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 54, Description = "\"[object Object]\"", ElementName = "StencilCompFront" } } },
-            { 290, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilCompFront" } } },
-            { 291, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "StencilCompFront" } } },
-            { 292, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPassFront" } } },
-            { 293, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 55, Description = "\"[object Object]\"", ElementName = "StencilPassFront" } } },
-            { 294, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPassFront" } } },
-            { 295, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPassFront" } } },
-            { 296, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFailFront" } } },
-            { 297, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 56, Description = "\"[object Object]\"", ElementName = "StencilFailFront" } } },
-            { 298, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFailFront" } } },
-            { 299, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFailFront" } } },
-            { 300, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFailFront" } } },
-            { 301, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 57, Description = "\"[object Object]\"", ElementName = "StencilZFailFront" } } },
-            { 302, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFailFront" } } },
-            { 303, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFailFront" } } },
-            { 304, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilRef" } } },
-            { 305, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 41, Description = "\"[object Object]\"", ElementName = "StencilRef" } } },
-            { 306, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilRef" } } },
-            { 307, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 42, Description = "StencilValue", ElementName = "StencilRef" } } },
-            { 308, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilValue" } } },
-            { 309, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 39, Description = "PropertyReference", ElementName = "StencilValue" }, new ExpectedRuleTemplate { RuleId = 39, Description = "-?[0-9]+", ElementName = "StencilValue" } } },
-            { 310, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilValue" } } },
-            { 311, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilReadMask" } } },
-            { 312, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 43, Description = "\"[object Object]\"", ElementName = "StencilReadMask" } } },
-            { 313, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilReadMask" } } },
-            { 314, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 42, Description = "StencilValue", ElementName = "StencilReadMask" } } },
-            { 315, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilWriteMask" } } },
-            { 316, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 44, Description = "\"[object Object]\"", ElementName = "StencilWriteMask" } } },
-            { 317, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilWriteMask" } } },
-            { 318, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 42, Description = "StencilValue", ElementName = "StencilWriteMask" } } },
-            { 319, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilComp" } } },
-            { 320, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 45, Description = "\"[object Object]\"", ElementName = "StencilComp" } } },
-            { 321, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilComp" } } },
-            { 322, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "StencilComp" } } },
-            { 323, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPass" } } },
-            { 324, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 46, Description = "\"[object Object]\"", ElementName = "StencilPass" } } },
-            { 325, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPass" } } },
-            { 326, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPass" } } },
-            { 327, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFail" } } },
-            { 328, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 48, Description = "\"[object Object]\"", ElementName = "StencilFail" } } },
-            { 329, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFail" } } },
-            { 330, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFail" } } },
-            { 331, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFail" } } },
-            { 332, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 49, Description = "\"[object Object]\"", ElementName = "StencilZFail" } } },
-            { 333, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFail" } } },
-            { 334, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFail" } } },
-            { 335, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaterialCommand" } } },
-            { 336, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 62, Description = "\"[object Object]\"", ElementName = "ColorMaterialCommand" } } },
-            { 337, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaterialCommand" } } },
-            { 338, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaterialCommand" } } },
-            { 339, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 63, Description = "\"/AmbientAndDiffuse/i\"", ElementName = "ColorMaterialCommand" }, new ExpectedRuleTemplate { RuleId = 63, Description = "\"/Emission/i\"", ElementName = "ColorMaterialCommand" } } },
-            { 340, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaterialCommand" } } },
-            { 341, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "LightingCommand" } } },
-            { 342, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 64, Description = "\"[object Object]\"", ElementName = "LightingCommand" } } },
-            { 343, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "LightingCommand" } } },
-            { 344, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "LightingCommand" } } },
-            { 345, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "ConservativeCommand" } } },
-            { 346, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 65, Description = "\"[object Object]\"", ElementName = "ConservativeCommand" } } },
-            { 347, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "ConservativeCommand" } } },
-            { 348, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "ConservativeCommand" } } },
-            { 349, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestCommand" } } },
-            { 350, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 66, Description = "\"[object Object]\"", ElementName = "AlphaTestCommand" } } },
-            { 351, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestCommand" } } },
-            { 352, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestCommand" } } },
-            { 353, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 67, Description = "\"/Off/i\"", ElementName = "AlphaTestCommand" }, new ExpectedRuleTemplate { RuleId = 67, Description = "AlphaTestMode", ElementName = "AlphaTestCommand" } } },
-            { 354, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestCommand" } } },
-            { 355, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 30, Description = "CompareFunction", ElementName = "AlphaTestMode" } } },
-            { 356, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestMode" } } },
-            { 357, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 35, Description = "PropertyReference", ElementName = "AlphaTestMode" }, new ExpectedRuleTemplate { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "AlphaTestMode" } } },
-            { 358, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestMode" } } },
-            { 359, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
-            { 360, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 75, Description = "Fog", ElementName = "FogBlock" } } },
-            { 361, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
-            { 362, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
-            { 363, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "FogBlock" } } },
-            { 364, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
-            { 365, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 76, Description = "\"[object Object],[object Object],[object Object],[object Object]\"", ElementName = "FogBlock" } } },
-            { 366, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
-            { 367, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "FogBlock" } } },
-            { 368, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
-            { 369, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateMode" } } },
-            { 370, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 70, Description = "\"[object Object]\"", ElementName = "FogStateMode" } } },
-            { 371, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateMode" } } },
-            { 372, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 71, Description = "FogMode", ElementName = "FogStateMode" } } },
-            { 373, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogMode" } } },
-            { 374, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Off/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Global/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Linear/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Exp2/i\"", ElementName = "FogMode" }, new ExpectedRuleTemplate { RuleId = 68, Description = "\"/Exp/i\"", ElementName = "FogMode" } } },
-            { 375, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogMode" } } },
-            { 376, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateColor" } } },
-            { 377, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 72, Description = "Color", ElementName = "FogStateColor" } } },
-            { 378, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateColor" } } },
-            { 379, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 73, Description = "VectorLiteral", ElementName = "FogStateColor" } } },
-            { 380, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateDensity" } } },
-            { 381, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 74, Description = "\"[object Object]\"", ElementName = "FogStateDensity" } } },
-            { 382, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateDensity" } } },
-            { 383, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateDensity" } } },
-            { 384, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateDensity" } } },
-            { 385, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateDensity" } } },
-            { 386, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
-            { 387, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 69, Description = "\"[object Object]\"", ElementName = "FogStateRange" } } },
-            { 388, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
-            { 389, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
-            { 390, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateRange" } } },
-            { 391, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
-            { 392, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
-            { 393, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 10, Description = "\",\"", ElementName = "FogStateRange" } } },
-            { 394, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
-            { 395, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
-            { 396, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateRange" } } },
-            { 397, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
-            { 398, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "SeparateSpecularCommand" } } },
-            { 399, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 77, Description = "\"[object Object]\"", ElementName = "SeparateSpecularCommand" } } },
-            { 400, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "SeparateSpecularCommand" } } },
-            { 401, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 27, Description = "OneOffValue", ElementName = "SeparateSpecularCommand" } } },
-            { 402, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "include_block" } } },
-            { 403, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 86, Description = "CGINCLUDE[\\s\\S]*?ENDCG", ElementName = "include_block" }, new ExpectedRuleTemplate { RuleId = 86, Description = "HLSLINCLUDE[\\s\\S]*?ENDHLSL", ElementName = "include_block" }, new ExpectedRuleTemplate { RuleId = 86, Description = "GLSLINCLUDE[\\s\\S]*?ENDGLSL", ElementName = "include_block" } } },
-            { 404, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "include_block" } } },
-            { 405, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "program_block" } } },
-            { 406, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 85, Description = "CGPROGRAM[\\s\\S]*?ENDCG", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "HLSLPROGRAM[\\s\\S]*?ENDHLSL", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "GLSLPROGRAM[\\s\\S]*?ENDGLSL", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "CGINCLUDE[\\s\\S]*?ENDCG", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "HLSLINCLUDE[\\s\\S]*?ENDHLSL", ElementName = "program_block" }, new ExpectedRuleTemplate { RuleId = 85, Description = "GLSLINCLUDE[\\s\\S]*?ENDGLSL", ElementName = "program_block" } } },
-            { 407, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "program_block" } } },
-            { 408, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
-            { 409, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 90, Description = "GrabPass", ElementName = "GrabPass" } } },
-            { 410, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
-            { 411, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
-            { 412, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "GrabPass" } } },
-            { 413, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
-            { 414, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 91, Description = "string", ElementName = "GrabPass" } } },
-            { 415, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
-            { 416, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "GrabPass" } } },
-            { 417, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
-            { 418, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "UsePass" } } },
-            { 419, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 92, Description = "UsePass", ElementName = "UsePass" } } },
-            { 420, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "UsePass" } } },
-            { 421, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "UsePass" } } },
-            { 422, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
-            { 423, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 104, Description = "Category", ElementName = "CategoryBlock" } } },
-            { 424, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
-            { 425, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
-            { 426, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 59, Description = "\"{\"", ElementName = "CategoryBlock" } } },
-            { 427, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
-            { 428, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 105, Description = "TagsBlock", ElementName = "CategoryBlock" } } },
-            { 429, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 106, Description = "LODDecl", ElementName = "CategoryBlock" } } },
-            { 430, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 107, Description = "RenderState", ElementName = "CategoryBlock" } } },
-            { 431, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 108, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "CategoryBlock" } } },
-            { 432, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
-            { 433, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 61, Description = "\"}\"", ElementName = "CategoryBlock" } } },
-            { 434, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
-            { 435, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FallbackDecl" } } },
-            { 436, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 109, Description = "\"[object Object]\"", ElementName = "FallbackDecl" } } },
-            { 437, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FallbackDecl" } } },
-            { 438, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "FallbackDecl" } } },
-            { 439, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 110, Description = "string", ElementName = "FallbackDecl" }, new ExpectedRuleTemplate { RuleId = 110, Description = "\"/Off/i\"", ElementName = "FallbackDecl" } } },
-            { 440, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "FallbackDecl" } } },
-            { 441, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CustomEditorDecl" } } },
-            { 442, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 111, Description = "CustomEditor", ElementName = "CustomEditorDecl" } } },
-            { 443, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } },
-            { 444, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 6, Description = "LeadingTriva", ElementName = "CustomEditorDecl" } } },
-            { 445, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 81, Description = "string", ElementName = "CustomEditorDecl" } } },
-            { 446, new ExpectedRuleTemplate[] { new ExpectedRuleTemplate { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } }
+            { 1, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 2, new ExpectedRule[] { new ExpectedRule { RuleId = 112, Description = "Shader", ElementName = "ShaderBody" } } },
+            { 3, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 4, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 5, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "ShaderBody" } } },
+            { 6, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 7, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 8, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "ShaderBody" } } },
+            { 9, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 10, new ExpectedRule[] { new ExpectedRule { RuleId = 113, Description = "PropertiesBlock", ElementName = "ShaderBody" } } },
+            { 11, new ExpectedRule[] { new ExpectedRule { RuleId = 114, Description = "\"[object Object],[object Object]\"", ElementName = "ShaderBody" } } },
+            { 12, new ExpectedRule[] { new ExpectedRule { RuleId = 115, Description = "\"[object Object],[object Object]\"", ElementName = "ShaderBody" } } },
+            { 13, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ShaderBody" } } },
+            { 14, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "ShaderBody" } } },
+            { 15, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ShaderBody" } } },
+            { 16, new ExpectedRule[] { new ExpectedRule { RuleId = 1, Description = "\"/\\s+/,/\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\//\"", ElementName = "LeadingTriva" } } },
+            { 17, new ExpectedRule[] { new ExpectedRule { RuleId = 2, Description = "\"/[ \\t]+/,/\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\//\"", ElementName = "TrailingTriva" } } },
+            { 18, new ExpectedRule[] { new ExpectedRule { RuleId = 3, Description = "\\r?\\n", ElementName = "TrailingTriva" } } },
+            { 19, new ExpectedRule[] { new ExpectedRule { RuleId = 4, Description = "\"\"\"", ElementName = "string" } } },
+            { 20, new ExpectedRule[] { new ExpectedRule { RuleId = 5, Description = "([^\"\\\\]|\\\\.)*", ElementName = "string" } } },
+            { 21, new ExpectedRule[] { new ExpectedRule { RuleId = 4, Description = "\"\"\"", ElementName = "string" } } },
+            { 22, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
+            { 23, new ExpectedRule[] { new ExpectedRule { RuleId = 102, Description = "Properties", ElementName = "PropertiesBlock" } } },
+            { 24, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
+            { 25, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
+            { 26, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "PropertiesBlock" } } },
+            { 27, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
+            { 28, new ExpectedRule[] { new ExpectedRule { RuleId = 103, Description = "Property", ElementName = "PropertiesBlock" } } },
+            { 29, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertiesBlock" } } },
+            { 30, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "PropertiesBlock" } } },
+            { 31, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertiesBlock" } } },
+            { 32, new ExpectedRule[] { new ExpectedRule { RuleId = 99, Description = "Attribute", ElementName = "Property" } } },
+            { 33, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 34, new ExpectedRule[] { new ExpectedRule { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "Property" } } },
+            { 35, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 36, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 37, new ExpectedRule[] { new ExpectedRule { RuleId = 7, Description = "\"(\"", ElementName = "Property" } } },
+            { 38, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 39, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "Property" } } },
+            { 40, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 41, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "Property" } } },
+            { 42, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 43, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 44, new ExpectedRule[] { new ExpectedRule { RuleId = 100, Description = "RangeType", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "CubeArray", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "2DArray", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Color", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "3D", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "2D", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Cube", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Integer", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Int", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Float", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Vector", ElementName = "Property" }, new ExpectedRule { RuleId = 100, Description = "Any", ElementName = "Property" } } },
+            { 45, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 46, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 47, new ExpectedRule[] { new ExpectedRule { RuleId = 11, Description = "\")\"", ElementName = "Property" } } },
+            { 48, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 49, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 50, new ExpectedRule[] { new ExpectedRule { RuleId = 82, Description = "\"=\"", ElementName = "Property" } } },
+            { 51, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 52, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Property" } } },
+            { 53, new ExpectedRule[] { new ExpectedRule { RuleId = 101, Description = "VectorLiteral", ElementName = "Property" }, new ExpectedRule { RuleId = 101, Description = "TextureDefault", ElementName = "Property" }, new ExpectedRule { RuleId = 101, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "Property" } } },
+            { 54, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Property" } } },
+            { 55, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
+            { 56, new ExpectedRule[] { new ExpectedRule { RuleId = 12, Description = "\"[\"", ElementName = "Attribute" } } },
+            { 57, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
+            { 58, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
+            { 59, new ExpectedRule[] { new ExpectedRule { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "Attribute" } } },
+            { 60, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
+            { 61, new ExpectedRule[] { new ExpectedRule { RuleId = 96, Description = "AttributeArgs", ElementName = "Attribute" } } },
+            { 62, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "Attribute" } } },
+            { 63, new ExpectedRule[] { new ExpectedRule { RuleId = 14, Description = "\"]\"", ElementName = "Attribute" } } },
+            { 64, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "Attribute" } } },
+            { 65, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "AttributeArgs" } } },
+            { 66, new ExpectedRule[] { new ExpectedRule { RuleId = 7, Description = "\"(\"", ElementName = "AttributeArgs" } } },
+            { 67, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "AttributeArgs" } } },
+            { 68, new ExpectedRule[] { new ExpectedRule { RuleId = 95, Description = "string", ElementName = "AttributeArgs" }, new ExpectedRule { RuleId = 95, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "AttributeArgs" } } },
+            { 69, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "AttributeArgs" } } },
+            { 70, new ExpectedRule[] { new ExpectedRule { RuleId = 11, Description = "\")\"", ElementName = "AttributeArgs" } } },
+            { 71, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "AttributeArgs" } } },
+            { 72, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 73, new ExpectedRule[] { new ExpectedRule { RuleId = 97, Description = "Range", ElementName = "RangeType" } } },
+            { 74, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 75, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 76, new ExpectedRule[] { new ExpectedRule { RuleId = 7, Description = "\"(\"", ElementName = "RangeType" } } },
+            { 77, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 78, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 79, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "RangeType" } } },
+            { 80, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 81, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 82, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "RangeType" } } },
+            { 83, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 84, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 85, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "RangeType" } } },
+            { 86, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 87, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "RangeType" } } },
+            { 88, new ExpectedRule[] { new ExpectedRule { RuleId = 11, Description = "\")\"", ElementName = "RangeType" } } },
+            { 89, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "RangeType" } } },
+            { 90, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 91, new ExpectedRule[] { new ExpectedRule { RuleId = 7, Description = "\"(\"", ElementName = "VectorLiteral" } } },
+            { 92, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 93, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 94, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 95, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 96, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 97, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
+            { 98, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 99, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 100, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 101, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 102, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 103, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
+            { 104, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 105, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 106, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 107, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 108, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 109, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "VectorLiteral" } } },
+            { 110, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 111, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 112, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "VectorLiteral" } } },
+            { 113, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 114, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "VectorLiteral" } } },
+            { 115, new ExpectedRule[] { new ExpectedRule { RuleId = 11, Description = "\")\"", ElementName = "VectorLiteral" } } },
+            { 116, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "VectorLiteral" } } },
+            { 117, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "TextureDefault" } } },
+            { 118, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "TextureDefault" } } },
+            { 119, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "TextureDefault" } } },
+            { 120, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "TextureDefault" } } },
+            { 121, new ExpectedRule[] { new ExpectedRule { RuleId = 98, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "TextureDefault" } } },
+            { 122, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "TextureDefault" } } },
+            { 123, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "TextureDefault" } } },
+            { 124, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "TextureDefault" } } },
+            { 125, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
+            { 126, new ExpectedRule[] { new ExpectedRule { RuleId = 93, Description = "SubShader", ElementName = "SubShaderBlock" } } },
+            { 127, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
+            { 128, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
+            { 129, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "SubShaderBlock" } } },
+            { 130, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
+            { 131, new ExpectedRule[] { new ExpectedRule { RuleId = 94, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "SubShaderBlock" } } },
+            { 132, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "SubShaderBlock" } } },
+            { 133, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "SubShaderBlock" } } },
+            { 134, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "SubShaderBlock" } } },
+            { 135, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
+            { 136, new ExpectedRule[] { new ExpectedRule { RuleId = 88, Description = "Pass", ElementName = "PassBlock" } } },
+            { 137, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
+            { 138, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
+            { 139, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "PassBlock" } } },
+            { 140, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
+            { 141, new ExpectedRule[] { new ExpectedRule { RuleId = 89, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "PassBlock" } } },
+            { 142, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PassBlock" } } },
+            { 143, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "PassBlock" } } },
+            { 144, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PassBlock" } } },
+            { 145, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
+            { 146, new ExpectedRule[] { new ExpectedRule { RuleId = 83, Description = "Tags", ElementName = "TagsBlock" } } },
+            { 147, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
+            { 148, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
+            { 149, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "TagsBlock" } } },
+            { 150, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
+            { 151, new ExpectedRule[] { new ExpectedRule { RuleId = 84, Description = "TagEntry", ElementName = "TagsBlock" } } },
+            { 152, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "TagsBlock" } } },
+            { 153, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "TagsBlock" } } },
+            { 154, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "TagsBlock" } } },
+            { 155, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "TagEntry" } } },
+            { 156, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "TagEntry" } } },
+            { 157, new ExpectedRule[] { new ExpectedRule { RuleId = 82, Description = "\"=\"", ElementName = "TagEntry" } } },
+            { 158, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "TagEntry" } } },
+            { 159, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "TagEntry" } } },
+            { 160, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "NameDecl" } } },
+            { 161, new ExpectedRule[] { new ExpectedRule { RuleId = 87, Description = "Name", ElementName = "NameDecl" } } },
+            { 162, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "NameDecl" } } },
+            { 163, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "NameDecl" } } },
+            { 164, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "LODDecl" } } },
+            { 165, new ExpectedRule[] { new ExpectedRule { RuleId = 79, Description = "\"[object Object]\"", ElementName = "LODDecl" } } },
+            { 166, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "LODDecl" } } },
+            { 167, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "LODDecl" } } },
+            { 168, new ExpectedRule[] { new ExpectedRule { RuleId = 80, Description = "-?[0-9]+", ElementName = "LODDecl" } } },
+            { 169, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "LODDecl" } } },
+            { 170, new ExpectedRule[] { new ExpectedRule { RuleId = 116, Description = "SubShader", ElementName = "RenderState" } } },
+            { 171, new ExpectedRule[] { new ExpectedRule { RuleId = 78, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "RenderState" } } },
+            { 172, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendCommand" } } },
+            { 173, new ExpectedRule[] { new ExpectedRule { RuleId = 16, Description = "\"[object Object]\"", ElementName = "BlendCommand" } } },
+            { 174, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendCommand" } } },
+            { 175, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendCommand" } } },
+            { 176, new ExpectedRule[] { new ExpectedRule { RuleId = 20, Description = "\"/Off/i\"", ElementName = "BlendCommand" }, new ExpectedRule { RuleId = 20, Description = "BlendArgs", ElementName = "BlendCommand" } } },
+            { 177, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendCommand" } } },
+            { 178, new ExpectedRule[] { new ExpectedRule { RuleId = 17, Description = "-?[0-9]+", ElementName = "BlendArgs" } } },
+            { 179, new ExpectedRule[] { new ExpectedRule { RuleId = 18, Description = "BlendFactor", ElementName = "BlendArgs" } } },
+            { 180, new ExpectedRule[] { new ExpectedRule { RuleId = 18, Description = "BlendFactor", ElementName = "BlendArgs" } } },
+            { 181, new ExpectedRule[] { new ExpectedRule { RuleId = 19, Description = "BlendAlpha", ElementName = "BlendArgs" } } },
+            { 182, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendFactor" } } },
+            { 183, new ExpectedRule[] { new ExpectedRule { RuleId = 15, Description = "PropertyReference", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/OneMinusSrcColor/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/OneMinusSrcAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/OneMinusDstColor/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/OneMinusDstAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/SrcAlphaSaturate/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/SrcColor/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/SrcAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/DstColor/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/DstAlpha/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/One/i\"", ElementName = "BlendFactor" }, new ExpectedRule { RuleId = 15, Description = "\"/Zero/i\"", ElementName = "BlendFactor" } } },
+            { 184, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendFactor" } } },
+            { 185, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
+            { 186, new ExpectedRule[] { new ExpectedRule { RuleId = 12, Description = "\"[\"", ElementName = "PropertyReference" } } },
+            { 187, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
+            { 188, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
+            { 189, new ExpectedRule[] { new ExpectedRule { RuleId = 13, Description = "[a-zA-Z_][a-zA-Z0-9_]*", ElementName = "PropertyReference" } } },
+            { 190, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
+            { 191, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "PropertyReference" } } },
+            { 192, new ExpectedRule[] { new ExpectedRule { RuleId = 14, Description = "\"]\"", ElementName = "PropertyReference" } } },
+            { 193, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "PropertyReference" } } },
+            { 194, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendAlpha" } } },
+            { 195, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "BlendAlpha" } } },
+            { 196, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendAlpha" } } },
+            { 197, new ExpectedRule[] { new ExpectedRule { RuleId = 18, Description = "BlendFactor", ElementName = "BlendAlpha" } } },
+            { 198, new ExpectedRule[] { new ExpectedRule { RuleId = 18, Description = "BlendFactor", ElementName = "BlendAlpha" } } },
+            { 199, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOpCommand" } } },
+            { 200, new ExpectedRule[] { new ExpectedRule { RuleId = 22, Description = "\"[object Object]\"", ElementName = "BlendOpCommand" } } },
+            { 201, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOpCommand" } } },
+            { 202, new ExpectedRule[] { new ExpectedRule { RuleId = 17, Description = "-?[0-9]+", ElementName = "BlendOpCommand" } } },
+            { 203, new ExpectedRule[] { new ExpectedRule { RuleId = 23, Description = "BlendOperation", ElementName = "BlendOpCommand" } } },
+            { 204, new ExpectedRule[] { new ExpectedRule { RuleId = 24, Description = "BlendOpAlpha", ElementName = "BlendOpCommand" } } },
+            { 205, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOperation" } } },
+            { 206, new ExpectedRule[] { new ExpectedRule { RuleId = 21, Description = "\"/LogicalAndReverse/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalAndInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalOrReverse/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalOrInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalCopyInverted/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalClear/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalSet/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalCopy/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalNoop/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalInvert/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalAnd/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalNand/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalOr/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalNor/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalXor/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/LogicalEquiv/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Multiply/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Screen/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Overlay/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Darken/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Lighten/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/ColorDodge/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/ColorBurn/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/HardLight/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/SoftLight/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Difference/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Exclusion/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/HSLHue/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/HSLSaturation/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/HSLColor/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/HSLLuminosity/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/RevSub/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Add/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Sub/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Min/i\"", ElementName = "BlendOperation" }, new ExpectedRule { RuleId = 21, Description = "\"/Max/i\"", ElementName = "BlendOperation" } } },
+            { 207, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOperation" } } },
+            { 208, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "BlendOpAlpha" } } },
+            { 209, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "BlendOpAlpha" } } },
+            { 210, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "BlendOpAlpha" } } },
+            { 211, new ExpectedRule[] { new ExpectedRule { RuleId = 23, Description = "BlendOperation", ElementName = "BlendOpAlpha" } } },
+            { 212, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ZWriteCommand" } } },
+            { 213, new ExpectedRule[] { new ExpectedRule { RuleId = 26, Description = "\"[object Object]\"", ElementName = "ZWriteCommand" } } },
+            { 214, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ZWriteCommand" } } },
+            { 215, new ExpectedRule[] { new ExpectedRule { RuleId = 27, Description = "OneOffValue", ElementName = "ZWriteCommand" } } },
+            { 216, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "OneOffValue" } } },
+            { 217, new ExpectedRule[] { new ExpectedRule { RuleId = 25, Description = "PropertyReference", ElementName = "OneOffValue" }, new ExpectedRule { RuleId = 25, Description = "\"/On/i\"", ElementName = "OneOffValue" }, new ExpectedRule { RuleId = 25, Description = "\"/Off/i\"", ElementName = "OneOffValue" } } },
+            { 218, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "OneOffValue" } } },
+            { 219, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ZTestCommand" } } },
+            { 220, new ExpectedRule[] { new ExpectedRule { RuleId = 29, Description = "\"[object Object]\"", ElementName = "ZTestCommand" } } },
+            { 221, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ZTestCommand" } } },
+            { 222, new ExpectedRule[] { new ExpectedRule { RuleId = 30, Description = "CompareFunction", ElementName = "ZTestCommand" } } },
+            { 223, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CompareFunction" } } },
+            { 224, new ExpectedRule[] { new ExpectedRule { RuleId = 28, Description = "PropertyReference", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/LEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/GEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/Less/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/Greater/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/Equal/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/NotEqual/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/Always/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/Never/i\"", ElementName = "CompareFunction" }, new ExpectedRule { RuleId = 28, Description = "\"/Off/i\"", ElementName = "CompareFunction" } } },
+            { 225, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CompareFunction" } } },
+            { 226, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ZClipCommand" } } },
+            { 227, new ExpectedRule[] { new ExpectedRule { RuleId = 31, Description = "\"[object Object]\"", ElementName = "ZClipCommand" } } },
+            { 228, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ZClipCommand" } } },
+            { 229, new ExpectedRule[] { new ExpectedRule { RuleId = 27, Description = "OneOffValue", ElementName = "ZClipCommand" } } },
+            { 230, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CullCommand" } } },
+            { 231, new ExpectedRule[] { new ExpectedRule { RuleId = 32, Description = "\"[object Object]\"", ElementName = "CullCommand" } } },
+            { 232, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CullCommand" } } },
+            { 233, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CullCommand" } } },
+            { 234, new ExpectedRule[] { new ExpectedRule { RuleId = 33, Description = "PropertyReference", ElementName = "CullCommand" }, new ExpectedRule { RuleId = 33, Description = "\"/Back/i\"", ElementName = "CullCommand" }, new ExpectedRule { RuleId = 33, Description = "\"/Front/i\"", ElementName = "CullCommand" }, new ExpectedRule { RuleId = 33, Description = "\"/Off/i\"", ElementName = "CullCommand" } } },
+            { 235, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CullCommand" } } },
+            { 236, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 237, new ExpectedRule[] { new ExpectedRule { RuleId = 34, Description = "\"[object Object]\"", ElementName = "OffsetCommand" } } },
+            { 238, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 239, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 240, new ExpectedRule[] { new ExpectedRule { RuleId = 35, Description = "PropertyReference", ElementName = "OffsetCommand" }, new ExpectedRule { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "OffsetCommand" } } },
+            { 241, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 242, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 243, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "OffsetCommand" } } },
+            { 244, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 245, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "OffsetCommand" } } },
+            { 246, new ExpectedRule[] { new ExpectedRule { RuleId = 35, Description = "PropertyReference", ElementName = "OffsetCommand" }, new ExpectedRule { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "OffsetCommand" } } },
+            { 247, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "OffsetCommand" } } },
+            { 248, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaskCommand" } } },
+            { 249, new ExpectedRule[] { new ExpectedRule { RuleId = 36, Description = "\"[object Object]\"", ElementName = "ColorMaskCommand" } } },
+            { 250, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaskCommand" } } },
+            { 251, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaskCommand" } } },
+            { 252, new ExpectedRule[] { new ExpectedRule { RuleId = 37, Description = "PropertyReference", ElementName = "ColorMaskCommand" }, new ExpectedRule { RuleId = 37, Description = "-?[0-9]+", ElementName = "ColorMaskCommand" }, new ExpectedRule { RuleId = 37, Description = "[RGBA]+", ElementName = "ColorMaskCommand" } } },
+            { 253, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaskCommand" } } },
+            { 254, new ExpectedRule[] { new ExpectedRule { RuleId = 17, Description = "-?[0-9]+", ElementName = "ColorMaskCommand" } } },
+            { 255, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaToMaskCommand" } } },
+            { 256, new ExpectedRule[] { new ExpectedRule { RuleId = 38, Description = "\"[object Object]\"", ElementName = "AlphaToMaskCommand" } } },
+            { 257, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaToMaskCommand" } } },
+            { 258, new ExpectedRule[] { new ExpectedRule { RuleId = 27, Description = "OneOffValue", ElementName = "AlphaToMaskCommand" } } },
+            { 259, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
+            { 260, new ExpectedRule[] { new ExpectedRule { RuleId = 58, Description = "Stencil", ElementName = "StencilBlock" } } },
+            { 261, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
+            { 262, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
+            { 263, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "StencilBlock" } } },
+            { 264, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
+            { 265, new ExpectedRule[] { new ExpectedRule { RuleId = 60, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "StencilBlock" } } },
+            { 266, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilBlock" } } },
+            { 267, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "StencilBlock" } } },
+            { 268, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilBlock" } } },
+            { 269, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilCompBack" } } },
+            { 270, new ExpectedRule[] { new ExpectedRule { RuleId = 50, Description = "\"[object Object]\"", ElementName = "StencilCompBack" } } },
+            { 271, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilCompBack" } } },
+            { 272, new ExpectedRule[] { new ExpectedRule { RuleId = 30, Description = "CompareFunction", ElementName = "StencilCompBack" } } },
+            { 273, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPassBack" } } },
+            { 274, new ExpectedRule[] { new ExpectedRule { RuleId = 51, Description = "\"[object Object]\"", ElementName = "StencilPassBack" } } },
+            { 275, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPassBack" } } },
+            { 276, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPassBack" } } },
+            { 277, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilOpValue" } } },
+            { 278, new ExpectedRule[] { new ExpectedRule { RuleId = 40, Description = "PropertyReference", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/Keep/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/Zero/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/Replace/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/IncrSat/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/DecrSat/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/Invert/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/IncrWrap/i\"", ElementName = "StencilOpValue" }, new ExpectedRule { RuleId = 40, Description = "\"/DecrWrap/i\"", ElementName = "StencilOpValue" } } },
+            { 279, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilOpValue" } } },
+            { 280, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFailBack" } } },
+            { 281, new ExpectedRule[] { new ExpectedRule { RuleId = 52, Description = "\"[object Object]\"", ElementName = "StencilFailBack" } } },
+            { 282, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFailBack" } } },
+            { 283, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFailBack" } } },
+            { 284, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFailBack" } } },
+            { 285, new ExpectedRule[] { new ExpectedRule { RuleId = 53, Description = "\"[object Object]\"", ElementName = "StencilZFailBack" } } },
+            { 286, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFailBack" } } },
+            { 287, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFailBack" } } },
+            { 288, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilCompFront" } } },
+            { 289, new ExpectedRule[] { new ExpectedRule { RuleId = 54, Description = "\"[object Object]\"", ElementName = "StencilCompFront" } } },
+            { 290, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilCompFront" } } },
+            { 291, new ExpectedRule[] { new ExpectedRule { RuleId = 30, Description = "CompareFunction", ElementName = "StencilCompFront" } } },
+            { 292, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPassFront" } } },
+            { 293, new ExpectedRule[] { new ExpectedRule { RuleId = 55, Description = "\"[object Object]\"", ElementName = "StencilPassFront" } } },
+            { 294, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPassFront" } } },
+            { 295, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPassFront" } } },
+            { 296, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFailFront" } } },
+            { 297, new ExpectedRule[] { new ExpectedRule { RuleId = 56, Description = "\"[object Object]\"", ElementName = "StencilFailFront" } } },
+            { 298, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFailFront" } } },
+            { 299, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFailFront" } } },
+            { 300, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFailFront" } } },
+            { 301, new ExpectedRule[] { new ExpectedRule { RuleId = 57, Description = "\"[object Object]\"", ElementName = "StencilZFailFront" } } },
+            { 302, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFailFront" } } },
+            { 303, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFailFront" } } },
+            { 304, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilRef" } } },
+            { 305, new ExpectedRule[] { new ExpectedRule { RuleId = 41, Description = "\"[object Object]\"", ElementName = "StencilRef" } } },
+            { 306, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilRef" } } },
+            { 307, new ExpectedRule[] { new ExpectedRule { RuleId = 42, Description = "StencilValue", ElementName = "StencilRef" } } },
+            { 308, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilValue" } } },
+            { 309, new ExpectedRule[] { new ExpectedRule { RuleId = 39, Description = "PropertyReference", ElementName = "StencilValue" }, new ExpectedRule { RuleId = 39, Description = "-?[0-9]+", ElementName = "StencilValue" } } },
+            { 310, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilValue" } } },
+            { 311, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilReadMask" } } },
+            { 312, new ExpectedRule[] { new ExpectedRule { RuleId = 43, Description = "\"[object Object]\"", ElementName = "StencilReadMask" } } },
+            { 313, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilReadMask" } } },
+            { 314, new ExpectedRule[] { new ExpectedRule { RuleId = 42, Description = "StencilValue", ElementName = "StencilReadMask" } } },
+            { 315, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilWriteMask" } } },
+            { 316, new ExpectedRule[] { new ExpectedRule { RuleId = 44, Description = "\"[object Object]\"", ElementName = "StencilWriteMask" } } },
+            { 317, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilWriteMask" } } },
+            { 318, new ExpectedRule[] { new ExpectedRule { RuleId = 42, Description = "StencilValue", ElementName = "StencilWriteMask" } } },
+            { 319, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilComp" } } },
+            { 320, new ExpectedRule[] { new ExpectedRule { RuleId = 45, Description = "\"[object Object]\"", ElementName = "StencilComp" } } },
+            { 321, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilComp" } } },
+            { 322, new ExpectedRule[] { new ExpectedRule { RuleId = 30, Description = "CompareFunction", ElementName = "StencilComp" } } },
+            { 323, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilPass" } } },
+            { 324, new ExpectedRule[] { new ExpectedRule { RuleId = 46, Description = "\"[object Object]\"", ElementName = "StencilPass" } } },
+            { 325, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilPass" } } },
+            { 326, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilPass" } } },
+            { 327, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilFail" } } },
+            { 328, new ExpectedRule[] { new ExpectedRule { RuleId = 48, Description = "\"[object Object]\"", ElementName = "StencilFail" } } },
+            { 329, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilFail" } } },
+            { 330, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilFail" } } },
+            { 331, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "StencilZFail" } } },
+            { 332, new ExpectedRule[] { new ExpectedRule { RuleId = 49, Description = "\"[object Object]\"", ElementName = "StencilZFail" } } },
+            { 333, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "StencilZFail" } } },
+            { 334, new ExpectedRule[] { new ExpectedRule { RuleId = 47, Description = "StencilOpValue", ElementName = "StencilZFail" } } },
+            { 335, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 336, new ExpectedRule[] { new ExpectedRule { RuleId = 62, Description = "\"[object Object]\"", ElementName = "ColorMaterialCommand" } } },
+            { 337, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 338, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 339, new ExpectedRule[] { new ExpectedRule { RuleId = 63, Description = "\"/AmbientAndDiffuse/i\"", ElementName = "ColorMaterialCommand" }, new ExpectedRule { RuleId = 63, Description = "\"/Emission/i\"", ElementName = "ColorMaterialCommand" } } },
+            { 340, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ColorMaterialCommand" } } },
+            { 341, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "LightingCommand" } } },
+            { 342, new ExpectedRule[] { new ExpectedRule { RuleId = 64, Description = "\"[object Object]\"", ElementName = "LightingCommand" } } },
+            { 343, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "LightingCommand" } } },
+            { 344, new ExpectedRule[] { new ExpectedRule { RuleId = 27, Description = "OneOffValue", ElementName = "LightingCommand" } } },
+            { 345, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "ConservativeCommand" } } },
+            { 346, new ExpectedRule[] { new ExpectedRule { RuleId = 65, Description = "\"[object Object]\"", ElementName = "ConservativeCommand" } } },
+            { 347, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "ConservativeCommand" } } },
+            { 348, new ExpectedRule[] { new ExpectedRule { RuleId = 27, Description = "OneOffValue", ElementName = "ConservativeCommand" } } },
+            { 349, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestCommand" } } },
+            { 350, new ExpectedRule[] { new ExpectedRule { RuleId = 66, Description = "\"[object Object]\"", ElementName = "AlphaTestCommand" } } },
+            { 351, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestCommand" } } },
+            { 352, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestCommand" } } },
+            { 353, new ExpectedRule[] { new ExpectedRule { RuleId = 67, Description = "\"/Off/i\"", ElementName = "AlphaTestCommand" }, new ExpectedRule { RuleId = 67, Description = "AlphaTestMode", ElementName = "AlphaTestCommand" } } },
+            { 354, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestCommand" } } },
+            { 355, new ExpectedRule[] { new ExpectedRule { RuleId = 30, Description = "CompareFunction", ElementName = "AlphaTestMode" } } },
+            { 356, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "AlphaTestMode" } } },
+            { 357, new ExpectedRule[] { new ExpectedRule { RuleId = 35, Description = "PropertyReference", ElementName = "AlphaTestMode" }, new ExpectedRule { RuleId = 35, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "AlphaTestMode" } } },
+            { 358, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "AlphaTestMode" } } },
+            { 359, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
+            { 360, new ExpectedRule[] { new ExpectedRule { RuleId = 75, Description = "Fog", ElementName = "FogBlock" } } },
+            { 361, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
+            { 362, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
+            { 363, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "FogBlock" } } },
+            { 364, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
+            { 365, new ExpectedRule[] { new ExpectedRule { RuleId = 76, Description = "\"[object Object],[object Object],[object Object],[object Object]\"", ElementName = "FogBlock" } } },
+            { 366, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogBlock" } } },
+            { 367, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "FogBlock" } } },
+            { 368, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogBlock" } } },
+            { 369, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateMode" } } },
+            { 370, new ExpectedRule[] { new ExpectedRule { RuleId = 70, Description = "\"[object Object]\"", ElementName = "FogStateMode" } } },
+            { 371, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateMode" } } },
+            { 372, new ExpectedRule[] { new ExpectedRule { RuleId = 71, Description = "FogMode", ElementName = "FogStateMode" } } },
+            { 373, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogMode" } } },
+            { 374, new ExpectedRule[] { new ExpectedRule { RuleId = 68, Description = "\"/Off/i\"", ElementName = "FogMode" }, new ExpectedRule { RuleId = 68, Description = "\"/Global/i\"", ElementName = "FogMode" }, new ExpectedRule { RuleId = 68, Description = "\"/Linear/i\"", ElementName = "FogMode" }, new ExpectedRule { RuleId = 68, Description = "\"/Exp2/i\"", ElementName = "FogMode" }, new ExpectedRule { RuleId = 68, Description = "\"/Exp/i\"", ElementName = "FogMode" } } },
+            { 375, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogMode" } } },
+            { 376, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateColor" } } },
+            { 377, new ExpectedRule[] { new ExpectedRule { RuleId = 72, Description = "Color", ElementName = "FogStateColor" } } },
+            { 378, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateColor" } } },
+            { 379, new ExpectedRule[] { new ExpectedRule { RuleId = 73, Description = "VectorLiteral", ElementName = "FogStateColor" } } },
+            { 380, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateDensity" } } },
+            { 381, new ExpectedRule[] { new ExpectedRule { RuleId = 74, Description = "\"[object Object]\"", ElementName = "FogStateDensity" } } },
+            { 382, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateDensity" } } },
+            { 383, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateDensity" } } },
+            { 384, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateDensity" } } },
+            { 385, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateDensity" } } },
+            { 386, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 387, new ExpectedRule[] { new ExpectedRule { RuleId = 69, Description = "\"[object Object]\"", ElementName = "FogStateRange" } } },
+            { 388, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 389, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 390, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateRange" } } },
+            { 391, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 392, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 393, new ExpectedRule[] { new ExpectedRule { RuleId = 10, Description = "\",\"", ElementName = "FogStateRange" } } },
+            { 394, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 395, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FogStateRange" } } },
+            { 396, new ExpectedRule[] { new ExpectedRule { RuleId = 9, Description = "-?(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+)", ElementName = "FogStateRange" } } },
+            { 397, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FogStateRange" } } },
+            { 398, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "SeparateSpecularCommand" } } },
+            { 399, new ExpectedRule[] { new ExpectedRule { RuleId = 77, Description = "\"[object Object]\"", ElementName = "SeparateSpecularCommand" } } },
+            { 400, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "SeparateSpecularCommand" } } },
+            { 401, new ExpectedRule[] { new ExpectedRule { RuleId = 27, Description = "OneOffValue", ElementName = "SeparateSpecularCommand" } } },
+            { 402, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "include_block" } } },
+            { 403, new ExpectedRule[] { new ExpectedRule { RuleId = 86, Description = "CGINCLUDE[\\s\\S]*?ENDCG", ElementName = "include_block" }, new ExpectedRule { RuleId = 86, Description = "HLSLINCLUDE[\\s\\S]*?ENDHLSL", ElementName = "include_block" }, new ExpectedRule { RuleId = 86, Description = "GLSLINCLUDE[\\s\\S]*?ENDGLSL", ElementName = "include_block" } } },
+            { 404, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "include_block" } } },
+            { 405, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "program_block" } } },
+            { 406, new ExpectedRule[] { new ExpectedRule { RuleId = 85, Description = "CGPROGRAM[\\s\\S]*?ENDCG", ElementName = "program_block" }, new ExpectedRule { RuleId = 85, Description = "HLSLPROGRAM[\\s\\S]*?ENDHLSL", ElementName = "program_block" }, new ExpectedRule { RuleId = 85, Description = "GLSLPROGRAM[\\s\\S]*?ENDGLSL", ElementName = "program_block" }, new ExpectedRule { RuleId = 85, Description = "CGINCLUDE[\\s\\S]*?ENDCG", ElementName = "program_block" }, new ExpectedRule { RuleId = 85, Description = "HLSLINCLUDE[\\s\\S]*?ENDHLSL", ElementName = "program_block" }, new ExpectedRule { RuleId = 85, Description = "GLSLINCLUDE[\\s\\S]*?ENDGLSL", ElementName = "program_block" } } },
+            { 407, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "program_block" } } },
+            { 408, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
+            { 409, new ExpectedRule[] { new ExpectedRule { RuleId = 90, Description = "GrabPass", ElementName = "GrabPass" } } },
+            { 410, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
+            { 411, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
+            { 412, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "GrabPass" } } },
+            { 413, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
+            { 414, new ExpectedRule[] { new ExpectedRule { RuleId = 91, Description = "string", ElementName = "GrabPass" } } },
+            { 415, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "GrabPass" } } },
+            { 416, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "GrabPass" } } },
+            { 417, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "GrabPass" } } },
+            { 418, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "UsePass" } } },
+            { 419, new ExpectedRule[] { new ExpectedRule { RuleId = 92, Description = "UsePass", ElementName = "UsePass" } } },
+            { 420, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "UsePass" } } },
+            { 421, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "UsePass" } } },
+            { 422, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
+            { 423, new ExpectedRule[] { new ExpectedRule { RuleId = 104, Description = "Category", ElementName = "CategoryBlock" } } },
+            { 424, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
+            { 425, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
+            { 426, new ExpectedRule[] { new ExpectedRule { RuleId = 59, Description = "\"{\"", ElementName = "CategoryBlock" } } },
+            { 427, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
+            { 428, new ExpectedRule[] { new ExpectedRule { RuleId = 105, Description = "TagsBlock", ElementName = "CategoryBlock" } } },
+            { 429, new ExpectedRule[] { new ExpectedRule { RuleId = 106, Description = "LODDecl", ElementName = "CategoryBlock" } } },
+            { 430, new ExpectedRule[] { new ExpectedRule { RuleId = 107, Description = "RenderState", ElementName = "CategoryBlock" } } },
+            { 431, new ExpectedRule[] { new ExpectedRule { RuleId = 108, Description = "\"[object Object],[object Object],[object Object],[object Object],[object Object],[object Object]\"", ElementName = "CategoryBlock" } } },
+            { 432, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CategoryBlock" } } },
+            { 433, new ExpectedRule[] { new ExpectedRule { RuleId = 61, Description = "\"}\"", ElementName = "CategoryBlock" } } },
+            { 434, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CategoryBlock" } } },
+            { 435, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FallbackDecl" } } },
+            { 436, new ExpectedRule[] { new ExpectedRule { RuleId = 109, Description = "\"[object Object]\"", ElementName = "FallbackDecl" } } },
+            { 437, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FallbackDecl" } } },
+            { 438, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "FallbackDecl" } } },
+            { 439, new ExpectedRule[] { new ExpectedRule { RuleId = 110, Description = "string", ElementName = "FallbackDecl" }, new ExpectedRule { RuleId = 110, Description = "\"/Off/i\"", ElementName = "FallbackDecl" } } },
+            { 440, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "FallbackDecl" } } },
+            { 441, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CustomEditorDecl" } } },
+            { 442, new ExpectedRule[] { new ExpectedRule { RuleId = 111, Description = "CustomEditor", ElementName = "CustomEditorDecl" } } },
+            { 443, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } },
+            { 444, new ExpectedRule[] { new ExpectedRule { RuleId = 6, Description = "LeadingTriva", ElementName = "CustomEditorDecl" } } },
+            { 445, new ExpectedRule[] { new ExpectedRule { RuleId = 81, Description = "string", ElementName = "CustomEditorDecl" } } },
+            { 446, new ExpectedRule[] { new ExpectedRule { RuleId = 8, Description = "TrailingTriva", ElementName = "CustomEditorDecl" } } }
         };
 
         // NodeType (the element's stable identity in a green node) to element id.
@@ -4275,7 +4368,7 @@ public enum NodeType
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
-        Dictionary<int, ExpectedRuleTemplate[]> IParserRunner.RuleExpectations => RuleExpectations;
+        Dictionary<int, ExpectedRule[]> IParserRunner.RuleExpectations => RuleExpectations;
         bool IParserRunner.TryGetElementRuleId(object typeObject, out int elementId)
         {
             if (typeObject is NodeType type && ElementRuleIds.TryGetValue(type, out elementId))
