@@ -1,4 +1,5 @@
 import { SyntaxElement, RuleHelper } from "./syntax-element";
+import { sanitize } from "./codegen-core";
 import { isSimpleCaseInsensitiveRegex, matchRegex } from "./utils";
 
 export interface Diagnostic {
@@ -422,6 +423,72 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
           message: `Enum-mapped element contains a non-literal rule "${regexPattern}".`,
           suggestion: "Enums should strictly represent constant string keywords. Consider separating the rule into its own Node (e.g. ExpectsOneOf(builtin_type, custom_identifier))."
         });
+      }
+
+      // Enum member hazards: the C# emitter builds the enum members from the
+      // choice alternatives, silently dropping empty ones and collapsing
+      // duplicates into a Set.
+      const memberSources = new Map<string, string[]>();
+      for (const rule of el.rules) {
+        if (rule.type !== 'choice' || !Array.isArray(rule.value)) continue;
+        for (const choice of rule.value) {
+          let source: string | null = null;
+          let member = "";
+          if (typeof choice === 'string') {
+            source = choice;
+            member = sanitize(choice);
+          } else if (choice instanceof SyntaxElement) {
+            const label = choice.rules.length > 0 ? choice.rules[choice.rules.length - 1].label : null;
+            source = label || choice.name;
+            member = label || sanitize(choice.name);
+          }
+          if (source === null) continue;
+          if (!memberSources.has(member)) memberSources.set(member, []);
+          memberSources.get(member)!.push(source);
+        }
+      }
+
+      for (const [member, sources] of memberSources.entries()) {
+        if (member === "" || member === "_") {
+          diagnostics.push({
+            type: "warning",
+            nodeName: elName,
+            message: `Enum member dropped: alternative "${sources[0]}" sanitizes to "${member}" and is silently omitted from enum ${el.enumName}.`,
+            suggestion: "Use an alternative that yields a valid C# identifier (letters, digits, underscores, not starting with a digit)."
+          });
+        } else if (member === "None") {
+          diagnostics.push({
+            type: "warning",
+            nodeName: elName,
+            message: `Enum member collision: alternative "${sources[0]}" maps to "None", which is the generated enum's sentinel member.`,
+            suggestion: "Rename the alternative or the enum value so it does not shadow the None default."
+          });
+        } else if (member === el.enumName) {
+          diagnostics.push({
+            type: "error",
+            nodeName: elName,
+            message: `Enum member "${member}" has the same name as its enclosing enum ${el.enumName} (invalid C#: CS0542).`,
+            suggestion: "Rename either the enum (MapToEnum) or the alternative so the member and enum names differ."
+          });
+        }
+        if (sources.length > 1) {
+          const distinct = Array.from(new Set(sources));
+          if (distinct.length > 1) {
+            diagnostics.push({
+              type: "warning",
+              nodeName: elName,
+              message: `Enum member collision: ${distinct.map(s => `"${s}"`).join(" and ")} all map to member "${member}", so only one value survives in enum ${el.enumName}.`,
+              suggestion: "Give each alternative a distinct member name (e.g. by renaming the chained element's .As(...) label)."
+            });
+          } else {
+            diagnostics.push({
+              type: "info",
+              nodeName: elName,
+              message: `Duplicate enum alternative: "${distinct[0]}" appears more than once and maps to member "${member}".`,
+              suggestion: "Remove the duplicate alternative."
+            });
+          }
+        }
       }
     }
 
