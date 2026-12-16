@@ -1183,6 +1183,9 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
   for (const el of elements) {
     for (const rule of el.rules) {
       const ruleId = rule.id;
+      if (rule.tokenName) {
+        currentRuleTokenNames.push({ ruleId, tokenName: rule.tokenName });
+      }
       if (rule.type === 'regex') {
         scanPattern(rule.value, ruleId, 'Rule');
       } else if (rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') {

@@ -2194,6 +2194,17 @@ namespace SyntaxEngine.Core
             }
             return result;
         }
+        /// <summary>Structural view of a node's children (wrappers flattened).</summary>
+        public static List<RedNode> GetStructuralChildren(RedNode node)
+        {
+            var result = new List<RedNode>();
+            if (node == null) return result;
+            foreach (var child in node.Children)
+            {
+                result.AddRange(GetStructuralNodes(child));
+            }
+            return result;
+        }
         public class CandInfo
         {
             public RedNode Node { get; set; }
@@ -2206,8 +2217,7 @@ namespace SyntaxEngine.Core
             {
                 if (n == null) return;
                 result.Add(new CandInfo { Node = n, IsDirect = isDirect });
-                var children = GetStructuralNodes(n);
-                foreach (var child in children)
+                foreach (var child in GetStructuralChildren(n))
                 {
                     Traverse(child, false);
                 }
@@ -2392,7 +2402,7 @@ namespace SyntaxEngine.Core
                 }
                 if (pat.Children != null && pat.Children.Count > 0)
                 {
-                    var childrenNodes = GetStructuralNodes(node);
+                    var childrenNodes = GetStructuralChildren(node);
                     var candidates = GetPreOrderCandidates(childrenNodes);
                     if (!MatchChildren(node, candidates, pat.Children, 0, 0, new List<QueryCapture>(), out var childMatchCaptures, ruleTokenNames))
                     {

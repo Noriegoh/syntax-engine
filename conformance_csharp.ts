@@ -17,7 +17,8 @@
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort } from './src/lib/syntax-element.js';
+import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort, RedNode } from './src/lib/syntax-element.js';
+import { CSTQuery } from './src/lib/query.js';
 
 const inputsDir = path.resolve('conformance/inputs');
 const projectDir = path.resolve('conformance');
@@ -150,6 +151,49 @@ function csDump(file: string): Dump {
   return JSON.parse(out);
 }
 
+/**
+ * Queries exercised in both engines on a clean input. They cover node, nested,
+ * descendant, wildcard, alternation, literal and quantifier patterns.
+ */
+const QUERIES = [
+  '(TagEntry)',
+  '(TagsBlock (TagEntry) @t)',
+  '(TagsBlock .. (TagEntry) @t)',
+  '(PassBlock (BlendCommand) @b)',
+  '(PassBlock .. (BlendCommand) @b)',
+  '(SubShaderBlock (_) @child)',
+  '(ShaderBody [(PassBlock) (TagsBlock)] @x)',
+  '(ShaderBody .. [(PassBlock) (TagsBlock)] @x)',
+  '(TagsBlock "Tags" @kw)',
+  '(TagEntry (_)+ @parts)',
+  '(PassBlock .. (CullCommand) @cull)',
+];
+
+function nodeSpan(node: any): { s: number; e: number } | null {
+  if (!node) return null;
+  if (typeof node.start === 'number' && typeof node.end === 'number') return { s: node.start, e: node.end };
+  if (typeof node.offset === 'number' && typeof node.width === 'number') return { s: node.offset, e: node.offset + node.width };
+  return null;
+}
+
+function tsQueryDump(root: SyntaxElement, text: string, queries: string[]): any[][] {
+  const res: any = root.parse(text, 0, new Map(), {
+    maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [],
+    expectedRulesByOffset: {}, recoveredErrors: [], cacheHits: 0, cacheMisses: 0,
+  });
+  const redRoot = new RedNode(res.ast, null, 0);
+  return queries.map(queryText => new CSTQuery(queryText).run(redRoot).map(m => ({
+    p: m.patternIndex,
+    n: nodeSpan(m.node),
+    c: m.captures.map(c => ({ n: c.name, ...(nodeSpan(c.node) ?? { s: -1, e: -1 }) })),
+  })));
+}
+
+function csQueryDump(file: string, queries: string[]): any[][] {
+  const out = execFileSync('dotnet', [dllPath, '--query', file, ...queries], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return JSON.parse(out);
+}
+
 function main() {
   console.log('Building the C# conformance project...');
   execFileSync('dotnet', ['build', projectDir, '-c', 'Release', '--nologo', '-v', 'q'], { stdio: 'inherit' });
@@ -210,6 +254,39 @@ function main() {
       console.log(`    TS: ${tsMsgs[firstDiff].slice(0, 200)}`);
       console.log(`    C#: ${(csMsgs[firstDiff] ?? '').slice(0, 200)}`);
     }
+  }
+
+  console.log('\nComparing CST query results...');
+  {
+    // Queries are compared on clean parses: match order, pattern index,
+    // matched node span, capture names and capture spans. Node type names
+    // differ between engines by design, so spans are the parity invariant.
+    const cleanFile = path.join(inputsDir, 'valid_shader.txt');
+    const cleanText = normalize(fs.readFileSync(cleanFile, 'utf8'));
+    const tsQueries = tsQueryDump(root, cleanText, QUERIES);
+    const csQueries = csQueryDump(cleanFile, QUERIES);
+    let queryFailures = 0;
+    for (let i = 0; i < QUERIES.length; i++) {
+      const tsJson = JSON.stringify(tsQueries[i]);
+      const csJson = JSON.stringify(csQueries[i]);
+      if (tsJson !== csJson) {
+        queryFailures++;
+        const tsMatches = tsQueries[i] as any[];
+        const csMatches = csQueries[i] as any[];
+        console.log(`FAIL query ${JSON.stringify(QUERIES[i])} (TS ${tsMatches.length} matches, C# ${csMatches.length})`);
+        const at = tsMatches.findIndex((m, idx) => JSON.stringify(m) !== JSON.stringify(csMatches[idx]));
+        if (at !== -1) {
+          console.log(`  first difference at match #${at}:`);
+          console.log(`    TS: ${JSON.stringify(tsMatches[at])}`);
+          console.log(`    C#: ${JSON.stringify(csMatches[at])}`);
+        } else if (tsMatches.length !== csMatches.length) {
+          console.log(`  extra: ${JSON.stringify((tsMatches.length > csMatches.length ? tsMatches : csMatches).slice(Math.min(tsMatches.length, csMatches.length)))}`);
+        }
+      } else {
+        console.log(`ok   query ${JSON.stringify(QUERIES[i])} (${(tsQueries[i] as any[]).length} matches)`);
+      }
+    }
+    failures += queryFailures;
   }
 
   console.log('\nRunning the C# self-check (incremental vs fresh across memo modes)...');

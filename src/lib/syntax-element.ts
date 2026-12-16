@@ -107,6 +107,8 @@ export interface Rule {
   primitiveType?: string;
   requiredIndices?: Set<number>;
   customErrorMessage?: string;
+  /** Name of the token marker this rule was built from, e.g. Token(re, "Identifier"). */
+  tokenName?: string;
   isBeginScope?: boolean;
   isEndScope?: boolean;
   parentElement?: SyntaxElement;
@@ -590,7 +592,13 @@ export class SyntaxElement {
     SyntaxElement.defaultLeadingTrivia = undefined;
     SyntaxElement.defaultTrailingTrivia = undefined;
     SyntaxElement.lastId = 0;
+    // Green nodes are hash-consed in a process-wide cache that survives a
+    // reload, so caches keyed by green identity (e.g. query matches) also key
+    // on this version to avoid serving results from the previous grammar.
+    SyntaxElement.grammarVersion++;
   }
+
+  public static grammarVersion = 0;
 
   public static defaultLeadingTrivia?: string | RegExp | SyntaxElement;
   public static defaultTrailingTrivia?: string | RegExp | SyntaxElement;
@@ -736,6 +744,7 @@ export class SyntaxElement {
     this.name = name;
     SyntaxElement.registry.set(name, this);
     SyntaxElement.allInstances.push(this);
+    SyntaxElement.grammarVersion++;
   }
 
   public get structuralRules(): Rule[] {
@@ -1643,6 +1652,7 @@ export class SyntaxElement {
     const trail = trailing !== undefined ? trailing : SyntaxElement.defaultTrailingTrivia;
     if (lead) this.LeadingTrivia(lead);
     
+    const markerName = (pattern && typeof pattern === 'object' && '__isTokenMarker' in pattern) ? pattern.name : undefined;
     const realPattern = (pattern && typeof pattern === 'object' && '__isTokenMarker' in pattern) ? pattern.pattern : pattern;
     
     let rule: any;
@@ -1673,6 +1683,7 @@ export class SyntaxElement {
     }
     const id = nextRuleId(rule);
     rule.id = id;
+    if (markerName) rule.tokenName = markerName;
     this.rules.push(rule);
     
     if (trail) this.TrailingTrivia(trail);

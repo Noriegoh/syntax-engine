@@ -32,8 +32,42 @@ class Program
         {
             return SelfCheck(args[1]);
         }
-        Console.Error.WriteLine("usage: Conformance --dump <file> | --selfcheck <inputs directory>");
+        if (args.Length >= 3 && args[0] == "--query")
+        {
+            Console.WriteLine(DumpQueries(args[1], args.Skip(2).ToArray()));
+            return 0;
+        }
+        Console.Error.WriteLine("usage: Conformance --dump <file> | --selfcheck <inputs directory> | --query <file> <query> [query...]");
         return 2;
+    }
+
+    /// <summary>Runs each query against one input and dumps normalized matches:
+    ///   [[{ p: patternIndex, n: {s,e}|null, c: [{n: captureName, s, e}] }]]
+    /// one array per query, in argument order.</summary>
+    static string DumpQueries(string path, string[] queries)
+    {
+        var text = Normalize(File.ReadAllText(path));
+        var parser = new ShaderBodyParser();
+        var res = parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
+        var redRoot = RedNode.CreateRedNode(res.Node, null, 0);
+        var all = new List<object>();
+        foreach (var queryText in queries)
+        {
+            var query = new CSTQuery(queryText, ShaderBodyParser.QueryInfo);
+            var matches = query.Run(redRoot);
+            all.Add(matches.Select(m => new Dictionary<string, object>
+            {
+                ["p"] = m.PatternIndex,
+                ["n"] = m.Node == null ? null : new Dictionary<string, object> { ["s"] = m.Node.Start, ["e"] = m.Node.End },
+                ["c"] = m.Captures.Select(c => new Dictionary<string, object>
+                {
+                    ["n"] = c.Name,
+                    ["s"] = c.Node?.Start ?? -1,
+                    ["e"] = c.Node?.End ?? -1
+                }).ToList()
+            }).ToList());
+        }
+        return JsonSerializer.Serialize(all);
     }
 
     static string Normalize(string text) => text.Replace("\r\n", "\n");

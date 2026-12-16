@@ -1,4 +1,4 @@
-import { GreenNode, RedNode } from './syntax-element';
+import { GreenNode, RedNode, Rule, SyntaxElement } from './syntax-element';
 
 export interface QueryCapture {
   name: string;
@@ -20,7 +20,63 @@ interface RelativeQueryMatch {
   }>;
 }
 
-const greenQueryCache = new WeakMap<GreenNode, Map<CSTQuery, RelativeQueryMatch[]>>();
+// Matches relative to a green node, shared across RedNode instances and
+// CSTQuery objects. The key includes the grammar version: green nodes are
+// hash-consed in a process-wide cache, so one can survive a grammar reload.
+const greenQueryCache = new WeakMap<object, Map<string, RelativeQueryMatch[]>>();
+
+/** Counters for tests and diagnostics. */
+export const queryCacheStats = { hits: 0, misses: 0, matchAttempts: 0 };
+
+// ---------------------------------------------------------------------------
+// Rule token names: Token(pattern, "Name") / Regex(pattern, "Name") make a
+// terminal matchable by name. Mirrors the C# QueryInfo table.
+// ---------------------------------------------------------------------------
+let tokenNameCache: { version: number; names: Map<number, string> } = { version: -1, names: new Map() };
+
+function findTokenName(value: any): string | undefined {
+  if (!value || value instanceof SyntaxElement) return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const name = findTokenName(item);
+      if (name) return name;
+    }
+    return undefined;
+  }
+  if (typeof value === 'object') {
+    if ('__isTokenMarker' in value) {
+      if (typeof value.name === 'string' && value.name) return value.name;
+      return findTokenName(value.pattern);
+    }
+    if ('literal' in value && 'pattern' in value) return findTokenName(value.pattern);
+    if ('item' in value || 'separator' in value) return findTokenName(value.item) ?? findTokenName(value.separator);
+  }
+  return undefined;
+}
+
+function getRuleTokenNames(): Map<number, string> {
+  if (tokenNameCache.version === SyntaxElement.grammarVersion) return tokenNameCache.names;
+  const names = new Map<number, string>();
+  for (const [ruleId, rule] of SyntaxElement.ruleRegistry) {
+    const name = rule.tokenName ?? findTokenName(rule.value);
+    if (name) names.set(ruleId, name);
+  }
+  tokenNameCache = { version: SyntaxElement.grammarVersion, names };
+  return names;
+}
+
+// ---------------------------------------------------------------------------
+// Capture stack: one list mutated in place. Backtracking truncates it back to
+// a saved mark instead of copying the captures for every candidate.
+// ---------------------------------------------------------------------------
+class CaptureStack {
+  private items: QueryCapture[] = [];
+  mark(): number { return this.items.length; }
+  push(capture: QueryCapture): void { this.items.push(capture); }
+  rollback(mark: number): void { this.items.length = mark; }
+  since(mark: number): QueryCapture[] { return this.items.slice(mark); }
+  snapshot(): QueryCapture[] { return this.items.slice(); }
+}
 
 function getPathFromRoot(node: RedNode, root: RedNode): number[] {
   const path: number[] = [];
@@ -86,6 +142,37 @@ export function getStructuralNodes(node: any): any[] {
     return getStructuralNodes(node.value);
   }
   return [];
+}
+
+/** Source text of a node: the terminal's text, or the concatenated text of
+ *  its descendants. Accepts RedNodes, GreenNodes and plain wrappers. */
+function getNodeText(node: any): string {
+  if (node == null) return '';
+  if (typeof node === 'string') return node;
+  const value = node.value;
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(getNodeText).join('');
+  if (value && typeof value === 'object' && value !== node) return getNodeText(value);
+  return '';
+}
+
+function normalizeQueryName(name: string): string {
+  return name.toLowerCase().replace(/_/g, '');
+}
+
+/** Type check for node patterns: element name, green type, or rule token name.
+ *  Case and underscores are ignored so `(tagentry)` and `(TagEntry)` agree. */
+function nodeTypeMatches(node: any, target: string): boolean {
+  const wanted = normalizeQueryName(target);
+  if (typeof node.type === 'string' && normalizeQueryName(node.type) === wanted) return true;
+  const green = node.green;
+  if (green && typeof green.type === 'string' && normalizeQueryName(green.type) === wanted) return true;
+  const ruleId = green && typeof green.ruleId === 'number' ? green.ruleId : (typeof node.ruleId === 'number' ? node.ruleId : undefined);
+  if (ruleId !== undefined) {
+    const tokenName = getRuleTokenNames().get(ruleId);
+    if (tokenName && normalizeQueryName(tokenName) === wanted) return true;
+  }
+  return false;
 }
 
 enum TokenType {
@@ -374,13 +461,6 @@ function evaluatePredicates(pat: QueryPattern, captures: QueryCapture[]): boolea
     if (targetCapture.length === 0) continue;
     
     for (const cap of targetCapture) {
-       const getNodeText = (n: any): string => {
-           if (typeof n === 'string') return n;
-           if (n.value !== undefined && typeof n.value === 'string') return n.value;
-           if (n.type === 'token') return n.value || "";
-           return String(n.value || n.type);
-       }
-       
        const val = getNodeText(cap.node);
        
        if (pred.operator === '#eq?') {
@@ -403,217 +483,278 @@ export interface Candidate {
   isDirect: boolean;
 }
 
-export function getPreOrderCandidates(nodes: any[]): Candidate[] {
-  const result: Candidate[] = [];
-  
-  const traverse = (n: any, isDirect: boolean) => {
-    if (!n || typeof n !== 'object') return;
-    if (Array.isArray(n)) {
-      for (const item of n) {
-        traverse(item, isDirect);
+/**
+ * Pre-order walk over structural nodes, materialized on demand. Matching only
+ * needs candidates up to the position it is testing, so a failed pattern at a
+ * shallow node no longer walks its whole subtree (the eager version was
+ * O(subtree) per node and O(n^2) overall on typical queries).
+ */
+class CandidateCursor {
+  private items: Candidate[] = [];
+  private stack: { list: any[]; index: number; isDirect: boolean }[];
+  private exhausted = false;
+
+  constructor(nodes: any[]) {
+    this.stack = [{ list: nodes, index: 0, isDirect: true }];
+  }
+
+  /** Materialize up to `index`; false when the stream is shorter. */
+  ensure(index: number): boolean {
+    while (this.items.length <= index && !this.exhausted) this.step();
+    return index < this.items.length;
+  }
+
+  get(index: number): Candidate {
+    return this.items[index];
+  }
+
+  private step(): void {
+    while (this.stack.length > 0) {
+      const top = this.stack[this.stack.length - 1];
+      if (top.index >= top.list.length) {
+        this.stack.pop();
+        continue;
       }
+      const node = top.list[top.index++];
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        this.stack.push({ list: node, index: 0, isDirect: top.isDirect });
+        continue;
+      }
+      this.items.push({ node, isDirect: top.isDirect });
+      const children = node.children !== undefined ? node.children : node.value;
+      this.stack.push({ list: getStructuralNodes(children), index: 0, isDirect: false });
       return;
     }
-    
-    result.push({ node: n, isDirect });
-    
-    const childrenNodes = getStructuralNodes(n.children !== undefined ? n.children : n.value);
-    for (const child of childrenNodes) {
-      traverse(child, false);
-    }
-  };
-  
-  for (const node of nodes) {
-    traverse(node, true);
+    this.exhausted = true;
   }
-  
+}
+
+export function getPreOrderCandidates(nodes: any[]): Candidate[] {
+  const cursor = new CandidateCursor(nodes);
+  const result: Candidate[] = [];
+  for (let i = 0; cursor.ensure(i); i++) {
+    result.push(cursor.get(i));
+  }
   return result;
+}
+
+function getFieldValue(parent: any, field: string): any {
+  if (!parent || typeof parent !== 'object') return undefined;
+  // RedNode exposes fields through getField (which also forces lazy resolution).
+  if (typeof parent.getField === 'function') return parent.getField(field);
+  if (parent._fields && parent._fields[field] !== undefined) return parent._fields[field];
+  if (parent[field] !== undefined) return parent[field];
+  return undefined;
 }
 
 function matchChildren(
    parent: any,
-   candidates: Candidate[],
+   candidates: CandidateCursor,
    childPatterns: QueryPattern[],
    childIdx: number,
    nodeIdx: number,
-   captures: QueryCapture[]
-): QueryCapture[] | null {
+   captures: CaptureStack,
+   repeating = false
+): boolean {
   if (childIdx >= childPatterns.length) {
-     return captures;
+     return true;
   }
   
   const pat = childPatterns[childIdx];
-  const q = pat.quantifier;
+  // Inside a repeat the pattern behaves like '*': zero or more.
+  const quantifier = repeating ? '*' : pat.quantifier;
   const isDescendantPat = pat.isDescendant || false;
   
   if (pat.field) {
-    const parentFields = parent && (parent as any)._fields;
-    const hasField = parentFields && parentFields[pat.field] !== undefined;
-    const isDirectVal = parent && parent[pat.field] !== undefined;
-    if (hasField || isDirectVal) {
-      const target = hasField ? parentFields[pat.field] : parent[pat.field];
+    const target = getFieldValue(parent, pat.field);
+    if (target !== undefined) {
       const targetNodes = Array.isArray(target) ? target : [target];
-      
       for (const tn of targetNodes) {
-        const localCaptures: QueryCapture[] = [];
-        if (executePatternMatch(tn, pat, localCaptures)) {
-           const res = matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, [...captures, ...localCaptures]);
-           if (res !== null) return res;
+        const mark = captures.mark();
+        if (matchPattern(tn, pat, captures) &&
+            matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures)) {
+          return true;
         }
+        captures.rollback(mark);
       }
     }
     // If it has a '*' or '?' quantifier, it implies the field is optional
-    if (q === '*' || q === '?') {
-      const res = matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures);
-      if (res !== null) return res;
+    if (quantifier === '*' || quantifier === '?') {
+      return matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures);
     }
-    return null;
+    return false;
   }
   
-  for (let i = nodeIdx; i < candidates.length; i++) {
-     const cand = candidates[i];
+  for (let i = nodeIdx; candidates.ensure(i); i++) {
+     const cand = candidates.get(i);
      
      if (!isDescendantPat && !cand.isDirect) {
         continue;
      }
      
-     const localCaptures: QueryCapture[] = [];
-     if (executePatternMatch(cand.node, pat, localCaptures)) {
-        if (q === '?' || !q) {
-           const res = matchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, [...captures, ...localCaptures]);
-           if (res !== null) return res;
-        } else if (q === '*' || q === '+') {
-           const modifiedPat = { ...pat, quantifier: '*' as const };
-           const newPatterns = [...childPatterns];
-           newPatterns[childIdx] = modifiedPat;
-           const res = matchChildren(parent, candidates, newPatterns, childIdx, i + 1, [...captures, ...localCaptures]);
-           if (res !== null) return res;
+     const mark = captures.mark();
+     if (matchPattern(cand.node, pat, captures)) {
+        if (quantifier === '*' || quantifier === '+') {
+           // Greedily repeat, then fall through to the next pattern once the
+           // repeat is exhausted (the repeating call ends with that fallthrough).
+           if (matchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, true)) {
+             return true;
+           }
+        } else if (matchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures)) {
+           return true;
         }
      }
+     captures.rollback(mark);
   }
 
-  if (q === '*' || q === '?') {
-    const res = matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures);
-    if (res !== null) return res;
+  if (quantifier === '*' || quantifier === '?') {
+    return matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures);
   }
 
-  return null;
+  return false;
 }
 
-export function executePatternMatch(node: any, pat: QueryPattern, captures: QueryCapture[]): boolean {
+/** Matches one pattern against one node. Atomic: on failure the capture stack
+ *  is rolled back to where it was before the call. */
+function matchPattern(node: any, pat: QueryPattern, stack: CaptureStack): boolean {
+  const start = stack.mark();
+  if (matchPatternInner(node, pat, stack)) {
+    return true;
+  }
+  stack.rollback(start);
+  return false;
+}
+
+function matchPatternInner(node: any, pat: QueryPattern, stack: CaptureStack): boolean {
   if (!node && pat.type !== 'wildcard') return false;
   if (!node || typeof node !== 'object') return false;
   
-  const startCapturesLen = captures.length;
+  const start = stack.mark();
 
   if (pat.type === 'wildcard') {
-    if (pat.capture) captures.push({ name: pat.capture, node });
-    return evaluatePredicates(pat, captures.slice(startCapturesLen));
+    if (pat.capture) stack.push({ name: pat.capture, node });
+    return evaluatePredicates(pat, stack.since(start));
   }
   
   if (pat.type === 'literal') {
     const textVal = typeof node === 'string' ? node : (node.value && typeof node.value === 'string' ? node.value : null);
     if (textVal === pat.literalValue) {
-      if (pat.capture) captures.push({ name: pat.capture, node });
-      return evaluatePredicates(pat, captures.slice(startCapturesLen));
+      if (pat.capture) stack.push({ name: pat.capture, node });
+      return evaluatePredicates(pat, stack.since(start));
     }
     return false;
   }
   
   if (pat.type === 'alternation') {
     for (const alt of pat.alternatives || []) {
-      const altCaptures: QueryCapture[] = [];
-      if (executePatternMatch(node, alt, altCaptures)) {
-        captures.push(...altCaptures);
-        if (pat.capture) captures.push({ name: pat.capture, node });
-        return evaluatePredicates(pat, captures.slice(startCapturesLen));
+      if (matchPattern(node, alt, stack)) {
+        if (pat.capture) stack.push({ name: pat.capture, node });
+        return evaluatePredicates(pat, stack.since(start));
       }
     }
     return false;
   }
   
   if (pat.type === 'node') {
-    const mainTypeMatches = node.type === pat.nodeType;
-    const greenTypeMatches = node.green && node.green.type === pat.nodeType;
-    if (pat.nodeType && pat.nodeType !== '_' && !mainTypeMatches && !greenTypeMatches) {
+    queryCacheStats.matchAttempts++;
+    if (pat.nodeType && pat.nodeType !== '_' && !nodeTypeMatches(node, pat.nodeType)) {
       return false;
     }
     
     if (pat.children && pat.children.length > 0) {
-      const childrenNodes = getStructuralNodes(node.children !== undefined ? node.children : node.value);
-      const candidates = getPreOrderCandidates(childrenNodes);
-      const childMatchCaptures = matchChildren(node, candidates, pat.children, 0, 0, []);
-      if (childMatchCaptures === null) {
+      const children = node.children !== undefined ? node.children : node.value;
+      const candidates = new CandidateCursor(getStructuralNodes(children));
+      if (!matchChildren(node, candidates, pat.children, 0, 0, stack)) {
         return false;
       }
-      captures.push(...childMatchCaptures);
     }
     
-    if (pat.capture) captures.push({ name: pat.capture, node });
-    return evaluatePredicates(pat, captures.slice(startCapturesLen));
+    if (pat.capture) stack.push({ name: pat.capture, node });
+    return evaluatePredicates(pat, stack.since(start));
   }
   
   return false;
 }
 
+export function executePatternMatch(node: any, pat: QueryPattern, captures: QueryCapture[]): boolean {
+  const stack = new CaptureStack();
+  if (!matchPattern(node, pat, stack)) return false;
+  for (const capture of stack.snapshot()) captures.push(capture);
+  return true;
+}
+
 export class CSTQuery {
-  private patterns: QueryPattern[];
+  /** Original query text; also the cache key. */
+  public readonly source: string;
+  public readonly patterns: QueryPattern[];
 
   constructor(queryString: string) {
+    this.source = queryString;
     this.patterns = parseQuery(queryString);
   }
 
-  private runRecursively(
-    node: RedNode,
-    path: number[],
-    tempMatches: Array<{ patternIndex: number; nodePath: number[]; captures: Array<{ name: string; nodePath: number[] }> }>
-  ): void {
-    if (!node || typeof node !== 'object') return;
+  private get cacheKey(): string {
+    return `${SyntaxElement.grammarVersion}:${this.source}`;
+  }
 
-    const cacheMap = greenQueryCache.get(node.green);
-    const cachedSub = cacheMap?.get(this);
-    if (cachedSub) {
-      for (const rel of cachedSub) {
-        tempMatches.push({
-          patternIndex: rel.patternIndex,
-          nodePath: [...path, ...rel.nodePath],
-          captures: rel.captures.map(c => ({
-            name: c.name,
-            nodePath: [...path, ...c.nodePath]
+  /**
+   * Matches for this node and everything below it, stored relative to the node
+   * itself (child indices, not absolute offsets). Cached per green node, so
+   * repeated runs and subtrees untouched by an edit reuse earlier work.
+   */
+  private getMatchesForNode(node: RedNode): RelativeQueryMatch[] {
+    const green: object = (node.green as any) || node;
+    let cacheMap = greenQueryCache.get(green);
+    if (!cacheMap) {
+      cacheMap = new Map();
+      greenQueryCache.set(green, cacheMap);
+    }
+    const key = this.cacheKey;
+    const cached = cacheMap.get(key);
+    if (cached) {
+      queryCacheStats.hits++;
+      return cached;
+    }
+    queryCacheStats.misses++;
+
+    const matches: RelativeQueryMatch[] = [];
+    for (let i = 0; i < this.patterns.length; i++) {
+      const captures: QueryCapture[] = [];
+      if (executePatternMatch(node, this.patterns[i], captures)) {
+        matches.push({
+          patternIndex: i,
+          nodePath: [],
+          captures: captures.map(capture => ({
+            name: capture.name,
+            nodePath: getPathFromRoot(capture.node, node)
           }))
         });
       }
-      return;
     }
 
-    const startCapturesLen = 0;
-    for (let i = 0; i < this.patterns.length; i++) {
-      const pat = this.patterns[i];
-      const captures: QueryCapture[] = [];
-      if (executePatternMatch(node, pat, captures)) {
-        tempMatches.push({
-          patternIndex: i,
-          nodePath: [...path],
-          captures: captures.map(c => {
-            const relativePath = getPathFromRoot(c.node, node);
-            return {
-              name: c.name,
-              nodePath: [...path, ...relativePath]
-            };
-          })
-        });
-      }
-    }
-
-    const childVal = node.value;
-    if (Array.isArray(childVal)) {
-      for (let idx = 0; idx < childVal.length; idx++) {
-        const child = childVal[idx];
-        if (child instanceof RedNode) {
-          this.runRecursively(child, [...path, idx], tempMatches);
+    // Paths index the raw value arrays (which may contain null slots), not the
+    // filtered `children`, so walk value directly.
+    const value = node.value;
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) {
+        const child = value[index];
+        if (!(child instanceof RedNode)) continue;
+        for (const childMatch of this.getMatchesForNode(child)) {
+          matches.push({
+            patternIndex: childMatch.patternIndex,
+            nodePath: [index, ...childMatch.nodePath],
+            captures: childMatch.captures.map(capture => ({
+              name: capture.name,
+              nodePath: [index, ...capture.nodePath]
+            }))
+          });
         }
       }
     }
+
+    cacheMap.set(key, matches);
+    return matches;
   }
 
   rawRun(ast: any): QueryMatch[] {
@@ -655,28 +796,12 @@ export class CSTQuery {
       return this.rawRun(ast);
     }
 
-    let cacheMap = greenQueryCache.get(ast.green);
-    if (!cacheMap) {
-      cacheMap = new Map();
-      greenQueryCache.set(ast.green, cacheMap);
-    }
-
-    let cached = cacheMap.get(this);
-    if (!cached) {
-      const tempMatches: Array<{ patternIndex: number; nodePath: number[]; captures: Array<{ name: string; nodePath: number[] }> }> = [];
-      const tempRoot = new RedNode(ast.green, null, 0);
-      
-      this.runRecursively(tempRoot, [], tempMatches);
-      cached = tempMatches;
-      cacheMap.set(this, cached);
-    }
-
-    return cached.map(rel => ({
-      patternIndex: rel.patternIndex,
-      node: resolveNodePath(ast, rel.nodePath),
-      captures: rel.captures.map(cap => ({
-        name: cap.name,
-        node: resolveNodePath(ast, cap.nodePath)
+    return this.getMatchesForNode(ast).map(match => ({
+      patternIndex: match.patternIndex,
+      node: resolveNodePath(ast, match.nodePath),
+      captures: match.captures.map(capture => ({
+        name: capture.name,
+        node: resolveNodePath(ast, capture.nodePath)
       }))
     }));
   }

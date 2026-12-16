@@ -171,6 +171,19 @@ Idea backlog (not committed):
       - New diagnostic for degenerate lookaheads: `Not(x)`/`Assert(x)` where
         `x` can match empty input (the Not can never succeed, the Assert
         verifies nothing).
+- [x] CST query engine rework: the match cache is keyed by query text and
+      grammar version (a new `CSTQuery` instance no longer re-walks the tree)
+      and is populated for every visited node, so subtrees untouched by an
+      edit are reused; candidate traversal is lazy (no whole-subtree
+      materialization per tested node); backtracking truncates one capture
+      stack instead of copying arrays; field patterns use the public
+      `RedNode` field API; node types match case/underscore-insensitively,
+      and TS gained token-name matching (`Rule.tokenName` now survives
+      `Token(...)` unwrapping). `npm run test:query` covers TS behavior and
+      `npm run test:conformance` compares query results across TS and C#.
+- [x] C# query fixes found by the parity harness: `GetPreOrderCandidates`
+      recursed forever (it re-added each node as its own child), and the
+      child-pattern scan could match the parent node itself.
 - [ ] Capturing lookahead (e.g. `Peek` that fills an AST field without
       consuming): blocked by the tree invariant - fields are derived from
       children, and a captured node with width would make a parent's width

@@ -82,6 +82,23 @@ editors and AI agents.
   "Recovery payload parity"); offsets and recovered offsets are the parity
   invariant, not the entry count.
 
+- **CST query matches are cached per green node.** The key is query text plus
+  `SyntaxElement.grammarVersion`: green nodes are hash-consed in a
+  process-wide cache that survives grammar reloads, so a cache without the
+  version could serve matches computed with another grammar's rule names.
+  Results are stored relative to the node (child-index paths), so they are
+  valid for any RedNode instance with the same green tree - that is what makes
+  a fresh `CSTQuery` per render cheap.
+- **Token names live on the rule.** `Token(pattern, "Name")` unwraps the
+  marker before storing the rule, so it records the name in `Rule.tokenName`.
+  Dropping it silently disabled `(Identifier)`-style query patterns (and the
+  C# `QueryInfo` table). Query type matching is case/underscore-insensitive,
+  so `(tagentry)` and `(TagEntry)` agree.
+- **C# query traversal must use `GetStructuralChildren`.** `GetStructuralNodes`
+  returns the node itself for non-wrapper nodes; feeding that back into a
+  traversal recurses forever (this is exactly what happened before the
+  query parity harness exercised the C# engine).
+
 ## C# runtime mirror
 
 - `src/lib/csharp-core.txt` (runtime) and `src/lib/codegen-cs.ts` (emitter)
@@ -104,11 +121,14 @@ editors and AI agents.
 
 - `npx tsc --noEmit` - type check.
 - `npm run test:fuzz` - incremental results must equal fresh parses (TS).
+- `npm run test:query` - CST query patterns, caching, incremental reuse and
+  grammar-reload invalidation (TS).
 - `node run_node_test_v2.js` - regenerates the C# output, verifies every
   called DFA method is declared, and compiles the generated C#.
 - `npm run test:conformance` - parses the same inputs with TS and C# and
-  requires matching terminal streams, offsets and recovered offsets; then
-  runs the C# self-check (incremental vs fresh in every memo mode).
+  requires matching terminal streams, offsets and recovered offsets; compares
+  CST query matches across both engines; then runs the C# self-check
+  (incremental vs fresh in every memo mode, single edits and edit batches).
   Known allowances are documented in `CODEGEN-GUIDE.md`.
 - The default shader grammar (`src/components/default-grammar.txt`) is the
   best stress input: parse it, edit it, and diff incremental results against a
