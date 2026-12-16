@@ -117,6 +117,22 @@ export interface Rule {
   cachedExpectations?: any[];
   nextSiblingRules?: Rule[];
   followRulesByStack?: Map<string, Rule[]>;
+  /** First-set info per alternative (choice / loop array values), see FirstInfo. */
+  cachedAltFirsts?: (FirstInfo | null)[];
+}
+
+/**
+ * What can start a pattern: the character ranges a match can begin with,
+ * whether it can match empty input, or whether nothing can be proven
+ * (regex starts, recursion). Only `unknown: false, nullable: false` enables
+ * skipping an alternative that cannot start at the current offset.
+ */
+export interface FirstInfo {
+  ranges: [number, number][];
+  /** Regex/string starts, tested exactly at runtime (side-effect free). */
+  patterns: (string | RegExp)[];
+  nullable: boolean;
+  unknown: boolean;
 }
 
 export class RuleHelper {
@@ -1918,6 +1934,206 @@ export class SyntaxElement {
     }
   }
 
+  // ---- First-set dispatch ---------------------------------------------------
+  // Before trying an alternative in a choice or loop, check whether it can
+  // start at the offset. That is what makes a 16-way loop like RenderState
+  // cheap: alternatives that provably cannot start are skipped without a
+  // speculative element parse. The analysis is conservative - when nothing can
+  // be proven the alternative is attempted as before - and the runtime test is
+  // side-effect free (no parser run, no memo or context writes).
+
+  private static readonly UNKNOWN_FIRST: FirstInfo = { ranges: [], patterns: [], nullable: false, unknown: true };
+  private static readonly NULLABLE_FIRST: FirstInfo = { ranges: [], patterns: [], nullable: true, unknown: false };
+
+  private static unionRanges(a: [number, number][], b: [number, number][]): [number, number][] {
+    if (b.length === 0) return a;
+    if (a.length === 0) return b.slice();
+    const all = [...a, ...b].sort((x, y) => x[0] - y[0]);
+    const merged: [number, number][] = [all[0].slice() as [number, number]];
+    for (let i = 1; i < all.length; i++) {
+      const last = merged[merged.length - 1];
+      if (all[i][0] <= last[1] + 1) {
+        last[1] = Math.max(last[1], all[i][1]);
+      } else {
+        merged.push(all[i].slice() as [number, number]);
+      }
+    }
+    return merged;
+  }
+
+  private static literalFirst(text: string, caseInsensitive: boolean): FirstInfo {
+    if (text.length === 0) return SyntaxElement.NULLABLE_FIRST;
+    const code = text.charCodeAt(0);
+    let ranges: [number, number][] = [[code, code]];
+    if (caseInsensitive) {
+      const ch = String.fromCharCode(code);
+      const lower = ch.toLowerCase().charCodeAt(0);
+      const upper = ch.toUpperCase().charCodeAt(0);
+      ranges = SyntaxElement.unionRanges(ranges, [[lower, lower], [upper, upper]]);
+    }
+    return { ranges, patterns: [], nullable: false, unknown: false };
+  }
+
+  /** Union of two possible starts (choice branches / alternatives). */
+  private static mergeFirst(a: FirstInfo, b: FirstInfo): FirstInfo {
+    return {
+      ranges: SyntaxElement.unionRanges(a.ranges, b.ranges),
+      patterns: b.patterns.length === 0 ? a.patterns : [...a.patterns, ...b.patterns],
+      nullable: a.nullable || b.nullable,
+      unknown: a.unknown || b.unknown
+    };
+  }
+
+  /** Concatenation: everything nullable so far also exposes the next part's start. */
+  private static sequenceFirst(parts: FirstInfo[]): FirstInfo {
+    let merged: FirstInfo = { ranges: [], patterns: [], nullable: true, unknown: false };
+    for (const part of parts) {
+      merged = SyntaxElement.mergeFirst(merged, part);
+      if (part.unknown) return merged;
+      if (!part.nullable) return { ...merged, nullable: false };
+    }
+    return merged;
+  }
+
+  private static isDefaultTrivia(pattern: any, isLeading: boolean): boolean {
+    const def = isLeading ? SyntaxElement.defaultLeadingTrivia : SyntaxElement.defaultTrailingTrivia;
+    if (def === undefined) return false;
+    if (pattern === def) return true;
+    if (pattern instanceof RegExp && def instanceof RegExp) {
+      return pattern.source === def.source && pattern.flags === def.flags;
+    }
+    return String(pattern) === String(def);
+  }
+
+  /** First-set info for any pattern (string, RegExp, element, token marker, array). */
+  public static computeFirstInfo(pattern: any, visited: Set<number> = new Set()): FirstInfo {
+    if (pattern === undefined || pattern === null) return SyntaxElement.NULLABLE_FIRST;
+    if (typeof pattern === 'string') return SyntaxElement.literalFirst(pattern, false);
+    if (pattern instanceof RegExp) {
+      if (isSimpleCaseInsensitiveRegex(pattern)) return SyntaxElement.literalFirst(pattern.source, true);
+      // Exact test at runtime via matchRegex - the same anchored matcher the
+      // parser uses, so it cannot be more permissive than the real match.
+      return { ranges: [], patterns: [pattern], nullable: false, unknown: false };
+    }
+    if (Array.isArray(pattern)) {
+      return pattern.reduce(
+        (acc: FirstInfo, p: any) => SyntaxElement.mergeFirst(acc, SyntaxElement.computeFirstInfo(p, visited)),
+        { ranges: [], patterns: [], nullable: false, unknown: false }
+      );
+    }
+    if (pattern instanceof SyntaxElement) {
+      if (visited.has(pattern.id)) return SyntaxElement.UNKNOWN_FIRST;
+      visited.add(pattern.id);
+      return SyntaxElement.sequenceFirst(pattern.rules.map(rule => SyntaxElement.computeRuleFirstInfo(rule, visited)));
+    }
+    if (typeof pattern === 'object') {
+      if ('__isTokenMarker' in pattern) {
+        return SyntaxElement.computeFirstInfo((pattern as any).pattern, visited);
+      }
+      if ('__isLiteralExp' in pattern) {
+        const marker = pattern as any;
+        if (typeof marker.literal === 'string') return SyntaxElement.literalFirst(marker.literal, false);
+        if (marker.literal instanceof RegExp) return SyntaxElement.literalFirst(marker.literal.source, true);
+        return SyntaxElement.UNKNOWN_FIRST;
+      }
+    }
+    return SyntaxElement.UNKNOWN_FIRST;
+  }
+
+  private static computeRuleFirstInfo(rule: Rule, visited: Set<number>): FirstInfo {
+    switch (rule.type) {
+      case 'literal':
+      case 'caseInsensitiveLiteral':
+        return SyntaxElement.computeFirstInfo(rule.value, visited);
+      case 'literalMatch':
+        return SyntaxElement.computeFirstInfo(rule.value?.literal, visited);
+      case 'caseInsensitiveLiteralMatch': {
+        const lit = rule.value?.literal;
+        return typeof lit === 'string' ? SyntaxElement.literalFirst(lit, true) : SyntaxElement.UNKNOWN_FIRST;
+      }
+      case 'element':
+      case 'choice':
+      case 'oneOrMore':
+        return SyntaxElement.computeFirstInfo(rule.value, visited);
+      case 'separatedBy':
+        return SyntaxElement.computeFirstInfo(rule.value?.item, visited);
+      case 'leadingTrivia':
+        // Default trivia is handled at runtime; custom trivia could consume
+        // arbitrary text, so it stays unknown.
+        return SyntaxElement.isDefaultTrivia(rule.value, true) ? SyntaxElement.NULLABLE_FIRST : SyntaxElement.UNKNOWN_FIRST;
+      case 'trailingTrivia':
+        return SyntaxElement.isDefaultTrivia(rule.value, false) ? SyntaxElement.NULLABLE_FIRST : SyntaxElement.UNKNOWN_FIRST;
+      case 'optional':
+      case 'zeroOrMore': {
+        const f = SyntaxElement.computeFirstInfo(rule.value, visited);
+        return { ...f, nullable: true };
+      }
+      default:
+        return SyntaxElement.UNKNOWN_FIRST;
+    }
+  }
+
+  /** First-set info for alternative `index` of a choice or loop rule (cached). */
+  public static getAlternativeFirstInfo(rule: Rule, index: number): FirstInfo | null {
+    if (!rule.cachedAltFirsts) {
+      const alternatives = Array.isArray(rule.value) ? rule.value : [];
+      rule.cachedAltFirsts = alternatives.map((alt: any) => {
+        try {
+          return SyntaxElement.computeFirstInfo(alt);
+        } catch {
+          return null;
+        }
+      });
+    }
+    return rule.cachedAltFirsts[index] ?? null;
+  }
+
+  /** Exact test of a FirstInfo at an offset: true/false, or null when a
+   *  pattern cannot be decided. Never runs the parser or touches the memo. */
+  private static firstMatches(first: FirstInfo, text: string, offset: number): boolean | null {
+    if (offset >= text.length) return null; // EOF: let the normal parse decide
+    const code = text.charCodeAt(offset);
+    for (const [start, end] of first.ranges) {
+      if (code >= start && code <= end) return true;
+    }
+    let result: boolean | null = false;
+    for (const p of first.patterns) {
+      if (typeof p === 'string') {
+        if (text.startsWith(p, offset)) return true;
+      } else if (p instanceof RegExp) {
+        if (matchRegex(p, text, offset) !== null) return true;
+      } else {
+        result = null;
+      }
+    }
+    return result;
+  }
+
+  private static triviaFirstCache: { version: number; info: FirstInfo | null } = { version: -1, info: null };
+
+  private static getDefaultTriviaFirstInfo(): FirstInfo | null {
+    if (SyntaxElement.defaultLeadingTrivia === undefined) return null;
+    if (SyntaxElement.triviaFirstCache.version === SyntaxElement.grammarVersion) {
+      return SyntaxElement.triviaFirstCache.info;
+    }
+    const info = SyntaxElement.computeFirstInfo(SyntaxElement.defaultLeadingTrivia);
+    SyntaxElement.triviaFirstCache = { version: SyntaxElement.grammarVersion, info };
+    return info;
+  }
+
+  /** False only when the alternative provably cannot start at the offset. */
+  private static canStartPattern(first: FirstInfo | null, text: string, offset: number): boolean {
+    if (!first || first.unknown) return true;
+    if (SyntaxElement.firstMatches(first, text, offset) !== false) return true;
+    if (first.nullable) return true;
+    // Leading trivia may precede the token: only skip when it provably cannot
+    // match here (unknown trivia shapes keep the attempt).
+    const triviaFirst = SyntaxElement.getDefaultTriviaFirstInfo();
+    if (!triviaFirst) return false;
+    if (triviaFirst.unknown) return true;
+    return SyntaxElement.firstMatches(triviaFirst, text, offset) !== false;
+  }
+
   public gatherFollowPatterns(rules: Rule[], startIndex: number, visitedElements: Set<number>): [any[], number] {
     const patterns: any[] = [];
     let structuralBreak:number = undefined;
@@ -2585,7 +2801,13 @@ export class SyntaxElement {
         errors: ParseError[]; 
       } | null = null;
 
-      for (const pattern of patterns) {
+      for (let patIdx = 0; patIdx < patterns.length; patIdx++) {
+        const pattern = patterns[patIdx];
+        // Skip alternatives that provably cannot start here (first-set dispatch).
+        if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, patIdx), text, currentOffset)) {
+          localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
+          continue;
+        }
         const beforeBranchErrors = ctx.recoveredErrors.length;
         const res = this.parsePattern(pattern, text, currentOffset, memo, rule.id, ctx);
         localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
@@ -2760,7 +2982,12 @@ export class SyntaxElement {
       if (isArray) {
         if (ctx) ctx.choiceDepth = (ctx.choiceDepth || 0) + 1;
         try {
-          for (const pattern of rule.value) {
+          for (let altIdx = 0; altIdx < rule.value.length; altIdx++) {
+            const pattern = rule.value[altIdx];
+            if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset)) {
+              localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
+              continue;
+            }
             const res = this.parsePattern(pattern, text, currentOffset, memo, rule.id, ctx);
             localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
             if (res.success && res.newOffset > currentOffset) {
@@ -2836,7 +3063,12 @@ export class SyntaxElement {
       if (isArray) {
         if (ctx) ctx.choiceDepth = (ctx.choiceDepth || 0) + 1;
         try {
-          for (const pattern of rule.value) {
+          for (let altIdx = 0; altIdx < rule.value.length; altIdx++) {
+            const pattern = rule.value[altIdx];
+            if (!SyntaxElement.canStartPattern(SyntaxElement.getAlternativeFirstInfo(rule, altIdx), text, currentOffset)) {
+              localMaxOffset = Math.max(localMaxOffset, currentOffset + 1);
+              continue;
+            }
             const res = this.parsePattern(pattern, text, currentOffset, memo, rule.id, ctx);
             localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
             if (res.success && res.newOffset > currentOffset) {

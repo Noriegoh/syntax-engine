@@ -83,6 +83,16 @@ editors and AI agents.
   TS and C# payloads intentionally differ in breadth (see DESIGN-NOTES.md
   "Recovery payload parity"); offsets and recovered offsets are the parity
   invariant, not the entry count.
+- **First-set dispatch must stay conservative.** Before trying a choice or
+  loop alternative the TS engine checks whether it can start at the offset
+  (`computeFirstInfo` / `canStartPattern`): literal char ranges, exact
+  anchored regex tests via `matchRegex`, and the default leading trivia's own
+  first set. Unknown starts (recursion, custom trivia) and nullable patterns
+  are always attempted. The runtime test must stay side-effect free - an
+  early trivia *parse* warmed the memo and changed recovery bookkeeping
+  (maxOffset only updates on memo misses), which broke TS/C# parity on error
+  inputs. The C# target does not filter yet (alternatives are inlined code,
+  so it needs emitted guards).
 
 - **CST query matches are cached per green node.** The key is query text plus
   `SyntaxElement.grammarVersion`: green nodes are hash-consed in a
