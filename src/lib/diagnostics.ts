@@ -473,8 +473,8 @@ export function runGrammarDiagnostics(rootElement: SyntaxElement | null): Diagno
         diagnostics.push({
           type: "warning",
           nodeName: elName,
-          message: `Field label collision: ".As('${label}')" shadows a built-in RedNode member. The field is stored but only reachable via getField('${label}'), not as node.${label}.`,
-          suggestion: `Rename the field (e.g. "${label}Node") to avoid confusion with the built-in property.`
+          message: `Field label collision: ".As('${label}')" shadows a built-in RedNode member. The field is stored and reachable as node.fields['${label}'] (or getField), but node.${label} stays the built-in member.`,
+          suggestion: `Nothing is lost - use node.fields['${label}']. Rename (e.g. "${label}Node") only if the ambiguity is confusing.`
         });
       }
     }

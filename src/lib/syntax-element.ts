@@ -248,7 +248,7 @@ export class RedNode {
    */
   public static readonly RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
     'type', 'width', '_value', '_isResolved', 'green', 'parent', 'offset',
-    'value', '_fields', 'children', 'start', 'end', 'text',
+    'value', '_fields', 'fields', 'children', 'start', 'end', 'text',
   ]);
 
   public readonly type: string;
@@ -346,8 +346,19 @@ export class RedNode {
     return val.filter((c: any): c is RedNode => c instanceof RedNode);
   }
 
+  /**
+   * All `.As(...)` fields by label. Works for every label, including ones
+   * that collide with built-in members (`node.fields.text`), so a grammar
+   * never has to avoid a name.
+   */
+  public get fields(): Record<string, RedNode | RedNode[]> {
+    void this.value; // Fields are populated while the children resolve.
+    return this._fields;
+  }
+
   /** Field assigned via `.As(...)` (a single node, a list for list rules, or undefined). */
   public getField(name: string): RedNode | RedNode[] | undefined {
+    void this.value;
     return this._fields[name];
   }
 

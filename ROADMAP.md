@@ -144,10 +144,13 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 Idea backlog (not committed):
 
 - [x] Richer field APIs (TS `RedNode`): `children`, `childAt`, `findChild`,
-      `findChildren`, `getField`, `findAncestor`, `ancestors`, `descendants`.
-      Reserved field labels (colliding with built-ins such as `text` or
-      `value`) are centralized in `RedNode.RESERVED_FIELD_NAMES`, never
-      assigned directly, and reported by a new diagnostic.
+      `findChildren`, `fields`, `getField`, `findAncestor`, `ancestors`,
+      `descendants`.
+      Field labels are never restricted: `_fields` is the source of truth and
+      every label is reachable as `node.fields['label']` (direct properties
+      such as `node.text` are convenience only, and reserved labels are
+      centralized in `RedNode.RESERVED_FIELD_NAMES` and reported by a
+      diagnostic).
       (C# red nodes have no `_fields` map - fields are typed properties - so
       there is nothing to mirror.)
 - [ ] Scope API coverage and enum mappings.
