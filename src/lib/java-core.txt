@@ -1,0 +1,3387 @@
+package __PACKAGE_NAME__;
+
+import java.lang.reflect.Field;
+import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.WeakHashMap;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// The C# file declares a namespace full of top-level types. Java allows one
+// public top-level type per file, so every type is a nested type of this class.
+public final class SyntaxEngineCore
+{
+    private SyntaxEngineCore() { }
+
+    // --- Java-only support types: ref/out holders ---
+    // C# passes ref/out parameters; Java has none, so the affected methods take
+    // these one-field holders instead.
+    public static final class IntRef
+    {
+        public int value;
+        public IntRef() { }
+        public IntRef(int value) { this.value = value; }
+    }
+    public static final class BoolRef
+    {
+        public boolean value;
+        public BoolRef() { }
+        public BoolRef(boolean value) { this.value = value; }
+    }
+    public static final class StringRef
+    {
+        public String value;
+    }
+    public static final class GreenNodeRef
+    {
+        public GreenNode value;
+    }
+    public static final class ParseResultRef
+    {
+        public ParseResult value;
+    }
+
+    // C# System.Threading.CancellationToken has no JDK counterpart; this is the
+    // minimal stand-in for the members the runtime uses.
+    public static final class CancellationToken
+    {
+        public static final CancellationToken None = new CancellationToken(false);
+        private volatile boolean _cancelled;
+        public CancellationToken(boolean cancelled) { _cancelled = cancelled; }
+        public boolean IsCancellationRequested() { return _cancelled; }
+        public void Cancel() { _cancelled = true; }
+        public void ThrowIfCancellationRequested()
+        {
+            if (_cancelled) throw new CancellationException();
+        }
+    }
+
+    public interface ITextDocument
+    {
+        int getLength();
+        String GetText(int start, int length); // C#: ReadOnlyMemory<char>
+        char GetChar(int index); // C#: this[int index] indexer
+        int GetLineEnd(int offset);
+        int GetLineEnding(int offset);
+    }
+
+    /// <summary>Trie of lowercased literal prefixes for keyword dispatch;
+    /// leaves carry the alternative indices whose required prefix ends there.</summary>
+    public static class KeywordTrieNode
+    {
+        public final HashMap<Integer, KeywordTrieNode> Children = new HashMap<>();
+        public final List<Integer> Alternatives = new ArrayList<>();
+        /// <summary>Alternatives that must always be attempted (no literal start,
+        /// regex-led, or nullable), as a bit mask.</summary>
+        // C# ulong -> Java long: used only as a bit mask, -1L is all bits set.
+        private long AlwaysMask;
+        /// <summary>Any literal starts with whitespace: the post-whitespace probe
+        /// is then unsafe (the token could start inside the run).</summary>
+        private boolean HasWhitespaceLiteral;
+
+        public long getAlwaysMask() { return AlwaysMask; }
+        public boolean getHasWhitespaceLiteral() { return HasWhitespaceLiteral; }
+
+        public static KeywordTrieNode Build(List<Map.Entry<String, Integer>> literals, long alwaysMask, boolean hasWhitespaceLiteral)
+        {
+            KeywordTrieNode root = new KeywordTrieNode();
+            root.AlwaysMask = alwaysMask;
+            root.HasWhitespaceLiteral = hasWhitespaceLiteral;
+            for (Map.Entry<String, Integer> kv : literals)
+            {
+                if (kv.getKey() == null || kv.getKey().isEmpty()) continue;
+                KeywordTrieNode node = root;
+                for (char ch : kv.getKey().toCharArray())
+                {
+                    int code = Character.toLowerCase(ch);
+                    KeywordTrieNode child = node.Children.get(code);
+                    if (child == null)
+                    {
+                        child = new KeywordTrieNode();
+                        node.Children.put(code, child);
+                    }
+                    node = child;
+                }
+                if (!node.Alternatives.contains(kv.getValue())) node.Alternatives.add(kv.getValue());
+            }
+            return root;
+        }
+    }
+
+    public static final class ParserExtensions
+    {
+        private ParserExtensions() { }
+
+        // C# delegates have no Java equivalent and become functional interfaces.
+        @FunctionalInterface
+        public interface CreateTerminalFunc
+        {
+            GreenNode invoke(NodeStructure structure, String value, int ruleId, int width);
+        }
+        @FunctionalInterface
+        public interface DfaMatcher
+        {
+            boolean invoke(ITextDocument text, int offset, StringRef matchValue);
+        }
+        // C# Func<ITextDocument, int, SpatialCSTIndex, ParserContext, ParseResult>.
+        @FunctionalInterface
+        public interface ParseFunc
+        {
+            ParseResult invoke(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+        }
+
+        /// <summary>Keyword dispatch: a bit mask of alternatives whose literal
+        /// prefix extends the text at the offset. ulong.MaxValue means "attempt
+        /// everything" (no trie, or nothing can be ruled out).</summary>
+        public static long KeywordCandidates(KeywordTrieNode root, ITextDocument text, int offset, BiPredicate<ITextDocument, Integer> triviaCanMatch)
+        {
+            if (root == null) return -1L; // ulong.MaxValue
+            int from = offset;
+            if (triviaCanMatch != null && triviaCanMatch.test(text, offset))
+            {
+                // Trivia sits between the offset and the token: probe after the
+                // whitespace run, unless a whitespace-led literal exists or
+                // trivia could start there too.
+                if (root.getHasWhitespaceLiteral()) return -1L;
+                int p = offset;
+                while (p < text.getLength() && Character.isWhitespace(text.GetChar(p))) p++;
+                if (p == offset || triviaCanMatch.test(text, p)) return -1L;
+                from = p;
+            }
+            long mask = root.getAlwaysMask();
+            KeywordTrieNode node = root;
+            for (int i = from; i < text.getLength() && node != null; i++)
+            {
+                node = node.Children.get((int)Character.toLowerCase(text.GetChar(i)));
+                if (node != null)
+                {
+                    for (int alt : node.Alternatives)
+                    {
+                        if (alt < 64) mask |= 1L << alt;
+                    }
+                }
+            }
+            return mask;
+        }
+
+        public static boolean MatchLiteral(ITextDocument text, int offset, String literal, int literalLength, boolean ignoreCase)
+        {
+            if (offset + literalLength > text.getLength()) return false;
+            String segment = text.GetText(offset, literalLength);
+            return ignoreCase ? segment.equalsIgnoreCase(literal) : segment.equals(literal);
+        }
+        // C# optional parameter ignoreCase = false.
+        public static boolean MatchLiteral(ITextDocument text, int offset, String literal, int literalLength)
+        {
+            return MatchLiteral(text, offset, literal, literalLength, false);
+        }
+        public static boolean MatchCharacter(ITextDocument text, int offset, char literal, boolean ignoreCase)
+        {
+            if (offset >= text.getLength()) return false;
+            String segment = text.GetText(offset, 1);
+            if (ignoreCase)
+            {
+                return Character.toLowerCase(segment.charAt(0)) == Character.toLowerCase(literal);
+            }
+            return segment.charAt(0) == literal;
+        }
+        // C# optional parameter ignoreCase = false.
+        public static boolean MatchCharacter(ITextDocument text, int offset, char literal)
+        {
+            return MatchCharacter(text, offset, literal, false);
+        }
+        public static boolean MatchRegex(ITextDocument text, int offset, Pattern regex, StringRef matchedValue)
+        {
+            matchedValue.value = "";
+            if (offset >= text.getLength()) return false;
+            int lineEndingLength = text.GetLineEnding(offset);
+            if (lineEndingLength <= 0) return false;
+            String lineText = text.GetText(offset, lineEndingLength);
+            if (lineText.length() <= 0) return false;
+            String slice = lineText;
+            Matcher match = regex.matcher(slice);
+            if (match.find() && match.start() == 0)
+            {
+                matchedValue.value = match.group();
+                return true;
+            }
+            return false;
+        }
+
+
+
+
+        public static boolean MatchAndAddCharacter(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            char lit,
+            String esc,
+            boolean ignoreCase,
+            IntRef currentOffset,
+            BoolRef hasCommitted,
+            IntRef localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            BoolRef panicked,
+            boolean isRoot,
+            ParserContext ctx,
+            String expectedMsg,
+            ParseResultRef failRes)
+        {
+            failRes.value = null;
+            if (panicked.value) return true;
+
+            localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset.value + 1);
+            if (MatchCharacter(text, currentOffset.value, lit, ignoreCase))
+            {
+                String matchedText = ignoreCase ? text.GetText(currentOffset.value, 1) : esc;
+                results.add(createTerminal.invoke(NodeStructure.Literal, matchedText, ruleId, 1));
+                currentOffset.value += 1;
+                hasCommitted.value = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value || isRoot, ctx, failRes);
+        }
+
+        public static boolean MatchAndAddLiteral(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            String lit,
+            int litLen,
+            boolean ignoreCase,
+            IntRef currentOffset,
+            BoolRef hasCommitted,
+            IntRef localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            BoolRef panicked,
+            boolean isRoot,
+            ParserContext ctx,
+            String expectedMsg,
+            ParseResultRef failRes)
+        {
+            failRes.value = null;
+            if (panicked.value) return true;
+
+            localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset.value + litLen);
+            if (MatchLiteral(text, currentOffset.value, lit, litLen, ignoreCase))
+            {
+                String matchedText = ignoreCase ? text.GetText(currentOffset.value, litLen) : lit;
+                results.add(createTerminal.invoke(NodeStructure.Literal, matchedText, ruleId, litLen));
+                currentOffset.value += litLen;
+                hasCommitted.value = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value || isRoot, ctx, failRes);
+        }
+
+        public static boolean MatchAndAddDfa(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            int dfaId,
+            NodeStructure structure,
+            DfaMatcher matcher,
+            IntRef currentOffset,
+            BoolRef hasCommitted,
+            IntRef localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            BoolRef panicked,
+            boolean isRoot,
+            ParserContext ctx,
+            String expectedMsg,
+            ParseResultRef failRes)
+        {
+            failRes.value = null;
+            if (panicked.value) return true;
+
+            long cacheKey = ((long)currentOffset.value << 32) | (dfaId & 0xFFFFFFFFL);
+            boolean useDfaCache = ctx.Options.EnableDfaCache;
+            StringRef mvalRef = new StringRef();
+            if (useDfaCache && ctx.DfaCache.containsKey(cacheKey))
+            {
+                mvalRef.value = ctx.DfaCache.get(cacheKey);
+                // cached
+            }
+            else if (matcher.invoke(text, currentOffset.value, mvalRef))
+            {
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, mvalRef.value);
+            }
+            else
+            {
+                mvalRef.value = null;
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, null);
+            }
+
+            String mval = mvalRef.value;
+            if (mval != null)
+            {
+                int len = mval.length();
+                results.add(createTerminal.invoke(structure, mval, ruleId, len));
+                currentOffset.value += len;
+                hasCommitted.value = true;
+                localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset.value);
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value || isRoot, ctx, failRes);
+        }
+
+        public static boolean MatchAndAddDfaStrict(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            int dfaId,
+            DfaMatcher matcher,
+            String targetLiteral,
+            boolean ignoreCase,
+            IntRef currentOffset,
+            BoolRef hasCommitted,
+            IntRef localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            BoolRef panicked,
+            boolean isRoot,
+            ParserContext ctx,
+            String expectedMsg,
+            ParseResultRef failRes)
+        {
+            failRes.value = null;
+            if (panicked.value) return true;
+
+            long cacheKey = ((long)currentOffset.value << 32) | (dfaId & 0xFFFFFFFFL);
+            boolean useDfaCache = ctx.Options.EnableDfaCache;
+            StringRef mvalRef = new StringRef();
+            if (useDfaCache && ctx.DfaCache.containsKey(cacheKey))
+            {
+                mvalRef.value = ctx.DfaCache.get(cacheKey);
+                // cached
+            }
+            else if (matcher.invoke(text, currentOffset.value, mvalRef))
+            {
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, mvalRef.value);
+            }
+            else
+            {
+                mvalRef.value = null;
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, null);
+            }
+
+            String mval = mvalRef.value;
+            if (mval != null)
+            {
+                if (ignoreCase ? mval.equalsIgnoreCase(targetLiteral) : mval.equals(targetLiteral))
+                {
+                    int len = mval.length();
+                    results.add(createTerminal.invoke(NodeStructure.Literal, mval, ruleId, len));
+                    currentOffset.value += len;
+                    hasCommitted.value = true;
+                    localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset.value);
+                    return true;
+                }
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value || isRoot, ctx, failRes);
+        }
+
+        public static boolean ParseAndAddElement(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int uniqueId,
+            ParseFunc parseFunc,
+            SpatialCSTIndex memo,
+            IntRef currentOffset,
+            BoolRef hasCommitted,
+            IntRef localMaxOffset,
+            List<GreenNode> results,
+            int lastStructuralResultsCount,
+            BoolRef panicked,
+            boolean isRoot,
+            ParserContext ctx,
+            String expectedMsg,
+            ParseResultRef failRes)
+        {
+            failRes.value = null;
+            if (panicked.value) return true;
+
+            ParseResult res = parseFunc.invoke(text, currentOffset.value, memo, ctx);
+            localMaxOffset.value = Math.max(localMaxOffset.value, res.DependencyLimit);
+            if (res.Success)
+            {
+                if (res.Node != null && (res.Node.Width > 0 || res.Node.Structure == NodeStructure.Eof))
+                {
+                    results.add(res.Node);
+                }
+                currentOffset.value = res.NewOffset;
+                hasCommitted.value = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, res.Error != null ? res.Error : expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value || isRoot, ctx, failRes);
+        }
+
+        public static boolean SpeculativeMatchCharacter(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            char lit,
+            String esc,
+            boolean ignoreCase,
+            int currentOffset,
+            IntRef localMaxOffset,
+            ParserContext ctx,
+            GreenNodeRef parsedNode,
+            IntRef newOffset)
+        {
+            localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset + 1);
+            if (MatchCharacter(text, currentOffset, lit, ignoreCase))
+            {
+                String matchedText = ignoreCase ? text.GetText(currentOffset, 1) : esc;
+                parsedNode.value = createTerminal.invoke(NodeStructure.Literal, matchedText, ruleId, 1);
+                newOffset.value = currentOffset + 1;
+                return true;
+            }
+            parsedNode.value = null;
+            newOffset.value = currentOffset;
+            return false;
+        }
+
+        public static boolean SpeculativeMatchLiteral(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            String lit,
+            int litLen,
+            boolean ignoreCase,
+            int currentOffset,
+            IntRef localMaxOffset,
+            ParserContext ctx,
+            GreenNodeRef parsedNode,
+            IntRef newOffset)
+        {
+            localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset + litLen);
+            if (MatchLiteral(text, currentOffset, lit, litLen, ignoreCase))
+            {
+                String matchedText = ignoreCase ? text.GetText(currentOffset, litLen) : lit;
+                parsedNode.value = createTerminal.invoke(NodeStructure.Literal, matchedText, ruleId, litLen);
+                newOffset.value = currentOffset + litLen;
+                return true;
+            }
+            parsedNode.value = null;
+            newOffset.value = currentOffset;
+            return false;
+        }
+
+        public static boolean SpeculativeMatchDfa(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int dfaId,
+            DfaMatcher matcher,
+            int currentOffset,
+            IntRef localMaxOffset,
+            ParserContext ctx,
+            GreenNodeRef parsedNode,
+            IntRef newOffset)
+        {
+            long cacheKey = ((long)currentOffset << 32) | (dfaId & 0xFFFFFFFFL);
+            boolean useDfaCache = ctx.Options.EnableDfaCache;
+            StringRef mvalRef = new StringRef();
+            if (useDfaCache && ctx.DfaCache.containsKey(cacheKey))
+            {
+                mvalRef.value = ctx.DfaCache.get(cacheKey);
+                // cached
+            }
+            else if (matcher.invoke(text, currentOffset, mvalRef))
+            {
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, mvalRef.value);
+            }
+            else
+            {
+                mvalRef.value = null;
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, null);
+            }
+
+            String mval = mvalRef.value;
+            if (mval != null)
+            {
+                int len = mval.length();
+                parsedNode.value = createTerminal.invoke(NodeStructure.Token, mval, ruleId, len);
+                newOffset.value = currentOffset + len;
+                localMaxOffset.value = Math.max(localMaxOffset.value, newOffset.value);
+                return true;
+            }
+            parsedNode.value = null;
+            newOffset.value = currentOffset;
+            localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset + 1);
+            return false;
+        }
+
+        public static boolean SpeculativeMatchDfaStrict(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            int dfaId,
+            DfaMatcher matcher,
+            String targetLiteral,
+            boolean ignoreCase,
+            int currentOffset,
+            IntRef localMaxOffset,
+            ParserContext ctx,
+            GreenNodeRef parsedNode,
+            IntRef newOffset)
+        {
+            long cacheKey = ((long)currentOffset << 32) | (dfaId & 0xFFFFFFFFL);
+            boolean useDfaCache = ctx.Options.EnableDfaCache;
+            StringRef mvalRef = new StringRef();
+            if (useDfaCache && ctx.DfaCache.containsKey(cacheKey))
+            {
+                mvalRef.value = ctx.DfaCache.get(cacheKey);
+                // cached
+            }
+            else if (matcher.invoke(text, currentOffset, mvalRef))
+            {
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, mvalRef.value);
+            }
+            else
+            {
+                mvalRef.value = null;
+                if (useDfaCache) ctx.DfaCache.put(cacheKey, null);
+            }
+
+            String mval = mvalRef.value;
+            if (mval != null)
+            {
+                if (ignoreCase ? mval.equalsIgnoreCase(targetLiteral) : mval.equals(targetLiteral))
+                {
+                    int len = mval.length();
+                    parsedNode.value = createTerminal.invoke(NodeStructure.Literal, mval, ruleId, len);
+                    newOffset.value = currentOffset + len;
+                    localMaxOffset.value = Math.max(localMaxOffset.value, newOffset.value);
+                    return true;
+                }
+            }
+            parsedNode.value = null;
+            newOffset.value = currentOffset;
+            localMaxOffset.value = Math.max(localMaxOffset.value, currentOffset + 1);
+            return false;
+        }
+
+        public static boolean SpeculativeParseElement(
+            ITextDocument text,
+            CreateTerminalFunc createTerminal,
+            int ruleId,
+            ParseFunc parseFunc,
+            SpatialCSTIndex memo,
+            int currentOffset,
+            IntRef localMaxOffset,
+            ParserContext ctx,
+            GreenNodeRef parsedNode,
+            IntRef newOffset)
+        {
+            ParseResult res = parseFunc.invoke(text, currentOffset, memo, ctx);
+            localMaxOffset.value = Math.max(localMaxOffset.value, res.DependencyLimit);
+            if (res.Success)
+            {
+                parsedNode.value = res.Node;
+                newOffset.value = res.NewOffset;
+                return true;
+            }
+            parsedNode.value = null;
+            newOffset.value = currentOffset;
+            return false;
+        }
+
+        public static boolean TryRecover(
+            ITextDocument text,
+            IParserRunner parser,
+            CreateTerminalFunc createTerminal,
+            int failStartOffset,
+            int ruleId,
+            int uniqueId,
+            String errorMsg,
+            IntRef localMaxOffset,
+            List<GreenNode> results,
+            int truncateResultsCount,
+            IntRef currentOffsetRef,
+            BoolRef panicked,
+            boolean hasCommitted,
+            ParserContext ctx,
+            ParseResultRef failResult
+        )
+        {
+            failResult.value = null;
+            if (ctx != null && (ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery))
+            {
+                failResult.value = new ParseResult();
+                failResult.value.Success = false;
+                failResult.value.Error = errorMsg;
+                failResult.value.NewOffset = failStartOffset;
+                failResult.value.DependencyLimit = localMaxOffset.value;
+                failResult.value.RuleId = ruleId;
+                return false;
+            }
+
+            boolean shouldRecover = hasCommitted || (ctx != null && ctx.ForceRecover);
+
+            int recoveredOffset = -1;
+            int recoveredRuleId = -1;
+            // Sibling arrays never contain the rule itself, so no dedupe is needed
+            // for the initial fill; later stack-derived additions do overlap.
+            int[] sibs = parser.getRuleNextSiblings().get(uniqueId);
+            List<Integer> candidateUniqueIds = new ArrayList<>((sibs != null ? sibs.length : 0) + 1);
+            candidateUniqueIds.add(uniqueId);
+            if (sibs != null)
+            {
+                for (int sibId : sibs)
+                {
+                    candidateUniqueIds.add(sibId);
+                }
+            }
+            if (shouldRecover && ctx != null && ctx.ActiveRuleStack != null)
+            {
+                for (int sIdx = ctx.ActiveRuleStack.size() - 1; sIdx >= 0; sIdx--)
+                {
+                    int parentId = ctx.ActiveRuleStack.get(sIdx);
+                    if (parser.getRuleIsLoop().contains(parentId) && !candidateUniqueIds.contains(parentId))
+                    {
+                        candidateUniqueIds.add(parentId);
+                    }
+                    int[] parentSibs = parser.getRuleNextSiblings().get(parentId);
+                    if (parentSibs != null)
+                    {
+                        for (int sibId : parentSibs)
+                        {
+                            if (!candidateUniqueIds.contains(sibId)) candidateUniqueIds.add(sibId);
+                        }
+                    }
+                }
+            }
+
+            // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+            List<Integer> candidateRuleIds = new ArrayList<>(candidateUniqueIds.size());
+            for (int uid : candidateUniqueIds)
+            {
+                Integer mappedId = parser.getRuleIdMapping().get(uid);
+                candidateRuleIds.add(mappedId != null ? mappedId : uid);
+            }
+
+            if (shouldRecover && candidateRuleIds.size() > 0)
+            {
+                SpatialCSTIndex recoveryMemo = new SpatialCSTIndex();
+                ParserContext candidateCtx = new ParserContext();
+                candidateCtx.Options = ctx != null && ctx.Options != null ? ctx.Options : ParserOptions.Default;
+                candidateCtx.CancellationToken = ctx != null ? ctx.CancellationToken : CancellationToken.None;
+                if (ctx != null && ctx.ActiveRuleStack != null)
+                {
+                    candidateCtx.ActiveRuleStack = new ArrayList<>(ctx.ActiveRuleStack);
+                }
+                candidateCtx.IsRecoveringSkip = true;
+
+                int maxScanDep = failStartOffset;
+                for (int i = failStartOffset; i <= text.getLength(); i++)
+                {
+                    for (int candId : candidateRuleIds)
+                    {
+                        ParseResult res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
+                        if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
+                        if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.getLength()))
+                        {
+                            recoveredOffset = i;
+                            recoveredRuleId = candId;
+                            break;
+                        }
+                    }
+                    if (recoveredOffset != -1) break;
+                }
+                localMaxOffset.value = Math.max(localMaxOffset.value, recoveredOffset != -1 ? maxScanDep : text.getLength());
+            }
+
+            if (recoveredOffset != -1)
+            {
+                int len = recoveredOffset - failStartOffset;
+
+                // Refine only from the failed rule and its statically known next siblings.
+                // Accumulated expected-path state depends on exploration history, which
+                // would make the message differ between parses of the same text.
+                int[] msgSibs = parser.getRuleNextSiblings().get(uniqueId);
+                List<Integer> msgRuleIds = new ArrayList<>((msgSibs != null ? msgSibs.length : 0) + 1);
+                msgRuleIds.add(uniqueId);
+                if (msgSibs != null)
+                {
+                    for (int s : msgSibs) msgRuleIds.add(s);
+                }
+                List<String> msgDescriptions = new ArrayList<>(msgRuleIds.size());
+                for (int uid : msgRuleIds)
+                {
+                    ExpectedRule[] templates = parser.getRuleExpectations().get(uid);
+                    if (templates != null)
+                    {
+                        for (ExpectedRule t : templates)
+                        {
+                            if (t.Description != null && !t.Description.isEmpty() && !msgDescriptions.contains(t.Description))
+                            {
+                                msgDescriptions.add(t.Description);
+                            }
+                        }
+                    }
+                }
+
+                String elementName = "parser";
+                ExpectedRule[] ownTemplates = parser.getRuleExpectations().get(uniqueId);
+                if (ownTemplates != null && ownTemplates.length > 0 && ownTemplates[0].ElementName != null && !ownTemplates[0].ElementName.isEmpty())
+                {
+                    elementName = ownTemplates[0].ElementName;
+                }
+
+                String unexpected;
+                int messageDependencyEnd;
+                if (recoveredOffset > failStartOffset)
+                {
+                    unexpected = text.GetText(failStartOffset, len).trim();
+                    messageDependencyEnd = recoveredOffset;
+                }
+                else
+                {
+                    // Look ahead only as far as the next token instead of materializing
+                    // the whole remaining document.
+                    int scan = failStartOffset;
+                    while (scan < text.getLength() && Character.isWhitespace(text.GetChar(scan))) scan++;
+                    int tokenStart = scan;
+                    while (scan < text.getLength() && !Character.isWhitespace(text.GetChar(scan))) scan++;
+                    unexpected = scan > tokenStart ? text.GetText(tokenStart, scan - tokenStart) : "EOF";
+                    messageDependencyEnd = scan;
+                }
+                // The message embeds this text, so the cached result must declare the
+                // dependency: an edit inside the quoted snippet would otherwise leave a
+                // stale message in a memoized error.
+                localMaxOffset.value = Math.max(localMaxOffset.value, messageDependencyEnd);
+
+                String refinedErrorMsg = errorMsg;
+                if (msgDescriptions.size() > 1)
+                {
+                    refinedErrorMsg = "Expected one of: " + String.join(", ", msgDescriptions) + ", got '" + unexpected + "'";
+                }
+                else if (msgDescriptions.size() == 1)
+                {
+                    String expectedDesc = msgDescriptions.get(0);
+                    String prefix = expectedDesc.toLowerCase(Locale.ROOT).startsWith("expected") ? "" : "Expected ";
+                    refinedErrorMsg = prefix + expectedDesc + ", got '" + unexpected + "'";
+                }
+
+                // No absolute offsets in the node text: shared nodes are shifted on later
+                // edits but their embedded message cannot be, so offsets would go stale.
+                // The error node's position/width and the ParseError fields encode them.
+                // C# interpolation renders null as "", Java concatenation renders "null".
+                String msg = "Syntax Error in " + elementName + ": " + (refinedErrorMsg != null ? refinedErrorMsg : "");
+                if (ctx != null)
+                {
+                    // Payload only: build it lazily so failed recovery scans pay nothing.
+                    List<ExpectedRule> expectedRules = null;
+                    if (ctx.Options.PopulateExpectedRules)
+                    {
+                        expectedRules = new ArrayList<>();
+                        List<String> expectedSeen = new ArrayList<>();
+                        for (int uid : candidateUniqueIds)
+                        {
+                            ExpectedRule[] templates = parser.getRuleExpectations().get(uid);
+                            if (templates != null)
+                            {
+                                for (ExpectedRule t : templates)
+                                {
+                                    String key = t.RuleId + "|" + (t.Description != null ? t.Description : "") + "|" + (t.ElementName != null ? t.ElementName : "");
+                                    if (!expectedSeen.contains(key))
+                                    {
+                                        expectedSeen.add(key);
+                                        expectedRules.add(new ExpectedRule(t.RuleId, t.Description, t.ElementName));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ParseError parseError = new ParseError();
+                    parseError.Message = msg;
+                    parseError.Offset = failStartOffset;
+                    parseError.RecoveredOffset = recoveredOffset;
+                    parseError.ExpectedRules = expectedRules;
+                    ctx.RecoveredErrors.add(parseError);
+                }
+                GreenNode errNode = createTerminal.invoke(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset);
+                results.add(errNode);
+
+                if (recoveredRuleId == ruleId)
+                {
+                    ParseResult res = parser.ParseRule(ruleId, text, recoveredOffset, new SpatialCSTIndex(), ctx);
+                    if (res != null && res.Node != null)
+                    {
+                        results.add(res.Node);
+                    }
+                    currentOffsetRef.value = res != null ? res.NewOffset : recoveredOffset;
+                    panicked.value = false;
+                    return true;
+                }
+
+                currentOffsetRef.value = recoveredOffset;
+                // Continue with the remaining rules of the element at the recovered
+                // offset instead of skipping them. The rule sequence is finite, so
+                // this always terminates.
+                panicked.value = false;
+                return true;
+            }
+
+            failResult.value = new ParseResult();
+            failResult.value.Success = false;
+            failResult.value.Error = errorMsg;
+            failResult.value.NewOffset = failStartOffset;
+            failResult.value.DependencyLimit = localMaxOffset.value;
+            failResult.value.RuleId = ruleId;
+            return false;
+        }
+    }
+    public static class StringTextDocument implements ITextDocument
+    {
+        private final String _text;
+        private final String _memory; // C# ReadOnlyMemory<char>: AsMemory() is identity for a String
+        public int getLength() { return _text.length(); }
+
+        public StringTextDocument(String text)
+        {
+            _text = text != null ? text : "";
+            _memory = _text;
+        }
+
+        // C# returns a named tuple (int editOffset, int removedLength, int insertedLength).
+        public static final class DiffResult
+        {
+            public final int editOffset;
+            public final int removedLength;
+            public final int insertedLength;
+            public DiffResult(int editOffset, int removedLength, int insertedLength)
+            {
+                this.editOffset = editOffset;
+                this.removedLength = removedLength;
+                this.insertedLength = insertedLength;
+            }
+        }
+
+        public static DiffResult FindDiff(ITextDocument oldText, ITextDocument newText)
+        {
+            return FindDiff(oldText instanceof StringTextDocument oldStr ? oldStr._memory : oldText.GetText(0, oldText.getLength()),
+                            newText instanceof StringTextDocument newStr ? newStr._memory : newText.GetText(0, newText.getLength()));
+        }
+
+        public static DiffResult FindDiff(String oldStr, String newStr)
+        {
+            int prefix = 0;
+            while (prefix < oldStr.length() && prefix < newStr.length() && oldStr.charAt(prefix) == newStr.charAt(prefix))
+            {
+                prefix++;
+            }
+            int oldLen = oldStr.length() - prefix;
+            int newLen = newStr.length() - prefix;
+            int suffix = 0;
+            while (suffix < oldLen && suffix < newLen && oldStr.charAt(oldStr.length() - 1 - suffix) == newStr.charAt(newStr.length() - 1 - suffix))
+            {
+                suffix++;
+            }
+            int removedLength = oldLen - suffix;
+            int insertedLength = newLen - suffix;
+            return new DiffResult(prefix, removedLength, insertedLength);
+        }
+        public String GetText(int start, int length)
+        {
+            return _memory.substring(start, start + length);
+        }
+        public char GetChar(int index) { return _text.charAt(index); }
+        public int GetLineEnd(int offset)
+        {
+            if (offset < 0) return 0;
+            if (offset >= _text.length()) return _text.length();
+            for (int i = offset; i < _text.length(); i++)
+            {
+                char c = _text.charAt(i);
+                if (c == '\r' || c == '\n') return i;
+            }
+            return _text.length();
+        }
+        public int GetLineEnding(int offset)
+        {
+            if (offset < 0 || offset >= _text.length()) return 0;
+            int end = GetLineEnd(offset);
+            return end - offset;
+        }
+
+        @Override
+        public String toString() { return _text; }
+    }
+    /// <summary>One expected-rule entry: both the static table data and the
+    /// per-error payload. A readonly struct keeps table arrays and payload
+    /// lists allocation-free per entry.</summary>
+    // Java has no structs: this is a class with final fields.
+    public static final class ExpectedRule
+    {
+        public final int RuleId;
+        public final String Description;
+        public final String ElementName;
+
+        public ExpectedRule(int ruleId, String description, String elementName)
+        {
+            RuleId = ruleId;
+            Description = description;
+            ElementName = elementName;
+        }
+    }
+
+    public static class ParseError
+    {
+        public String Message;
+        public int Offset;
+        public Integer RecoveredOffset; // C# int?
+        public List<ExpectedRule> ExpectedRules;
+    }
+    public static class ParseResult
+    {
+        public boolean Success;
+        public GreenNode Node;
+        public int NewOffset;
+        public String Error;
+        public int RuleId;
+        // Null when the element parse produced no recovered errors: this is
+        // created for every element parse, so an eager empty list is pure garbage.
+        public List<ParseError> RecoveredErrors;
+        public int DependencyLimit;
+        private RedNode _redNodeCache = null;
+        public RedNode getRoot()
+        {
+            if (_redNodeCache != null) return _redNodeCache;
+            if (Node == null) return null;
+            _redNodeCache = RedNode.CreateRedNode(Node, null, 0);
+            return _redNodeCache;
+        }
+    }
+    public enum NodeStructure
+    {
+        Literal,
+        Token,
+        Eof,
+        ErrorNode,
+        ZeroOrMore,
+        OneOrMore,
+        Node
+    }
+
+    public abstract static class GreenNode
+    {
+        public int Id;
+        public final NodeStructure Structure;
+        public Object Value; // string or List<GreenNode>
+        public int RuleId;
+        public int Width;
+
+        public abstract Object getTypeObject();
+
+        protected GreenNode(Object value, int ruleId, int width, NodeStructure structure)
+        {
+            Id = _nextGreenNodeId.incrementAndGet();
+            Value = value;
+            RuleId = ruleId;
+            Width = width;
+            Structure = structure;
+        }
+
+        private static final AtomicInteger _nextGreenNodeId = new AtomicInteger(0);
+
+        public abstract GreenNode CreateWith(NodeStructure structure, Object value, int width);
+        public abstract RedNode CreateRedNode(RedNode parent, int offset);
+
+        public GreenNode ReplaceChild(GreenNode oldChild, GreenNode newChild)
+        {
+            if (Value instanceof List<?> list)
+            {
+                List<GreenNode> newList = new ArrayList<>(list.size());
+                int wDiff = 0;
+                boolean found = false;
+                for (Object childObj : list)
+                {
+                    GreenNode child = (GreenNode) childObj;
+                    if (!found && child == oldChild)
+                    {
+                        if (newChild != null) newList.add(newChild);
+                        wDiff = (newChild != null ? newChild.Width : 0) - (oldChild != null ? oldChild.Width : 0);
+                        found = true;
+                    }
+                    else
+                    {
+                        newList.add(child);
+                    }
+                }
+                if (found)
+                {
+                    return CreateWith(Structure, newList, Width + wDiff);
+                }
+            }
+            return this;
+        }
+
+        public GreenNode ReplaceChildAt(int index, GreenNode newChild)
+        {
+            if (Value instanceof List<?> list)
+            {
+                if (index < 0 || index >= list.size()) return this;
+                List<GreenNode> newList = new ArrayList<>();
+                for (Object o : list) newList.add((GreenNode) o);
+                GreenNode oldChild = newList.get(index);
+                newList.set(index, newChild);
+                int wDiff = (newChild != null ? newChild.Width : 0) - (oldChild != null ? oldChild.Width : 0);
+                return CreateWith(Structure, newList, Width + wDiff);
+            }
+            return this;
+        }
+
+        protected String EnsureTerminal()
+        {
+            if (Value instanceof String str) return str;
+            throw new IllegalStateException("This operation is only valid on a terminal token.");
+        }
+
+        public String AsText() { return EnsureTerminal(); }
+        public String AsLiteral() { return EnsureTerminal(); }
+        public int AsInteger() { return Integer.parseInt(EnsureTerminal()); }
+        public float AsFloat() { return Float.parseFloat(EnsureTerminal()); }
+        // C# unsigned integer types have no Java counterpart: byte/ushort widen
+        // to int, uint/ulong widen to long (ulong parsed as unsigned).
+        public int AsByte() { return Integer.parseInt(EnsureTerminal()); }
+        public byte AsSByte() { return Byte.parseByte(EnsureTerminal()); }
+        public short AsInt16() { return Short.parseShort(EnsureTerminal()); }
+        public int AsUInt16() { return Integer.parseInt(EnsureTerminal()); }
+        public int AsInt32() { return Integer.parseInt(EnsureTerminal()); }
+        public long AsUInt32() { return Long.parseLong(EnsureTerminal()); }
+        public long AsInt64() { return Long.parseLong(EnsureTerminal()); }
+        public long AsUInt64() { return Long.parseUnsignedLong(EnsureTerminal()); }
+        public float AsSingle() { return Float.parseFloat(EnsureTerminal()); }
+        public double AsDouble() { return Double.parseDouble(EnsureTerminal()); }
+        public boolean AsBoolean() { return Boolean.parseBoolean(EnsureTerminal()); }
+    }
+
+    // C# declares GreenNode<TNodeType> next to GreenNode; Java forbids two types
+    // with the same name differing only in arity, so the generic variant is renamed.
+    public abstract static class TypedGreenNode<TNodeType> extends GreenNode
+    {
+        public final TNodeType Type;
+        @Override
+        public Object getTypeObject() { return Type; }
+
+        protected TypedGreenNode(Object value, int ruleId, int width, TNodeType type, NodeStructure structure)
+        {
+            super(value, ruleId, width, structure);
+            Type = type;
+        }
+    }
+
+    public static final class GreenNodeKey<TNodeType>
+    {
+        public final TNodeType Type;
+        public final NodeStructure Structure;
+        public final int Width;
+        public final Object Value;
+
+        public GreenNodeKey(TNodeType type, NodeStructure structure, int width, Object value)
+        {
+            Type = type;
+            Structure = structure;
+            Width = width;
+            Value = value;
+        }
+
+        // C# takes GreenNodeKey<TNodeType>; the wildcard is the erased Java form.
+        public boolean Equals(GreenNodeKey<?> other)
+        {
+            if (!Objects.equals(Type, other.Type) || Structure != other.Structure || Width != other.Width)
+            {
+                return false;
+            }
+            if (Value == null && other.Value == null) return true;
+            if (Value == null || other.Value == null) return false;
+            if (Value instanceof String s1 && other.Value instanceof String s2)
+            {
+                return s1.equals(s2);
+            }
+            if (Value instanceof List<?> l1 && other.Value instanceof List<?> l2)
+            {
+                if (l1.size() != l2.size()) return false;
+                for (int i = 0; i < l1.size(); i++)
+                {
+                    GreenNode e1 = (GreenNode) l1.get(i);
+                    GreenNode e2 = (GreenNode) l2.get(i);
+                    if (e1 == null && e2 == null) continue;
+                    if (e1 == null || e2 == null || e1.Id != e2.Id) return false;
+                }
+                return true;
+            }
+            return Value.equals(other.Value);
+        }
+
+        @Override
+        public boolean equals(Object obj)
+        {
+            return obj instanceof GreenNodeKey<?> other && Equals(other);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            // C# unchecked block: Java int arithmetic wraps silently.
+            int hash = 17;
+            hash = hash * 23 + Objects.hashCode(Type);
+            hash = hash * 23 + Structure.ordinal();
+            hash = hash * 23 + Width;
+            if (Value instanceof String s)
+            {
+                hash = hash * 23 + s.hashCode();
+            }
+            else if (Value instanceof List<?> list)
+            {
+                for (Object childObj : list)
+                {
+                    GreenNode child = (GreenNode) childObj;
+                    hash = hash * 23 + (child != null ? child.Id : 0);
+                }
+            }
+            else if (Value != null)
+            {
+                hash = hash * 23 + Value.hashCode();
+            }
+            return hash;
+        }
+    }
+    public static class CSTNode
+    {
+        public int RuleId;
+        public int Start;
+        public int End;
+        public int DependencyLimit;
+        public ParseResult Result;
+    }
+    public static class SpatialCSTIndex
+    {
+        public HashMap<Integer, HashMap<Integer, CSTNode>> NodesByOffset = new HashMap<>();
+        public int TotalNodes = 0;
+        public List<CSTNode> LastDiscardedNodes = new ArrayList<>();
+        public boolean Has(int ruleId, int offset)
+        {
+            HashMap<Integer, CSTNode> ruleMap = NodesByOffset.get(offset);
+            if (ruleMap != null)
+            {
+                return ruleMap.containsKey(ruleId);
+            }
+            return false;
+        }
+        public ParseResult Get(int ruleId, int offset)
+        {
+            HashMap<Integer, CSTNode> ruleMap = NodesByOffset.get(offset);
+            if (ruleMap != null)
+            {
+                CSTNode node = ruleMap.get(ruleId);
+                if (node != null)
+                {
+                    return node.Result;
+                }
+            }
+            return null;
+        }
+        public boolean TryGet(int ruleId, int offset, ParseResultRef cached)
+        {
+            HashMap<Integer, CSTNode> ruleMap = NodesByOffset.get(offset);
+            if (ruleMap != null)
+            {
+                CSTNode node = ruleMap.get(ruleId);
+                if (node != null)
+                {
+                    cached.value = node.Result;
+                    return true;
+                }
+            }
+            cached.value = null;
+            return false;
+        }
+        public void Set(int ruleId, int offset, ParseResult result)
+        {
+            int dependencyLimit = result.DependencyLimit;
+            CSTNode node = new CSTNode();
+            node.RuleId = ruleId;
+            node.Start = offset;
+            node.End = result.NewOffset;
+            node.DependencyLimit = dependencyLimit;
+            node.Result = result;
+            HashMap<Integer, CSTNode> ruleMap = NodesByOffset.get(offset);
+            if (ruleMap == null)
+            {
+                ruleMap = new HashMap<>();
+                NodesByOffset.put(offset, ruleMap);
+            }
+            if (!ruleMap.containsKey(ruleId))
+            {
+                TotalNodes++;
+            }
+            ruleMap.put(ruleId, node);
+        }
+        public void Clear()
+        {
+            NodesByOffset.clear();
+            TotalNodes = 0;
+            LastDiscardedNodes.clear();
+        }
+        public void EvictTainted()
+        {
+            HashMap<Integer, HashMap<Integer, CSTNode>> nextNodesByOffset = new HashMap<>(NodesByOffset.size());
+            int nextTotalNodes = 0;
+            for (Map.Entry<Integer, HashMap<Integer, CSTNode>> kvp : NodesByOffset.entrySet())
+            {
+                for (Map.Entry<Integer, CSTNode> ruleKvp : kvp.getValue().entrySet())
+                {
+                    CSTNode node = ruleKvp.getValue();
+                    ParseResult res = node.Result;
+                    if (res == null || !res.Success || res.Error != null || (res.RecoveredErrors != null && res.RecoveredErrors.size() > 0))
+                    {
+                        continue;
+                    }
+                    HashMap<Integer, CSTNode> rMap = nextNodesByOffset.get(kvp.getKey());
+                    if (rMap == null)
+                    {
+                        rMap = new HashMap<>(kvp.getValue().size());
+                        nextNodesByOffset.put(kvp.getKey(), rMap);
+                    }
+                    rMap.put(ruleKvp.getKey(), node);
+                    nextTotalNodes++;
+                }
+            }
+            NodesByOffset = nextNodesByOffset;
+            TotalNodes = nextTotalNodes;
+        }
+        public void ApplyEdit(int editOffset, int removedLength, int delta)
+        {
+            // Pre-sized like the source index: without capacities the dictionaries
+            // rehash repeatedly per edit, which the sampled profile showed as a
+            // top cost (Array.Copy/Buffer.Memmove under ApplyEdit).
+            HashMap<Integer, HashMap<Integer, CSTNode>> nextNodesByOffset = new HashMap<>(NodesByOffset.size());
+            int nextTotalNodes = 0;
+            List<CSTNode> discarded = new ArrayList<>();
+            for (Map.Entry<Integer, HashMap<Integer, CSTNode>> kvp : NodesByOffset.entrySet())
+            {
+                int startOffset = kvp.getKey();
+                for (Map.Entry<Integer, CSTNode> ruleKvp : kvp.getValue().entrySet())
+                {
+                    int ruleId = ruleKvp.getKey();
+                    CSTNode node = ruleKvp.getValue();
+                    int dependencyLimit = node.DependencyLimit;
+                    // Case 1: Parse started before the edit point
+                    if (node.Start < editOffset)
+                    {
+                        if (dependencyLimit >= editOffset)
+                        {
+                            discarded.add(node);
+                            continue; // Overlaps with edit, discard
+                        }
+                        HashMap<Integer, CSTNode> rMap = nextNodesByOffset.get(node.Start);
+                        if (rMap == null)
+                        {
+                            rMap = new HashMap<>(kvp.getValue().size());
+                            nextNodesByOffset.put(node.Start, rMap);
+                        }
+                        rMap.put(ruleId, node);
+                        nextTotalNodes++;
+                    }
+                    // Case 2: Parse started inside edited/deleted range
+                    else if (node.Start >= editOffset && node.Start < editOffset + removedLength)
+                    {
+                        discarded.add(node);
+                        continue; // Discard completely
+                    }
+                    // Case 3: Parse started after the edited/deleted range
+                    else
+                    {
+                        int newStart = node.Start + delta;
+                        int newEnd = node.End + delta;
+                        int newDependencyLimit = node.DependencyLimit + delta;
+                        ParseResult shiftedResult = new ParseResult();
+                        shiftedResult.Success = node.Result.Success;
+                        shiftedResult.NewOffset = node.Result.NewOffset + delta;
+                        shiftedResult.DependencyLimit = newDependencyLimit;
+                        shiftedResult.Error = node.Result.Error;
+                        shiftedResult.RuleId = node.Result.RuleId;
+                        shiftedResult.Node = node.Result.Node; // Identity copy! O(1) shifting under Red-Green design!
+                        List<ParseError> shiftedErrors = new ArrayList<>();
+                        if (node.Result.RecoveredErrors != null)
+                        {
+                            for (ParseError err : node.Result.RecoveredErrors)
+                            {
+                                ParseError shiftedError = new ParseError();
+                                shiftedError.Message = err.Message;
+                                shiftedError.Offset = err.Offset + delta;
+                                shiftedErrors.add(shiftedError);
+                            }
+                        }
+                        shiftedResult.RecoveredErrors = shiftedErrors;
+                        CSTNode shiftedNode = new CSTNode();
+                        shiftedNode.RuleId = ruleId;
+                        shiftedNode.Start = newStart;
+                        shiftedNode.End = newEnd;
+                        shiftedNode.DependencyLimit = newDependencyLimit;
+                        shiftedNode.Result = shiftedResult;
+                        HashMap<Integer, CSTNode> rMap = nextNodesByOffset.get(newStart);
+                        if (rMap == null)
+                        {
+                            rMap = new HashMap<>(kvp.getValue().size());
+                            nextNodesByOffset.put(newStart, rMap);
+                        }
+                        rMap.put(ruleId, shiftedNode);
+                        nextTotalNodes++;
+                    }
+                }
+            }
+            NodesByOffset = nextNodesByOffset;
+            TotalNodes = nextTotalNodes;
+            LastDiscardedNodes = discarded;
+        }
+    }
+    /// <summary>Write-buffering view over a SpatialCSTIndex: reads fall through
+    /// to the parent, writes stay local until Commit. Mirrors the TS
+    /// TransactionalMemo so a failed convergence candidate cannot poison the
+    /// memo shared with the fallback parse.</summary>
+    public static class TransactionalCSTIndex extends SpatialCSTIndex
+    {
+        private final SpatialCSTIndex _parent;
+
+        public TransactionalCSTIndex(SpatialCSTIndex parent)
+        {
+            _parent = parent;
+        }
+
+        @Override
+        public boolean Has(int ruleId, int offset)
+        {
+            return super.Has(ruleId, offset) || _parent.Has(ruleId, offset);
+        }
+
+        @Override
+        public ParseResult Get(int ruleId, int offset)
+        {
+            ParseResult own = super.Get(ruleId, offset);
+            return own != null ? own : _parent.Get(ruleId, offset);
+        }
+
+        @Override
+        public boolean TryGet(int ruleId, int offset, ParseResultRef cached)
+        {
+            if (super.TryGet(ruleId, offset, cached)) return true;
+            return _parent.TryGet(ruleId, offset, cached);
+        }
+
+        public void Commit()
+        {
+            for (Map.Entry<Integer, HashMap<Integer, CSTNode>> kvp : NodesByOffset.entrySet())
+            {
+                for (Map.Entry<Integer, CSTNode> ruleKvp : kvp.getValue().entrySet())
+                {
+                    _parent.Set(ruleKvp.getKey(), kvp.getKey(), ruleKvp.getValue().Result);
+                }
+            }
+        }
+    }
+
+    /// <summary>One queued edit kept by IncrementalParser: Offset is in sequence
+    /// coordinates (relative to the document after the preceding queued edits),
+    /// BaseStart/BaseEnd are the same span in the memo's coordinates.</summary>
+    public static final class PendingEdit
+    {
+        public final int Offset;
+        public final int RemovedLength;
+        public final int InsertedLength;
+        public final int BaseStart;
+        public final int BaseEnd;
+
+        public int getDelta() { return InsertedLength - RemovedLength; }
+
+        public PendingEdit(int offset, int removedLength, int insertedLength, int baseStart)
+        {
+            Offset = offset;
+            RemovedLength = removedLength;
+            InsertedLength = insertedLength;
+            BaseStart = baseStart;
+            BaseEnd = baseStart + removedLength;
+        }
+    }
+
+    public static final class MemoOffsetMap
+    {
+        private MemoOffsetMap() { }
+        /// <summary>Inverse-maps an offset through queued edits (newest first).</summary>
+        public static int ToBase(List<PendingEdit> pending, int offset)
+        {
+            int o = offset;
+            for (int i = pending.size() - 1; i >= 0; i--)
+            {
+                PendingEdit p = pending.get(i);
+                if (o >= p.Offset + p.InsertedLength) o -= p.getDelta();
+                else if (o > p.Offset) o = p.Offset; // inside inserted text: clamp
+            }
+            return o;
+        }
+    }
+
+    /// <summary>Memo view used while edits are queued instead of applied:
+    /// lookups translate current offsets back into the memo's coordinate space
+    /// and are rejected when the entry could have observed edited text. Writes
+    /// stay in this view and are discarded with it, so the shared memo is never
+    /// poisoned by a candidate parse. Mirrors the TS TranslatedMemo.</summary>
+    public static class TranslatedCSTIndex extends SpatialCSTIndex
+    {
+        private final SpatialCSTIndex _inner;
+        private final List<PendingEdit> _pending;
+
+        public TranslatedCSTIndex(SpatialCSTIndex inner, List<PendingEdit> pending)
+        {
+            _inner = inner;
+            _pending = pending;
+        }
+
+        private boolean IsInvalid(int start, int dependencyLimit)
+        {
+            for (PendingEdit p : _pending)
+            {
+                if (start < p.BaseStart)
+                {
+                    if (dependencyLimit >= p.BaseStart) return true;
+                }
+                else if (start < p.BaseEnd)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public boolean TryGet(int ruleId, int offset, ParseResultRef cached)
+        {
+            if (super.TryGet(ruleId, offset, cached)) return true;
+
+            int baseOffset = MemoOffsetMap.ToBase(_pending, offset);
+            ParseResultRef entryRef = new ParseResultRef();
+            if (!_inner.TryGet(ruleId, baseOffset, entryRef))
+            {
+                cached.value = null;
+                return false;
+            }
+            ParseResult entry = entryRef.value;
+            if (IsInvalid(baseOffset, entry.DependencyLimit))
+            {
+                cached.value = null;
+                return false;
+            }
+
+            int shift = 0;
+            for (PendingEdit p : _pending)
+            {
+                if (p.BaseStart <= baseOffset) shift += p.getDelta();
+            }
+            // The mapping is ambiguous at edit boundaries: only serve the entry
+            // if it actually starts here in the current document.
+            if (baseOffset + shift != offset)
+            {
+                cached.value = null;
+                return false;
+            }
+            if (shift == 0)
+            {
+                cached.value = entry;
+                return true;
+            }
+            ParseResult shifted = new ParseResult();
+            shifted.Success = entry.Success;
+            shifted.Node = entry.Node;
+            shifted.NewOffset = entry.NewOffset + shift;
+            shifted.Error = entry.Error;
+            shifted.RuleId = entry.RuleId;
+            shifted.DependencyLimit = entry.DependencyLimit + shift;
+            List<ParseError> shiftedErrors = null;
+            if (entry.RecoveredErrors != null)
+            {
+                shiftedErrors = new ArrayList<>();
+                for (ParseError err : entry.RecoveredErrors)
+                {
+                    ParseError shiftedError = new ParseError();
+                    shiftedError.Message = err.Message;
+                    shiftedError.Offset = err.Offset + shift;
+                    shiftedError.RecoveredOffset = err.RecoveredOffset != null ? err.RecoveredOffset + shift : null;
+                    shiftedErrors.add(shiftedError);
+                }
+            }
+            shifted.RecoveredErrors = shiftedErrors;
+            cached.value = shifted;
+            return true;
+        }
+    }
+    public enum IncrementalMode
+    {
+        None,
+        PackratMemo,
+        Convergence,
+        Both
+    }
+    public static class ParserOptions
+    {
+        /// <summary>Shared default instance. Contexts and parsers point here
+        /// unless a caller assigns their own; mutate a private copy instead of
+        /// this instance to change one parse's behavior.</summary>
+        public static final ParserOptions Default = new ParserOptions();
+        /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
+        public boolean EnableRecovery = true;
+        /// <summary>Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).</summary>
+        public boolean PopulateExpectedRules = true;
+        /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
+        public boolean EnableDfaCache = true;
+    }
+    /// <summary>Timing node for ParserContext.Profile: one per element parse call.</summary>
+    public static class ProfilerNode
+    {
+        public String Name;
+        public int Offset;
+        public long StartTicks;
+        public long DurationTicks;
+        public long SelfTicks;
+        public boolean CacheHit;
+        public final List<ProfilerNode> Children = new ArrayList<>();
+        // System.Diagnostics.Stopwatch.Frequency -> 1_000_000_000 (ticks are System.nanoTime()).
+        public double getDurationMs() { return DurationTicks * 1000.0 / 1_000_000_000.0; }
+        public double getSelfMs() { return SelfTicks * 1000.0 / 1_000_000_000.0; }
+    }
+    public static class ParserContext
+    {
+        /// <summary>Points at the shared defaults unless the owning
+        /// IncrementalParser (or a direct caller) assigns its own.</summary>
+        public ParserOptions Options = ParserOptions.Default;
+        /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
+        public boolean Profile;
+        public ProfilerNode ProfileRoot;
+        public final List<ProfilerNode> ProfileStack = new ArrayList<>();
+        public ProfilerNode BeginProfile(String name, int offset)
+        {
+            ProfilerNode node = new ProfilerNode();
+            node.Name = name;
+            node.Offset = offset;
+            node.StartTicks = System.nanoTime();
+            if (ProfileStack.size() > 0) ProfileStack.get(ProfileStack.size() - 1).Children.add(node);
+            else ProfileRoot = node;
+            ProfileStack.add(node);
+            return node;
+        }
+        public void EndProfile(ProfilerNode node)
+        {
+            long elapsed = System.nanoTime() - node.StartTicks;
+            node.DurationTicks = elapsed;
+            long childrenTicks = 0;
+            for (ProfilerNode child : node.Children) childrenTicks += child.DurationTicks;
+            node.SelfTicks = Math.max(0, elapsed - childrenTicks);
+            ProfileStack.remove(ProfileStack.size() - 1);
+        }
+        public List<Integer> ActiveRuleStack = new ArrayList<>();
+        public int MaxOffset = -1;
+        public List<ParseError> RecoveredErrors = new ArrayList<>();
+        public boolean IsRecoveringSkip = false;
+        // True once any ancestor rule committed: mirrors forceRecover in the TS
+        // engine so recovery can fire inside a child element too.
+        public boolean ForceRecover = false;
+        public final HashMap<Long, String> DfaCache = new HashMap<>();
+        /// <summary>Cooperative cancellation: the parse throws
+        /// OperationCanceledException when this token is cancelled. Checked at
+        /// every element entry (see CheckCancellation).</summary>
+        // Qualified because the field name shadows the type name in its own initializer.
+        public CancellationToken CancellationToken = SyntaxEngineCore.CancellationToken.None;
+        /// <summary>Offset where cancellation was last observed (diagnostics).</summary>
+        public int CancelledAtOffset = -1;
+        public void CheckCancellation(int offset)
+        {
+            // A default token returns false without touching any state.
+            if (CancellationToken.IsCancellationRequested())
+            {
+                CancelledAtOffset = offset;
+                CancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+    // Element rules are keyed in their own space in the ParseRule switch so
+    // element ids never collide with rule ids (they are independent counters).
+    public static final class RuleIdSpace
+    {
+        private RuleIdSpace() { }
+        public static final int ElementCaseBase = 1000000;
+    }
+
+    /// <summary>One text change in sequence coordinates: each offset is relative
+    /// to the document as it was after the preceding edits of the same batch.</summary>
+    public static final class TextEdit
+    {
+        public final int EditOffset;
+        public final int RemovedLength;
+        public final int InsertedLength;
+
+        public int getDelta() { return InsertedLength - RemovedLength; }
+
+        public TextEdit(int editOffset, int removedLength, int insertedLength)
+        {
+            EditOffset = editOffset;
+            RemovedLength = removedLength;
+            InsertedLength = insertedLength;
+        }
+    }
+
+    public interface IParserRunner
+    {
+        HashMap<Integer, Integer> getRuleIdMapping();
+        HashMap<Integer, int[]> getRuleNextSiblings();
+        HashSet<Integer> getRuleIsLoop();
+        HashMap<Integer, ExpectedRule[]> getRuleExpectations();
+        /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
+        /// element id it was produced by. GreenNode.RuleId is not identity -
+        /// the node cache omits it - so candidate selection must use the type.</summary>
+        boolean TryGetElementRuleId(Object typeObject, IntRef elementId);
+
+        ParseResult Parse(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+        ParseResult ParseRule(int ruleId, ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx);
+    }
+
+
+    public static class IncrementalParser
+    {
+        private ITextDocument _lastText = null;
+        private SpatialCSTIndex _memo = new SpatialCSTIndex();
+        private ParseResult _lastResult = null;
+        // Offset where the last parse stopped failing, or -1 after a clean parse.
+        private int _failedParseEnd = -1;
+        // Edits queued by ApplyEdit, consumed by the next Parse(parser). The
+        // text they lead to is kept separately so _lastText keeps describing
+        // the document _lastResult was produced from.
+        private List<TextEdit> _pendingEdits = new ArrayList<>();
+        private ITextDocument _pendingText = null;
+        // Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+        // Compaction applies them all at once, amortizing the O(memo) rebuild.
+        private List<PendingEdit> _pendingMemoEdits = new ArrayList<>();
+        private static final int MaxPendingMemoEdits = 8;
+        /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
+        public IncrementalMode Mode = IncrementalMode.Both;
+        /// <summary>Options assigned to every ParserContext this parser creates.
+        /// Defaults to the shared instance; assign a private copy to customize.</summary>
+        public ParserOptions Options = ParserOptions.Default;
+        private boolean LastParseConverged;
+        public boolean getLastParseConverged() { return LastParseConverged; }
+        /// <summary>Cooperative cancellation for in-flight parses. When
+        /// cancelled, Parse throws OperationCanceledException and leaves the
+        /// parser ready for the next parse (the memo keeps only valid entries).</summary>
+        // Qualified because the field name shadows the type name in its own initializer.
+        public CancellationToken CancellationToken = SyntaxEngineCore.CancellationToken.None;
+        public SpatialCSTIndex getMemo() { return _memo; }
+        public ITextDocument getLastText() { return _lastText; }
+        public void Clear()
+        {
+            _lastText = null;
+            _memo.Clear();
+            _lastResult = null;
+            _failedParseEnd = -1;
+            _pendingEdits.clear();
+            _pendingText = null;
+            _pendingMemoEdits.clear();
+            LastParseConverged = false;
+        }
+        /// <summary>Queue an edit. It is applied to the memo (and the document
+        /// advances) on the next Parse(parser) call, which runs the convergence
+        /// check for the whole queued batch. Do not mix with the Parse overloads
+        /// that take explicit edits.</summary>
+        public void ApplyEdit(int editOffset, int removedLength, int insertedLength, ITextDocument newText)
+        {
+            _pendingEdits.add(new TextEdit(editOffset, removedLength, insertedLength));
+            _pendingText = newText;
+        }
+        /// <summary>Queue several edits at once; same pairing as ApplyEdit.</summary>
+        public void ApplyEdits(Iterable<TextEdit> edits, ITextDocument newText)
+        {
+            for (TextEdit edit : edits) _pendingEdits.add(edit);
+            _pendingText = newText;
+        }
+        private void EnsureNoPendingEdits()
+        {
+            if (_pendingEdits.size() > 0)
+            {
+                throw new IllegalStateException(
+                    "ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.");
+            }
+        }
+
+        /// <summary>Records an edit in sequence coordinates without touching the memo.</summary>
+        private void QueueMemoEdit(int offset, int removedLength, int insertedLength)
+        {
+            int baseStart = MemoOffsetMap.ToBase(_pendingMemoEdits, offset);
+            _pendingMemoEdits.add(new PendingEdit(offset, removedLength, insertedLength, baseStart));
+        }
+
+        /// <summary>Applies every queued edit to the memo in one pass (the O(memo) rebuild).</summary>
+        private void CompactPendingMemoEdits()
+        {
+            if (_pendingMemoEdits.size() == 0) return;
+            for (PendingEdit p : _pendingMemoEdits)
+            {
+                if (p.RemovedLength > 0 || p.InsertedLength > 0)
+                {
+                    // Sequence offsets: each ApplyEdit leaves the index in the
+                    // coordinate space the next queued edit was expressed in.
+                    // BaseStart is only for TranslatedCSTIndex's validity checks.
+                    _memo.ApplyEdit(p.Offset, p.RemovedLength, p.getDelta());
+                }
+            }
+            _pendingMemoEdits.clear();
+        }
+
+        /// <summary>Drops the memo (non-persistent modes); queued edits describe it, so they go too.</summary>
+        private void ResetMemo()
+        {
+            _memo.Clear();
+            _pendingMemoEdits.clear();
+        }
+        public ParseResult Parse(IParserRunner parser, String newText)
+        {
+            EnsureNoPendingEdits();
+            StringTextDocument newTextStr = new StringTextDocument(newText);
+            if (_lastText == null)
+            {
+                return Parse(parser, newTextStr, 0, 0, 0);
+            }
+            StringTextDocument.DiffResult diff = StringTextDocument.FindDiff(_lastText, newTextStr);
+            return Parse(parser, newTextStr, diff.editOffset, diff.removedLength, diff.insertedLength);
+        }
+
+        public ParseResult Parse(IParserRunner parser, ITextDocument newText, int editOffset, int removedLength, int insertedLength)
+        {
+            return Parse(parser, newText, List.of(new TextEdit(editOffset, removedLength, insertedLength)));
+        }
+
+        /// <summary>Parse a batch of edits applied since the previous parse. Edit
+        /// offsets are in sequence coordinates: each is relative to the document
+        /// after the preceding edits.</summary>
+        public ParseResult Parse(IParserRunner parser, ITextDocument newText, List<TextEdit> edits)
+        {
+            try
+            {
+                return ParseCore(parser, newText, edits);
+            }
+            catch (CancellationException e)
+            {
+                // The parse stopped mid-way. The memo is already in the new
+                // text's coordinates (queued edits are committed on fallback),
+                // but the tree is incomplete: treat it as a failed parse of the
+                // new text. A failedParseEnd of the text length makes the next
+                // edit evict tainted entries, keeping only valid ones.
+                _lastText = newText;
+                _lastResult = null;
+                _failedParseEnd = newText.getLength();
+                LastParseConverged = false;
+                throw e;
+            }
+        }
+
+        private ParseResult ParseCore(IParserRunner parser, ITextDocument newText, List<TextEdit> edits)
+        {
+            EnsureNoPendingEdits();
+            LastParseConverged = false;
+
+            // Baseline: full parse without the persistent memo (the memo is left untouched).
+            if (Mode == IncrementalMode.None)
+            {
+                ParserContext noneCtx = new ParserContext();
+                noneCtx.Options = Options;
+                noneCtx.CancellationToken = CancellationToken;
+                ParseResult noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
+                _lastText = newText;
+                _lastResult = noneRes;
+                return _lastResult;
+            }
+
+            if (_lastText == null)
+            {
+                ParserContext context = new ParserContext();
+                context.Options = Options;
+                context.CancellationToken = CancellationToken;
+                ParseResult res = parser.Parse(newText, 0, _memo, context);
+                _lastText = newText;
+                _lastResult = res;
+                if (res == null || !res.Success || res.Error != null || res.Node == null || res.NewOffset < newText.getLength() || (res.RecoveredErrors != null && res.RecoveredErrors.size() > 0))
+                {
+                    _failedParseEnd = res != null ? res.NewOffset : 0;
+                }
+                else
+                {
+                    _failedParseEnd = -1;
+                }
+                if (Mode == IncrementalMode.Convergence) ResetMemo();
+                return _lastResult;
+            }
+
+            // Capture completeness before the edits update the memo state.
+            boolean lastParseComplete = _lastResult != null &&
+                _lastResult.Success &&
+                _lastResult.Error == null &&
+                (_lastResult.RecoveredErrors == null || _lastResult.RecoveredErrors.size() == 0) &&
+                _lastResult.NewOffset == _lastText.getLength();
+
+            // Span of the changed text in the previous text's coordinates. Edit
+            // offsets are relative to the document after the preceding edits, so
+            // each one maps back by subtracting their accumulated delta. Taking
+            // the raw min/max instead mixes coordinate spaces and overshoots the
+            // changed region, which made batched keystrokes miss the node they
+            // could re-parse.
+            int editStart = 0;
+            int editEnd = 0;
+            int delta = 0;
+            if (edits != null && edits.size() > 0)
+            {
+                int prefixDelta = 0;
+                editStart = Integer.MAX_VALUE;
+                editEnd = -1;
+                for (TextEdit edit : edits)
+                {
+                    int oldOffset = edit.EditOffset - prefixDelta;
+                    editStart = Math.min(editStart, oldOffset);
+                    editEnd = Math.max(editEnd, oldOffset + edit.RemovedLength);
+                    prefixDelta += edit.getDelta();
+                }
+                delta = prefixDelta;
+
+                // Record the edits instead of applying them: the whole-memo
+                // rebuild is deferred and amortized (see CompactPendingMemoEdits).
+                for (TextEdit edit : edits)
+                {
+                    if (edit.RemovedLength > 0 || edit.InsertedLength > 0)
+                    {
+                        QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength);
+                    }
+                }
+            }
+
+            // Applying queued edits to the whole memo is the expensive part, so
+            // it is deferred: once enough edits accumulate they are compacted
+            // in one pass.
+            if (_pendingMemoEdits.size() >= MaxPendingMemoEdits)
+            {
+                CompactPendingMemoEdits();
+            }
+
+            // Entries in the failed tail (or produced via recovery/failure) can under-report
+            // DependencyLimit or encode context-dependent truncation, and survive edits that
+            // do not overlap them. An edit at or before the failure point can repair that
+            // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+            // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+            if (_failedParseEnd >= 0 && editStart <= _failedParseEnd)
+            {
+                _memo.EvictTainted();
+            }
+
+            // --- CONVERGENCE CHECK START ---
+            boolean performConvergenceCheck = Mode == IncrementalMode.Convergence || Mode == IncrementalMode.Both;
+            // Only converge from a complete previous parse: a partial/error tree
+            // has no trustworthy suffix to keep.
+            // The previous tree is the source of truth for what can be re-parsed:
+            // FindTreeCandidate picks the deepest node containing the whole changed
+            // span. The memo's LastDiscardedNodes describe the same region, but
+            // only the last edit's discards survive ApplyEdit, so a batch of edits
+            // would lose the candidate entirely.
+            IntRef candidateElementId = new IntRef();
+            IntRef candidateStart = new IntRef();
+            IntRef candidateEnd = new IntRef();
+            if (performConvergenceCheck && _lastResult != null && _lastResult.Node != null && lastParseComplete &&
+                FindTreeCandidate(parser, _lastResult.Node, editStart, editEnd, candidateElementId, candidateStart, candidateEnd))
+            {
+                ParserContext candidateCtx = new ParserContext();
+                candidateCtx.Options = Options;
+                candidateCtx.CancellationToken = CancellationToken;
+                // Reads fall through to the persistent memo while writes stay
+                // local: a failed candidate must not poison the fallback full
+                // parse below (context-dependent truncation, mixed coordinates),
+                // so the buffer is committed only once the patch is accepted.
+                // With queued memo edits the view also translates offsets; its
+                // writes are discarded with it (they are in current coordinates).
+                SpatialCSTIndex candidateMemo;
+                boolean commitCandidate;
+                if (_pendingMemoEdits.size() > 0)
+                {
+                    candidateMemo = new TranslatedCSTIndex(_memo, _pendingMemoEdits);
+                    commitCandidate = false;
+                }
+                else
+                {
+                    candidateMemo = new TransactionalCSTIndex(_memo);
+                    commitCandidate = true;
+                }
+                ParseResult result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateElementId.value, newText, candidateStart.value, candidateMemo, candidateCtx);
+                // A zero-width result is rejected: it can shrink trivia to
+                // nothing without re-checking the token boundary it was
+                // attached to (removing the space in "ZWrite On" made
+                // "ZWriteOn" parse cleanly).
+                if (result != null && result.Success && result.Error == null && (result.RecoveredErrors == null || result.RecoveredErrors.size() == 0) && result.NewOffset > candidateStart.value &&
+                    result.NewOffset == candidateEnd.value + delta)
+                {
+                    GreenNode oldRoot = _lastResult.Node;
+                    BoolRef matched = new BoolRef();
+                    IntRef widthDelta = new IntRef();
+                    GreenNode replacedRoot = ReplaceInGreenTree(
+                        oldRoot,
+                        0,
+                        candidateStart.value,
+                        candidateEnd.value - candidateStart.value,
+                        result.Node != null ? result.Node.getTypeObject() : null,
+                        result.Node,
+                        matched,
+                        widthDelta
+                    );
+
+                    if (matched.value && replacedRoot != null)
+                    {
+                        if (commitCandidate) ((TransactionalCSTIndex) candidateMemo).Commit();
+                        ParseResult finalResult = new ParseResult();
+                        finalResult.Success = _lastResult.Success;
+                        finalResult.NewOffset = _lastResult.NewOffset + delta;
+                        finalResult.DependencyLimit = _lastResult.DependencyLimit + delta;
+                        finalResult.Error = _lastResult.Error;
+                        finalResult.RuleId = _lastResult.RuleId;
+                        finalResult.Node = replacedRoot;
+                        List<ParseError> finalErrors = new ArrayList<>();
+                        if (_lastResult.RecoveredErrors != null)
+                        {
+                            for (ParseError err : _lastResult.RecoveredErrors)
+                            {
+                                ParseError shiftedError = new ParseError();
+                                shiftedError.Message = err.Message;
+                                shiftedError.Offset = err.Offset + delta;
+                                finalErrors.add(shiftedError);
+                            }
+                        }
+                        finalResult.RecoveredErrors = finalErrors;
+
+                        _lastText = newText;
+                        _lastResult = finalResult;
+                        _failedParseEnd = -1;
+                        LastParseConverged = true;
+                        if (Mode == IncrementalMode.Convergence) ResetMemo();
+                        return finalResult;
+                    }
+                }
+            }
+            // --- CONVERGENCE CHECK END ---
+
+            // Run regular incremental parsing, the nodes didn't converge.
+            // The memo must be in current coordinates before a full parse writes into it.
+            CompactPendingMemoEdits();
+            ParserContext ctx = new ParserContext();
+            ctx.Options = Options;
+            ctx.CancellationToken = CancellationToken;
+            ParseResult nextRes = parser.Parse(newText, 0, _memo, ctx);
+            _lastText = newText;
+            _lastResult = nextRes;
+            // Remember where the parse stopped: an edit at or before this point
+            // drops the memo (see above), an edit after it keeps the prefix.
+            if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.getLength() || (nextRes.RecoveredErrors != null && nextRes.RecoveredErrors.size() > 0))
+            {
+                _failedParseEnd = nextRes != null ? nextRes.NewOffset : 0;
+            }
+            else
+            {
+                _failedParseEnd = -1;
+            }
+            if (Mode == IncrementalMode.Convergence) ResetMemo();
+            return _lastResult;
+        }
+        /// <summary>Consumes edits queued with ApplyEdit through the convergence
+        /// path, or re-parses the current document when nothing is queued.</summary>
+        public ParseResult Parse(IParserRunner parser)
+        {
+            if (_pendingEdits.size() > 0)
+            {
+                List<TextEdit> edits = _pendingEdits;
+                ITextDocument text = _pendingText;
+                _pendingEdits = new ArrayList<>();
+                _pendingText = null;
+                return Parse(parser, text, edits);
+            }
+            if (_lastText == null)
+            {
+                throw new IllegalStateException("No document has been parsed yet. Call Parse(parser, document) first.");
+            }
+            // A re-parse reads the memo from offset 0: it must be current.
+            CompactPendingMemoEdits();
+            ParserContext ctx = new ParserContext();
+            ctx.Options = Options;
+            ctx.CancellationToken = CancellationToken;
+            ParseResult nextRes = parser.Parse(_lastText, 0, _memo, ctx);
+            _lastResult = nextRes;
+            return _lastResult;
+        }
+        /// <summary>Deepest tree node that fully contains the changed span and maps
+        /// to an element. Mirrors the TS findTreeCandidate: walk down by the edit
+        /// start, then return the deepest non-zero-width ancestor containing the
+        /// whole span. GreenNode.RuleId is not identity (the node cache omits it),
+        /// so the element is resolved through the node type instead.</summary>
+        private static boolean FindTreeCandidate(IParserRunner parser, GreenNode root, int editStart, int editEnd, IntRef elementId, IntRef start, IntRef end)
+        {
+            elementId.value = -1;
+            start.value = 0;
+            end.value = 0;
+            List<Map.Entry<GreenNode, Integer>> path = new ArrayList<>();
+            GreenNode current = root;
+            int currentOffset = 0;
+
+            while (current != null && editStart >= currentOffset && editStart <= currentOffset + current.Width)
+            {
+                path.add(new AbstractMap.SimpleEntry<>(current, currentOffset));
+                GreenNode next = null;
+                int nextOffset = currentOffset;
+                if (current.Value instanceof List<?> children)
+                {
+                    int childOffset = currentOffset;
+                    for (Object childObj : children)
+                    {
+                        GreenNode child = (GreenNode) childObj;
+                        if (child == null) continue;
+                        if (editStart >= childOffset && editStart <= childOffset + child.Width)
+                        {
+                            next = child;
+                            nextOffset = childOffset;
+                            break;
+                        }
+                        childOffset += child.Width;
+                    }
+                }
+                else if (current.Value instanceof GreenNode childNode)
+                {
+                    next = childNode;
+                }
+                current = next;
+                currentOffset = nextOffset;
+            }
+
+            for (int i = path.size() - 1; i >= 0; i--)
+            {
+                GreenNode node = path.get(i).getKey();
+                int nodeStart = path.get(i).getValue();
+                // Zero-width nodes are ambiguous replacement targets.
+                if (node.Width <= 0) continue;
+                // The node must fully contain the changed span, or the untouched
+                // suffix would start inside changed text.
+                if (nodeStart > editStart || nodeStart + node.Width < editEnd) continue;
+                if (parser.TryGetElementRuleId(node.getTypeObject(), elementId))
+                {
+                    start.value = nodeStart;
+                    end.value = nodeStart + node.Width;
+                    return true;
+                }
+            }
+            return false;
+        }
+        private static GreenNode ReplaceInGreenTree(
+            GreenNode node,
+            int currentOffset,
+            int targetStart,
+            int targetWidth,
+            Object candidateType,
+            GreenNode replacement,
+            BoolRef matched,
+            IntRef widthDelta
+        )
+        {
+            if (node == null)
+            {
+                matched.value = false;
+                widthDelta.value = 0;
+                return null;
+            }
+            // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+            // structurally identical node created earlier; the node type is the stable identity.
+            boolean isMatch = currentOffset == targetStart &&
+                           node.Width == targetWidth &&
+                           candidateType != null &&
+                           node.getTypeObject() != null &&
+                           node.getTypeObject().equals(candidateType);
+
+            if (isMatch)
+            {
+                matched.value = true;
+                int replacementWidth = replacement != null ? replacement.Width : 0;
+                widthDelta.value = replacementWidth - node.Width;
+                return replacement;
+            }
+
+            if (targetStart >= currentOffset + node.Width || targetStart < currentOffset)
+            {
+                matched.value = false;
+                widthDelta.value = 0;
+                return node;
+            }
+
+            Object value = node.Value;
+            if (value instanceof List<?> list)
+            {
+                int childOffset = currentOffset;
+                List<GreenNode> newChildren = new ArrayList<>();
+                boolean matchedAny = false;
+                int accumulatedDelta = 0;
+
+                for (Object childObj : list)
+                {
+                    GreenNode childNode = (GreenNode) childObj;
+                    if (childNode != null)
+                    {
+                        BoolRef m = new BoolRef();
+                        IntRef d = new IntRef();
+                        GreenNode resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement, m, d);
+                        if (resNode != null)
+                        {
+                            newChildren.add(resNode);
+                        }
+                        if (m.value)
+                        {
+                            matchedAny = true;
+                            accumulatedDelta += d.value;
+                        }
+                        childOffset += childNode.Width;
+                    }
+                    else
+                    {
+                        newChildren.add(null);
+                    }
+                }
+
+                if (matchedAny)
+                {
+                    matched.value = true;
+                    widthDelta.value = accumulatedDelta;
+                    return node.CreateWith(node.Structure, newChildren, node.Width + accumulatedDelta);
+                }
+            }
+            else if (value instanceof GreenNode childNode)
+            {
+                BoolRef m = new BoolRef();
+                IntRef d = new IntRef();
+                GreenNode resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetWidth, candidateType, replacement, m, d);
+                if (m.value)
+                {
+                    matched.value = true;
+                    widthDelta.value = d.value;
+                    return resNode != null ? node.CreateWith(node.Structure, resNode, node.Width + d.value) : null;
+                }
+            }
+
+            matched.value = false;
+            widthDelta.value = 0;
+            return node;
+        }
+    }
+    public static class QueryCapture
+    {
+        public String Name;
+        public RedNode Node;
+    }
+    public static class QueryMatch
+    {
+        public int PatternIndex;
+        public List<QueryCapture> Captures = new ArrayList<>();
+        public RedNode Node;
+    }
+    public enum QueryPatternType
+    {
+        Node,
+        Literal,
+        Wildcard,
+        Alternation
+    }
+    public static class QueryPattern
+    {
+        public QueryPatternType Type;
+        public String NodeType;
+        public String LiteralValue;
+        public List<QueryPattern> Children = new ArrayList<>();
+        public List<QueryPattern> Alternatives = new ArrayList<>();
+        public String Capture;
+        public String Field;
+        public Character Quantifier; // '*', '+', '?'
+        public boolean IsDescendant;
+        public List<QueryPredicate> Predicates = new ArrayList<>();
+        private Field _fieldProperty;
+        private Class<?> _fieldPropertyType;
+        /// <summary>Reflection lookup for the field pattern, cached per node type.</summary>
+        public Field GetFieldProperty(Class<?> nodeType)
+        {
+            if (_fieldPropertyType == nodeType) return _fieldProperty;
+            String name = Field;
+            String capitalized = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+            try
+            {
+                _fieldProperty = nodeType.getField(name);
+            }
+            catch (NoSuchFieldException e)
+            {
+                try
+                {
+                    _fieldProperty = nodeType.getField(capitalized);
+                }
+                catch (NoSuchFieldException e2)
+                {
+                    _fieldProperty = null;
+                }
+            }
+            _fieldPropertyType = nodeType;
+            return _fieldProperty;
+        }
+    }
+    public enum QueryPredicateOperator
+    {
+        /// <summary>Unrecognized operator: matches everything (legacy behavior).</summary>
+        Unknown,
+        Eq,
+        NotEq,
+        Match
+    }
+    public static class QueryPredicate
+    {
+        public QueryPredicateOperator Operator;
+        public String Capture;
+        public String Value;
+        /// <summary>Compiled pattern for Match, created on first use.</summary>
+        private Pattern _compiled;
+        public Pattern getCompiledPattern()
+        {
+            if (_compiled == null) _compiled = Pattern.compile(Value);
+            return _compiled;
+        }
+    }
+    public static class RelativeQueryCapture
+    {
+        public String Name;
+        public List<Integer> NodePath;
+    }
+    public static class RelativeQueryMatch
+    {
+        public int PatternIndex;
+        public List<Integer> NodePath;
+        public List<RelativeQueryCapture> Captures;
+    }
+    public static class CSTQuery
+    {
+        /// <summary>Query text; also the cache key (with the token names).</summary>
+        public final String Source;
+        public HashMap<Integer, String> RuleTokenNames;
+        // ConditionalWeakTable -> WeakHashMap: entries are dropped when the key
+        // (a GreenNode, identity equality) is collected.
+        private static final Map<GreenNode, HashMap<String, List<RelativeQueryMatch>>> _greenQueryCache =
+            Collections.synchronizedMap(new WeakHashMap<>());
+        public List<QueryPattern> Patterns;
+
+        // C# optional parameter ruleTokenNames = null.
+        public CSTQuery(String queryStr)
+        {
+            this(queryStr, null);
+        }
+        public CSTQuery(String queryStr, HashMap<Integer, String> ruleTokenNames)
+        {
+            Source = queryStr;
+            Patterns = ParseQuery(queryStr);
+            RuleTokenNames = ruleTokenNames != null ? ruleTokenNames : new HashMap<>();
+        }
+        private String _cacheKey;
+        /// <summary>Keyed by text (not instance) so a fresh CSTQuery per render
+        /// still hits the cache, and by token names since they affect matching.</summary>
+        private String GetCacheKey()
+        {
+            if (_cacheKey != null) return _cacheKey;
+            StringBuilder sb = new StringBuilder(Source);
+            if (RuleTokenNames.size() > 0)
+            {
+                sb.append('\0');
+                List<Integer> keys = new ArrayList<>(RuleTokenNames.keySet());
+                Collections.sort(keys);
+                for (int key : keys)
+                {
+                    sb.append(key).append('=').append(RuleTokenNames.get(key)).append(';');
+                }
+            }
+            _cacheKey = sb.toString();
+            return _cacheKey;
+        }
+        private enum TokenType
+        {
+            LPAREN, RPAREN, LBRACKET, RBRACKET, STRING, IDENTIFIER, CAPTURE, FIELD, QUANTIFIER, WILDCARD, PREDICATE
+        }
+        private static final class QueryToken
+        {
+            public TokenType Type;
+            public String Value;
+            // Replaces the C# object initializer new QueryToken { Type = ..., Value = ... }.
+            public QueryToken(TokenType type, String value)
+            {
+                Type = type;
+                Value = value;
+            }
+        }
+        private static List<QueryToken> TokenizeQuery(String queryStr)
+        {
+            List<QueryToken> tokens = new ArrayList<>();
+            int i = 0;
+            while (i < queryStr.length())
+            {
+                if (Character.isWhitespace(queryStr.charAt(i)))
+                {
+                    i++;
+                    continue;
+                }
+                if (queryStr.charAt(i) == '(') { tokens.add(new QueryToken(TokenType.LPAREN, "(")); i++; continue; }
+                if (queryStr.charAt(i) == ')') { tokens.add(new QueryToken(TokenType.RPAREN, ")")); i++; continue; }
+                if (queryStr.charAt(i) == '[') { tokens.add(new QueryToken(TokenType.LBRACKET, "[")); i++; continue; }
+                if (queryStr.charAt(i) == ']') { tokens.add(new QueryToken(TokenType.RBRACKET, "]")); i++; continue; }
+                if (i + 1 < queryStr.length() && queryStr.substring(i, i + 2).equals(".."))
+                {
+                    tokens.add(new QueryToken(TokenType.IDENTIFIER, ".."));
+                    i += 2;
+                    continue;
+                }
+                if (queryStr.charAt(i) == '+' || queryStr.charAt(i) == '?')
+                {
+                    tokens.add(new QueryToken(TokenType.QUANTIFIER, String.valueOf(queryStr.charAt(i))));
+                    i++;
+                    continue;
+                }
+                if (queryStr.charAt(i) == '*')
+                {
+                    tokens.add(new QueryToken(TokenType.WILDCARD, "*"));
+                    i++;
+                    continue;
+                }
+                if (queryStr.charAt(i) == '"' || queryStr.charAt(i) == '\'')
+                {
+                    char quote = queryStr.charAt(i);
+                    i++;
+                    String val = "";
+                    while (i < queryStr.length() && queryStr.charAt(i) != quote)
+                    {
+                        if (queryStr.charAt(i) == '\\' && i + 1 < queryStr.length())
+                        {
+                            val += queryStr.charAt(i + 1);
+                            i += 2;
+                        }
+                        else
+                        {
+                            val += queryStr.charAt(i);
+                            i++;
+                        }
+                    }
+                    if (i < queryStr.length()) i++;
+                    tokens.add(new QueryToken(TokenType.STRING, val));
+                    continue;
+                }
+                if (queryStr.charAt(i) == '@')
+                {
+                    i++;
+                    String val = "";
+                    while (i < queryStr.length() && (Character.isLetterOrDigit(queryStr.charAt(i)) || queryStr.charAt(i) == '_' || queryStr.charAt(i) == '-'))
+                    {
+                        val += queryStr.charAt(i);
+                        i++;
+                    }
+                    tokens.add(new QueryToken(TokenType.CAPTURE, val));
+                    continue;
+                }
+                if (queryStr.charAt(i) == ';')
+                {
+                    while (i < queryStr.length() && queryStr.charAt(i) != '\n') i++;
+                    continue;
+                }
+                int start = i;
+                while (i < queryStr.length() && (Character.isLetterOrDigit(queryStr.charAt(i)) || queryStr.charAt(i) == '_' || queryStr.charAt(i) == '-' || queryStr.charAt(i) == '.' || queryStr.charAt(i) == '#'))
+                {
+                    i++;
+                }
+                if (i < queryStr.length() && queryStr.charAt(i) == '?')
+                {
+                    i++;
+                }
+                if (i < queryStr.length() && queryStr.charAt(i) == ':')
+                {
+                    tokens.add(new QueryToken(TokenType.FIELD, queryStr.substring(start, i)));
+                    i++;
+                    continue;
+                }
+                String chunk = queryStr.substring(start, i);
+                if (chunk.isEmpty())
+                {
+                    i++;
+                    continue;
+                }
+                if (chunk.equals("_"))
+                {
+                    tokens.add(new QueryToken(TokenType.WILDCARD, "_"));
+                }
+                else if (chunk.startsWith("#"))
+                {
+                    tokens.add(new QueryToken(TokenType.PREDICATE, chunk));
+                }
+                else
+                {
+                    tokens.add(new QueryToken(TokenType.IDENTIFIER, chunk));
+                }
+            }
+            return tokens;
+        }
+        private static QueryPattern ParsePattern(List<QueryToken> tokens, IntRef index)
+        {
+            if (index.value >= tokens.size()) return null;
+            QueryPattern pattern = null;
+            String field = null;
+            if (tokens.get(index.value).Type == TokenType.FIELD)
+            {
+                field = tokens.get(index.value).Value;
+                index.value++;
+            }
+            if (index.value >= tokens.size()) return null;
+            QueryToken token = tokens.get(index.value);
+            if (token.Type == TokenType.WILDCARD)
+            {
+                pattern = new QueryPattern();
+                pattern.Type = QueryPatternType.Wildcard;
+                index.value++;
+            }
+            else if (token.Type == TokenType.STRING)
+            {
+                pattern = new QueryPattern();
+                pattern.Type = QueryPatternType.Literal;
+                pattern.LiteralValue = token.Value;
+                index.value++;
+            }
+            else if (token.Type == TokenType.IDENTIFIER)
+            {
+                pattern = new QueryPattern();
+                pattern.Type = QueryPatternType.Node;
+                pattern.NodeType = token.Value;
+                index.value++;
+            }
+            else if (token.Type == TokenType.LBRACKET)
+            {
+                index.value++;
+                List<QueryPattern> alts = new ArrayList<>();
+                while (index.value < tokens.size() && tokens.get(index.value).Type != TokenType.RBRACKET)
+                {
+                    QueryPattern alt = ParsePattern(tokens, index);
+                    if (alt != null) alts.add(alt);
+                    else index.value++;
+                }
+                if (index.value < tokens.size()) index.value++;
+                pattern = new QueryPattern();
+                pattern.Type = QueryPatternType.Alternation;
+                pattern.Alternatives = alts;
+            }
+            else if (token.Type == TokenType.LPAREN)
+            {
+                index.value++;
+                if (index.value >= tokens.size()) return null;
+                QueryToken nextToken = tokens.get(index.value);
+                if (nextToken.Type == TokenType.IDENTIFIER || nextToken.Type == TokenType.WILDCARD)
+                {
+                    String nodeType = (nextToken.Value.equals("_") || nextToken.Value.equals("*")) ? null : nextToken.Value;
+                    QueryPatternType type = (nextToken.Value.equals("_") || nextToken.Value.equals("*")) ? QueryPatternType.Wildcard : QueryPatternType.Node;
+                    index.value++;
+                    List<QueryPattern> children = new ArrayList<>();
+                    List<QueryPredicate> predicates = new ArrayList<>();
+                    String innerCapture = null;
+                    boolean nextIsDescendant = false;
+                    while (index.value < tokens.size() && tokens.get(index.value).Type != TokenType.RPAREN)
+                    {
+                        if (tokens.get(index.value).Type == TokenType.LPAREN && index.value + 1 < tokens.size() && tokens.get(index.value + 1).Type == TokenType.PREDICATE)
+                        {
+                            index.value += 2;
+                            String op = tokens.get(index.value - 1).Value;
+                            String cap = "";
+                            String val = "";
+                            while (index.value < tokens.size() && tokens.get(index.value).Type != TokenType.RPAREN)
+                            {
+                                if (tokens.get(index.value).Type == TokenType.CAPTURE)
+                                {
+                                    cap = tokens.get(index.value).Value;
+                                    index.value++;
+                                }
+                                else if (tokens.get(index.value).Type == TokenType.STRING)
+                                {
+                                    val = tokens.get(index.value).Value;
+                                    index.value++;
+                                }
+                                else
+                                {
+                                    index.value++;
+                                }
+                            }
+                            if (index.value < tokens.size()) index.value++;
+                            QueryPredicate predicate = new QueryPredicate();
+                            predicate.Operator = ParsePredicateOperator(op);
+                            predicate.Capture = cap;
+                            predicate.Value = val;
+                            predicates.add(predicate);
+                        }
+                        else if (tokens.get(index.value).Type == TokenType.CAPTURE)
+                        {
+                            innerCapture = tokens.get(index.value).Value;
+                            index.value++;
+                        }
+                        else if (tokens.get(index.value).Type == TokenType.IDENTIFIER && tokens.get(index.value).Value.equals(".."))
+                        {
+                            nextIsDescendant = true;
+                            index.value++;
+                        }
+                        else
+                        {
+                            QueryPattern child = ParsePattern(tokens, index);
+                            if (child != null)
+                            {
+                                if (nextIsDescendant)
+                                {
+                                    child.IsDescendant = true;
+                                    nextIsDescendant = false;
+                                }
+                                children.add(child);
+                            }
+                            else
+                            {
+                                index.value++;
+                            }
+                        }
+                    }
+                    if (index.value < tokens.size()) index.value++;
+                    pattern = new QueryPattern();
+                    pattern.Type = type;
+                    pattern.NodeType = nodeType;
+                    pattern.Children = children;
+                    pattern.Predicates = predicates;
+                    if (innerCapture != null && !innerCapture.isEmpty()) pattern.Capture = innerCapture;
+                }
+                else
+                {
+                    pattern = ParsePattern(tokens, index);
+                    if (pattern != null)
+                    {
+                        while (index.value < tokens.size() && tokens.get(index.value).Type != TokenType.RPAREN)
+                        {
+                            if (tokens.get(index.value).Type == TokenType.LPAREN && index.value + 1 < tokens.size() && tokens.get(index.value + 1).Type == TokenType.PREDICATE)
+                            {
+                                index.value += 2;
+                                String op = tokens.get(index.value - 1).Value;
+                                String cap = "";
+                                String val = "";
+                                while (index.value < tokens.size() && tokens.get(index.value).Type != TokenType.RPAREN)
+                                {
+                                    if (tokens.get(index.value).Type == TokenType.CAPTURE)
+                                    {
+                                        cap = tokens.get(index.value).Value;
+                                        index.value++;
+                                    }
+                                    else if (tokens.get(index.value).Type == TokenType.STRING)
+                                    {
+                                        val = tokens.get(index.value).Value;
+                                        index.value++;
+                                    }
+                                    else
+                                    {
+                                        index.value++;
+                                    }
+                                }
+                                if (index.value < tokens.size()) index.value++;
+                                if (pattern.Predicates == null) pattern.Predicates = new ArrayList<>();
+                                QueryPredicate predicate = new QueryPredicate();
+                                predicate.Operator = ParsePredicateOperator(op);
+                                predicate.Capture = cap;
+                                predicate.Value = val;
+                                pattern.Predicates.add(predicate);
+                            }
+                            else
+                            {
+                                index.value++;
+                            }
+                        }
+                        if (index.value < tokens.size()) index.value++;
+                    }
+                }
+            }
+            else
+            {
+                index.value++;
+            }
+            if (pattern == null) return null;
+            if (field != null && !field.isEmpty()) pattern.Field = field;
+            while (index.value < tokens.size())
+            {
+                QueryToken postToken = tokens.get(index.value);
+                if (postToken.Type == TokenType.QUANTIFIER || (postToken.Type == TokenType.WILDCARD && postToken.Value.equals("*")))
+                {
+                    pattern.Quantifier = postToken.Value.charAt(0);
+                    index.value++;
+                }
+                else if (postToken.Type == TokenType.CAPTURE)
+                {
+                    pattern.Capture = postToken.Value;
+                    index.value++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return pattern;
+        }
+        public static List<QueryPattern> ParseQuery(String queryStr)
+        {
+            List<QueryToken> tokens = TokenizeQuery(queryStr);
+            List<QueryPattern> patterns = new ArrayList<>();
+            IntRef index = new IntRef(0);
+            while (index.value < tokens.size())
+            {
+                QueryPattern pat = ParsePattern(tokens, index);
+                if (pat != null) patterns.add(pat);
+                else index.value++;
+            }
+            return patterns;
+        }
+        private static List<Integer> GetPathFromRoot(RedNode node, RedNode root)
+        {
+            List<Integer> path = new ArrayList<>();
+            RedNode curr = node;
+            while (curr != root && curr.Parent != null)
+            {
+                int index = curr.Parent.getChildren().indexOf(curr);
+                if (index != -1)
+                {
+                    path.add(index);
+                }
+                else
+                {
+                    break;
+                }
+                curr = curr.Parent;
+            }
+            Collections.reverse(path);
+            return path;
+        }
+        private static RedNode ResolveNodePath(RedNode root, List<Integer> path)
+        {
+            RedNode current = root;
+            for (int idx : path)
+            {
+                List<RedNode> children = current.getChildren();
+                if (idx < children.size())
+                {
+                    current = children.get(idx);
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return current;
+        }
+        public List<RelativeQueryMatch> GetMatchesForNode(RedNode node)
+        {
+            if (node == null) return new ArrayList<>();
+            HashMap<String, List<RelativeQueryMatch>> cacheMap = _greenQueryCache.computeIfAbsent(node.Green, k -> new HashMap<>());
+            String cacheKey = GetCacheKey();
+            List<RelativeQueryMatch> cached = cacheMap.get(cacheKey);
+            if (cached != null)
+            {
+                return cached;
+            }
+            List<RelativeQueryMatch> localMatches = new ArrayList<>();
+            for (int i = 0; i < Patterns.size(); i++)
+            {
+                QueryPattern pat = Patterns.get(i);
+                List<QueryCapture> captures = new ArrayList<>();
+                if (ExecutePatternMatch(node, pat, captures, RuleTokenNames))
+                {
+                    List<RelativeQueryCapture> caps = new ArrayList<>();
+                    for (QueryCapture c : captures)
+                    {
+                        List<Integer> relPath = GetPathFromRoot(c.Node, node);
+                        RelativeQueryCapture relativeCapture = new RelativeQueryCapture();
+                        relativeCapture.Name = c.Name;
+                        relativeCapture.NodePath = relPath;
+                        caps.add(relativeCapture);
+                    }
+                    RelativeQueryMatch relativeMatch = new RelativeQueryMatch();
+                    relativeMatch.PatternIndex = i;
+                    relativeMatch.NodePath = new ArrayList<>();
+                    relativeMatch.Captures = caps;
+                    localMatches.add(relativeMatch);
+                }
+            }
+            List<RedNode> children = node.getChildren();
+            for (int idx = 0; idx < children.size(); idx++)
+            {
+                RedNode child = children.get(idx);
+                if (child != null)
+                {
+                    List<RelativeQueryMatch> childMatches = GetMatchesForNode(child);
+                    for (RelativeQueryMatch m : childMatches)
+                    {
+                        List<Integer> shiftedPath = new ArrayList<>();
+                        shiftedPath.add(idx);
+                        shiftedPath.addAll(m.NodePath);
+                        List<RelativeQueryCapture> shiftedCaps = new ArrayList<>();
+                        for (RelativeQueryCapture c : m.Captures)
+                        {
+                            List<Integer> shiftedCapPath = new ArrayList<>();
+                            shiftedCapPath.add(idx);
+                            shiftedCapPath.addAll(c.NodePath);
+                            RelativeQueryCapture shiftedCapture = new RelativeQueryCapture();
+                            shiftedCapture.Name = c.Name;
+                            shiftedCapture.NodePath = shiftedCapPath;
+                            shiftedCaps.add(shiftedCapture);
+                        }
+                        RelativeQueryMatch shiftedMatch = new RelativeQueryMatch();
+                        shiftedMatch.PatternIndex = m.PatternIndex;
+                        shiftedMatch.NodePath = shiftedPath;
+                        shiftedMatch.Captures = shiftedCaps;
+                        localMatches.add(shiftedMatch);
+                    }
+                }
+            }
+            cacheMap.put(cacheKey, localMatches);
+            return localMatches;
+        }
+        public List<QueryMatch> Run(RedNode ast)
+        {
+            if (ast == null) return new ArrayList<>();
+            List<RelativeQueryMatch> cached = GetMatchesForNode(ast);
+            List<QueryMatch> results = new ArrayList<>();
+            for (RelativeQueryMatch rel : cached)
+            {
+                RedNode matchNode = ResolveNodePath(ast, rel.NodePath);
+                List<QueryCapture> caps = new ArrayList<>();
+                for (RelativeQueryCapture cap : rel.Captures)
+                {
+                    QueryCapture queryCapture = new QueryCapture();
+                    queryCapture.Name = cap.Name;
+                    queryCapture.Node = ResolveNodePath(ast, cap.NodePath);
+                    caps.add(queryCapture);
+                }
+                QueryMatch queryMatch = new QueryMatch();
+                queryMatch.PatternIndex = rel.PatternIndex;
+                queryMatch.Node = matchNode;
+                queryMatch.Captures = caps;
+                results.add(queryMatch);
+            }
+            return results;
+        }
+        private static QueryPredicateOperator ParsePredicateOperator(String op)
+        {
+            switch (op)
+            {
+                case "#eq?": return QueryPredicateOperator.Eq;
+                case "#not-eq?": return QueryPredicateOperator.NotEq;
+                case "#match?": return QueryPredicateOperator.Match;
+                default: return QueryPredicateOperator.Unknown;
+            }
+        }
+
+        private static boolean EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures)
+        {
+            return EvaluatePredicates(pat, captures, 0);
+        }
+        // C# optional parameter startIndex = 0.
+        private static boolean EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures, int startIndex)
+        {
+            if (pat.Predicates == null || pat.Predicates.size() == 0) return true;
+            for (QueryPredicate pred : pat.Predicates)
+            {
+                // Iterating instead of Where(...).ToList(): no allocation per
+                // predicate, and only the captures added since the pattern began.
+                for (int i = startIndex; i < captures.size(); i++)
+                {
+                    QueryCapture cap = captures.get(i);
+                    if (!Objects.equals(cap.Name, pred.Capture)) continue;
+                    String val = GetNodeText(cap.Node);
+                    switch (pred.Operator)
+                    {
+                        case Eq:
+                            if (!Objects.equals(val, pred.Value)) return false;
+                            break;
+                        case NotEq:
+                            if (Objects.equals(val, pred.Value)) return false;
+                            break;
+                        case Match:
+                            Pattern r;
+                            try { r = pred.getCompiledPattern(); }
+                            catch (Exception e) { return false; }
+                            if (!r.matcher(val).find()) return false;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+            return true;
+        }
+        private static String GetNodeText(RedNode n)
+        {
+            if (n == null) return "";
+            return n.getValue();
+        }
+        public static class CandInfo
+        {
+            public RedNode Node;
+            public boolean IsDirect;
+        }
+        /// <summary>
+        /// Pre-order walk over structural nodes, materialized on demand. Matching
+        /// only needs candidates up to the position it is testing, so a failed
+        /// pattern at a shallow node no longer walks its whole subtree (the eager
+        /// version was O(subtree) per node and O(n^2) overall on typical queries).
+        /// </summary>
+        public static final class CandidateCursor
+        {
+            private static final class Frame
+            {
+                public List<RedNode> Nodes;
+                public int Index;
+                public boolean IsDirect;
+            }
+            private final List<CandInfo> _items = new ArrayList<>();
+            private final List<Frame> _stack = new ArrayList<>();
+            private boolean _exhausted;
+
+            public CandidateCursor(Iterable<RedNode> nodes)
+            {
+                List<RedNode> initial = new ArrayList<>();
+                for (RedNode node : nodes) initial.add(node);
+                Frame frame = new Frame();
+                frame.Nodes = initial;
+                frame.Index = 0;
+                frame.IsDirect = true;
+                _stack.add(frame);
+            }
+
+            /// <summary>Materialize up to index; false when the stream is shorter.</summary>
+            public boolean Ensure(int index)
+            {
+                while (_items.size() <= index && !_exhausted) Step();
+                return index < _items.size();
+            }
+
+            public CandInfo Get(int index) { return _items.get(index); }
+
+            private static boolean IsWrapper(RedNode n)
+            {
+                return n.Green.Structure == NodeStructure.ZeroOrMore || n.Green.Structure == NodeStructure.OneOrMore;
+            }
+
+            private void Step()
+            {
+                while (_stack.size() > 0)
+                {
+                    int top = _stack.size() - 1;
+                    Frame frame = _stack.get(top);
+                    if (frame.Index >= frame.Nodes.size())
+                    {
+                        _stack.remove(top);
+                        continue;
+                    }
+                    RedNode node = frame.Nodes.get(frame.Index++);
+                    // C# copies the struct back into the list; Java mutates the
+                    // object in place, so the write-back is not needed.
+                    if (node == null) continue;
+                    if (IsWrapper(node))
+                    {
+                        // Flatten wrappers in place instead of recursing into them.
+                        Frame wrapperFrame = new Frame();
+                        wrapperFrame.Nodes = node.getChildren();
+                        wrapperFrame.Index = 0;
+                        wrapperFrame.IsDirect = frame.IsDirect;
+                        _stack.add(wrapperFrame);
+                        continue;
+                    }
+                    CandInfo info = new CandInfo();
+                    info.Node = node;
+                    info.IsDirect = frame.IsDirect;
+                    _items.add(info);
+                    Frame childFrame = new Frame();
+                    childFrame.Nodes = node.getChildren();
+                    childFrame.Index = 0;
+                    childFrame.IsDirect = false;
+                    _stack.add(childFrame);
+                    return;
+                }
+                _exhausted = true;
+            }
+        }
+        public static List<CandInfo> GetPreOrderCandidates(List<RedNode> nodes)
+        {
+            CandidateCursor cursor = new CandidateCursor(nodes);
+            List<CandInfo> result = new ArrayList<>();
+            for (int i = 0; cursor.Ensure(i); i++)
+            {
+                result.add(cursor.Get(i));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Capture stack mutated in place: backtracking truncates it back to a
+        /// saved mark instead of copying the capture list for every candidate.
+        /// </summary>
+        private static final class CaptureStack
+        {
+            private final List<QueryCapture> _items = new ArrayList<>();
+            public int Mark() { return _items.size(); }
+            public void Push(QueryCapture capture) { _items.add(capture); }
+            public void Rollback(int mark)
+            {
+                if (_items.size() > mark) _items.subList(mark, _items.size()).clear();
+            }
+            public List<QueryCapture> Since(int mark) { return new ArrayList<>(_items.subList(mark, _items.size())); }
+            public List<QueryCapture> Snapshot() { return new ArrayList<>(_items); }
+        }
+
+        // Normalizing names allocates, and the same handful of names is checked
+        // against every node, so results are memoized.
+        private static final ConcurrentHashMap<String, String> _normalizedNameCache = new ConcurrentHashMap<>();
+        public static String NormalizeQueryName(String name)
+        {
+            if (name == null) return null;
+            return _normalizedNameCache.computeIfAbsent(name, n -> n.toLowerCase(Locale.ROOT).replace("_", ""));
+        }
+        private static boolean MatchChildren(
+            RedNode parent,
+            CandidateCursor candidates,
+            List<QueryPattern> childPatterns,
+            int childIdx,
+            int nodeIdx,
+            CaptureStack captures,
+            HashMap<Integer, String> ruleTokenNames)
+        {
+            return MatchChildren(parent, candidates, childPatterns, childIdx, nodeIdx, captures, ruleTokenNames, false);
+        }
+        // C# optional parameter repeating = false.
+        private static boolean MatchChildren(
+            RedNode parent,
+            CandidateCursor candidates,
+            List<QueryPattern> childPatterns,
+            int childIdx,
+            int nodeIdx,
+            CaptureStack captures,
+            HashMap<Integer, String> ruleTokenNames,
+            boolean repeating)
+        {
+            if (childIdx >= childPatterns.size())
+            {
+                return true;
+            }
+            QueryPattern pat = childPatterns.get(childIdx);
+            // Inside a repeat the pattern behaves like '*': zero or more.
+            Character q = repeating ? Character.valueOf('*') : pat.Quantifier;
+            boolean isDescendantPat = pat.IsDescendant;
+            if (pat.Field != null && !pat.Field.isEmpty())
+            {
+                Field prop = pat.GetFieldProperty(parent.getClass());
+                Object targetVal = null;
+                if (prop != null)
+                {
+                    try { targetVal = prop.get(parent); }
+                    catch (IllegalAccessException e) { targetVal = null; }
+                }
+                if (targetVal != null)
+                {
+                    List<RedNode> targetNodes = new ArrayList<>();
+                    if (targetVal instanceof RedNode an) targetNodes.add(an);
+                    else if (targetVal instanceof Iterable<?> en)
+                    {
+                        for (Object item : en)
+                        {
+                            if (item instanceof RedNode redItem) targetNodes.add(redItem);
+                        }
+                    }
+                    for (RedNode tn : targetNodes)
+                    {
+                        int mark = captures.Mark();
+                        if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                            MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames))
+                        {
+                            return true;
+                        }
+                        captures.Rollback(mark);
+                    }
+                }
+                // A '*' or '?' quantifier implies the field is optional.
+                if (q != null && (q == '*' || q == '?'))
+                {
+                    return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
+                }
+                return false;
+            }
+            for (int i = nodeIdx; candidates.Ensure(i); i++)
+            {
+                CandInfo cand = candidates.Get(i);
+                if (!isDescendantPat && !cand.IsDirect)
+                {
+                    continue;
+                }
+                int mark = captures.Mark();
+                if (MatchPattern(cand.Node, pat, captures, ruleTokenNames))
+                {
+                    if (q != null && (q == '*' || q == '+'))
+                    {
+                        // Greedily repeat, then fall through to the next
+                        // pattern once the repeat is exhausted.
+                        if (MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, true))
+                        {
+                            return true;
+                        }
+                    }
+                    else if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames))
+                    {
+                        return true;
+                    }
+                }
+                captures.Rollback(mark);
+            }
+            if (q != null && (q == '*' || q == '?'))
+            {
+                return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
+            }
+            return false;
+        }
+
+        /// <summary>Matches one pattern against one node. Atomic: on failure the
+        /// capture stack is rolled back to where it was before the call.</summary>
+        private static boolean MatchPattern(RedNode node, QueryPattern pat, CaptureStack stack, HashMap<Integer, String> ruleTokenNames)
+        {
+            int start = stack.Mark();
+            if (MatchPatternInner(node, pat, stack, ruleTokenNames)) return true;
+            stack.Rollback(start);
+            return false;
+        }
+
+        private static boolean MatchPatternInner(RedNode node, QueryPattern pat, CaptureStack stack, HashMap<Integer, String> ruleTokenNames)
+        {
+            if (node == null && pat.Type != QueryPatternType.Wildcard) return false;
+            int start = stack.Mark();
+            if (pat.Type == QueryPatternType.Wildcard)
+            {
+                if (pat.Capture != null && !pat.Capture.isEmpty())
+                {
+                    QueryCapture wildcardCapture = new QueryCapture();
+                    wildcardCapture.Name = pat.Capture;
+                    wildcardCapture.Node = node;
+                    stack.Push(wildcardCapture);
+                }
+                return EvaluatePredicates(pat, stack.Since(start));
+            }
+            if (node == null) return false;
+            if (pat.Type == QueryPatternType.Literal)
+            {
+                String textVal = node.getValue();
+                if (textVal.equals(pat.LiteralValue))
+                {
+                    if (pat.Capture != null && !pat.Capture.isEmpty())
+                    {
+                        QueryCapture literalCapture = new QueryCapture();
+                        literalCapture.Name = pat.Capture;
+                        literalCapture.Node = node;
+                        stack.Push(literalCapture);
+                    }
+                    return EvaluatePredicates(pat, stack.Since(start));
+                }
+                return false;
+            }
+            if (pat.Type == QueryPatternType.Alternation)
+            {
+                for (QueryPattern alt : pat.Alternatives)
+                {
+                    if (MatchPattern(node, alt, stack, ruleTokenNames))
+                    {
+                        if (pat.Capture != null && !pat.Capture.isEmpty())
+                        {
+                            QueryCapture alternationCapture = new QueryCapture();
+                            alternationCapture.Name = pat.Capture;
+                            alternationCapture.Node = node;
+                            stack.Push(alternationCapture);
+                        }
+                        return EvaluatePredicates(pat, stack.Since(start));
+                    }
+                }
+                return false;
+            }
+            if (pat.Type == QueryPatternType.Node)
+            {
+                if (pat.NodeType != null && !pat.NodeType.isEmpty() && !pat.NodeType.equals("_"))
+                {
+                    String target = NormalizeQueryName(pat.NodeType);
+                    String currentType = NormalizeQueryName(node.getClass().getSimpleName()).replace("node", "");
+                    String nodeTypeName = NormalizeQueryName(node.getTypeObject().toString());
+                    String ruleTokenName = null;
+                    if (ruleTokenNames != null)
+                    {
+                        String rName = ruleTokenNames.get(node.getRuleId());
+                        if (rName != null)
+                        {
+                            ruleTokenName = NormalizeQueryName(rName);
+                        }
+                    }
+                    if (!Objects.equals(currentType, target) && !Objects.equals(nodeTypeName, target) && !Objects.equals(ruleTokenName, target))
+                    {
+                        return false;
+                    }
+                }
+                if (pat.Children != null && pat.Children.size() > 0)
+                {
+                    CandidateCursor candidates = new CandidateCursor(node.getChildren());
+                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames))
+                    {
+                        return false;
+                    }
+                }
+                if (pat.Capture != null && !pat.Capture.isEmpty())
+                {
+                    QueryCapture nodeCapture = new QueryCapture();
+                    nodeCapture.Name = pat.Capture;
+                    nodeCapture.Node = node;
+                    stack.Push(nodeCapture);
+                }
+                return EvaluatePredicates(pat, stack.Since(start));
+            }
+            return false;
+        }
+
+        public static boolean ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures)
+        {
+            return ExecutePatternMatch(node, pat, captures, null);
+        }
+        // C# optional parameter ruleTokenNames = null.
+        public static boolean ExecutePatternMatch(RedNode node, QueryPattern pat, List<QueryCapture> captures, HashMap<Integer, String> ruleTokenNames)
+        {
+            CaptureStack stack = new CaptureStack();
+            if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
+            captures.addAll(stack.Snapshot());
+            return true;
+        }
+    }
+
+    public abstract static class RedNode
+    {
+        public GreenNode Green;
+        public RedNode Parent;
+        public int Offset;
+
+        public Object getTypeObject() { return Green.getTypeObject(); }
+        private Object _valueCache = null;
+
+        public RedNode(GreenNode green, RedNode parent, int offset)
+        {
+            Green = green;
+            Parent = parent;
+            Offset = offset;
+        }
+
+        public static RedNode CreateRedNode(GreenNode green, RedNode parent, int offset)
+        {
+            if (green == null) return null;
+            return green.CreateRedNode(parent, offset);
+        }
+
+        public int getRuleId() { return Green.RuleId; }
+        public int getStart() { return Offset; }
+        public int getEnd() { return Offset + Green.Width; }
+        public String getValue()
+        {
+            Object val = getChildrenValue();
+            if (val instanceof String s) return s;
+            return "";
+        }
+        // Shared: terminal nodes have no children, and traversal reads this
+        // property constantly. Do not mutate.
+        private static final List<RedNode> EmptyChildren = new ArrayList<>();
+        public List<RedNode> getChildren()
+        {
+            Object val = getChildrenValue();
+            if (val instanceof List<?> list)
+            {
+                @SuppressWarnings("unchecked")
+                List<RedNode> redChildren = (List<RedNode>) list;
+                return redChildren;
+            }
+            return EmptyChildren;
+        }
+        private Object getChildrenValue()
+        {
+            if (_valueCache != null) return _valueCache;
+            if (Green.Value instanceof String s)
+            {
+                _valueCache = s;
+                return _valueCache;
+            }
+            if (Green.Value instanceof Iterable<?> greenChildren)
+            {
+                int currentOffset = Offset;
+                List<RedNode> redChildren = new ArrayList<>();
+                for (Object childGreenObj : greenChildren)
+                {
+                    GreenNode childGreen = (GreenNode) childGreenObj;
+                    if (childGreen != null)
+                    {
+                        redChildren.add(CreateRedNode(childGreen, this, currentOffset));
+                        currentOffset += childGreen.Width;
+                    }
+                }
+                _valueCache = redChildren;
+                return _valueCache;
+            }
+            _valueCache = "";
+            return _valueCache;
+        }
+
+        // C# uses OfType<T>() with a reified T; Java erases T, so the caller
+        // passes the Class token instead.
+        public <T extends RedNode> T FindChild(Class<T> type)
+        {
+            for (RedNode child : getChildren())
+            {
+                if (type.isInstance(child)) return type.cast(child);
+            }
+            return null;
+        }
+        public <T extends RedNode> List<T> FindChildren(Class<T> type)
+        {
+            List<T> result = new ArrayList<>();
+            for (RedNode child : getChildren())
+            {
+                if (type.isInstance(child)) result.add(type.cast(child));
+            }
+            return result;
+        }
+        public RedNode ReplaceNode(RedNode oldNode, RedNode newNode)
+        {
+            if (oldNode == null) throw new NullPointerException("oldNode");
+            if (this == oldNode) return newNode;
+            List<RedNode> path = new ArrayList<>();
+            RedNode curr = oldNode;
+            while (curr != null && curr != this)
+            {
+                path.add(curr);
+                curr = curr.Parent;
+            }
+            if (curr != this)
+            {
+                return this;
+            }
+            GreenNode currentNewGreen = newNode != null ? newNode.Green : null;
+            for (int i = 0; i < path.size(); i++)
+            {
+                RedNode childNode = path.get(i);
+                RedNode ancestor = childNode.Parent;
+                if (ancestor == null) break;
+                if (ancestor.Green.Value instanceof List<?> greenList)
+                {
+                    int redIndex = ancestor.getChildren().indexOf(childNode);
+                    int greenIndex = -1;
+                    int nonNullCount = 0;
+                    for (int g = 0; g < greenList.size(); g++)
+                    {
+                        if (greenList.get(g) != null)
+                        {
+                            if (nonNullCount == redIndex)
+                            {
+                                greenIndex = g;
+                                break;
+                            }
+                            nonNullCount++;
+                        }
+                    }
+                    if (greenIndex != -1)
+                    {
+                        currentNewGreen = ancestor.Green.ReplaceChildAt(greenIndex, currentNewGreen);
+                    }
+                    else
+                    {
+                        currentNewGreen = ancestor.Green.ReplaceChild(childNode.Green, currentNewGreen);
+                    }
+                }
+                else
+                {
+                    currentNewGreen = ancestor.Green;
+                }
+            }
+            return CreateRedNode(currentNewGreen, null, 0);
+        }
+        // C# iterators (yield return) have no Java equivalent without a custom
+        // Iterator, so the traversal is materialized into a list instead.
+        public Iterable<RedNode> DescendantNodes()
+        {
+            List<RedNode> result = new ArrayList<>();
+            for (RedNode child : getChildren())
+            {
+                if (child != null)
+                {
+                    result.add(child);
+                    for (RedNode desc : child.DescendantNodes())
+                    {
+                        result.add(desc);
+                    }
+                }
+            }
+            return result;
+        }
+        public Iterable<RedNode> DescendantNodesAndSelf()
+        {
+            List<RedNode> result = new ArrayList<>();
+            result.add(this);
+            for (RedNode desc : DescendantNodes())
+            {
+                result.add(desc);
+            }
+            return result;
+        }
+
+        public String AsText() { return Green.AsText(); }
+        public String AsLiteral() { return Green.AsLiteral(); }
+        public int AsInteger() { return Green.AsInteger(); }
+        public float AsFloat() { return Green.AsFloat(); }
+        public int AsByte() { return Green.AsByte(); }
+        public byte AsSByte() { return Green.AsSByte(); }
+        public short AsInt16() { return Green.AsInt16(); }
+        public int AsUInt16() { return Green.AsUInt16(); }
+        public int AsInt32() { return Green.AsInt32(); }
+        public long AsUInt32() { return Green.AsUInt32(); }
+        public long AsInt64() { return Green.AsInt64(); }
+        public long AsUInt64() { return Green.AsUInt64(); }
+        public float AsSingle() { return Green.AsSingle(); }
+        public double AsDouble() { return Green.AsDouble(); }
+        public boolean AsBoolean() { return Green.AsBoolean(); }
+    }
+}
