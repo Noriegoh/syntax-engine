@@ -1,0 +1,3583 @@
+// Package __PACKAGE_NAME__ is the Go port of the hand-written C# parser runtime
+// template (csharp-core.txt). The port keeps the C# types, members, order,
+// comments and control flow; this header lists the mechanical mappings.
+//
+// Porting conventions:
+//   - namespace __NAMESPACE_NAME__ becomes package __PACKAGE_NAME__.
+//   - Every class becomes a struct built by a New* constructor; C# class
+//     references become Go pointers. Abstract bases become embeddable structs.
+//   - C# relies on virtual dispatch through a base reference in GreenNode
+//     (TypeObject/CreateWith/CreateRedNode) and SpatialCSTIndex
+//     (Has/Get/TryGet). Go embedding does not dispatch dynamically, so those
+//     base structs carry function fields that concrete constructors wire; each
+//     virtual member keeps its C# name as a method that invokes the slot.
+//   - Properties become fields (plain data) or getter methods (computed values
+//     and interface members).
+//   - ref/out parameters become pointers; out-only results become named return
+//     values.
+//   - int? becomes *int; char? becomes rune with 0 meaning null.
+//   - List<T> becomes []T (*[]T when the callee appends to a caller's list),
+//     Dictionary<K,V> becomes map[K]V, HashSet<T> becomes map[T]struct{},
+//     KeyValuePair<K,V> becomes KeyValuePair[K,V], ReadOnlyMemory<char>
+//     becomes []rune.
+//   - char offsets count runes (Unicode code points) instead of UTF-16 code
+//     units; the two only differ for characters outside the BMP.
+//   - null strings become "" and null objects become nil pointers.
+//   - C# exceptions become Go panics carrying an error value (no signature
+//     here has an error channel). Cancellation panics with errParseCancelled
+//     and is recovered exactly where the C# catches OperationCanceledException,
+//     so the parse unwinds and the parser state is repaired the same way.
+//   - Overloads get distinct names and optional parameters become variadic
+//     parameters; every such site is documented where it occurs.
+//   - Nested types move to package scope (e.g. CSTQuery.QueryToken becomes
+//     queryToken) and attributes such as MethodImpl are dropped (they are
+//     compiler hints only).
+//   - Go methods cannot have type parameters, so RedNode.FindChild<T> and
+//     FindChildren<T> become package-level generic functions.
+package __PACKAGE_NAME__
+
+import (
+	"errors"
+	"fmt"
+	"iter"
+	"math"
+	"reflect"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	// __PROFILER_START__
+	"time"
+	// __PROFILER_END__
+	"unicode"
+)
+
+// KeyValuePair stands in for System.Collections.Generic.KeyValuePair, which
+// the C# runtime uses for trie literals and the candidate path.
+type KeyValuePair[K comparable, V any] struct {
+	Key   K
+	Value V
+}
+
+type ITextDocument interface {
+	// Length is the C# int Length { get; } property.
+	Length() int
+	// GetText returns a view of length chars starting at start
+	// (ReadOnlyMemory<char>).
+	GetText(start int, length int) []rune
+	// At is the C# indexer this[int index].
+	At(index int) rune
+	GetLineEnd(offset int) int
+	GetLineEnding(offset int) int
+}
+
+// KeywordTrieNode is a trie of lowercased literal prefixes for keyword
+// dispatch; leaves carry the alternative indices whose required prefix ends
+// there.
+type KeywordTrieNode struct {
+	Children     map[int]*KeywordTrieNode
+	Alternatives []int
+	// AlwaysMask: alternatives that must always be attempted (no literal
+	// start, regex-led, or nullable), as a bit mask.
+	AlwaysMask uint64
+	// HasWhitespaceLiteral: any literal starts with whitespace, so the
+	// post-whitespace probe is unsafe (the token could start inside the run).
+	HasWhitespaceLiteral bool
+}
+
+func NewKeywordTrieNode() *KeywordTrieNode {
+	return &KeywordTrieNode{
+		Children:     map[int]*KeywordTrieNode{},
+		Alternatives: []int{},
+	}
+}
+
+// BuildKeywordTrie is the static KeywordTrieNode.Build.
+func BuildKeywordTrie(literals []KeyValuePair[string, int], alwaysMask uint64, hasWhitespaceLiteral bool) *KeywordTrieNode {
+	root := NewKeywordTrieNode()
+	root.AlwaysMask = alwaysMask
+	root.HasWhitespaceLiteral = hasWhitespaceLiteral
+	for _, kv := range literals {
+		if kv.Key == "" {
+			continue
+		}
+		node := root
+		for _, ch := range kv.Key {
+			code := int(unicode.ToLower(ch))
+			child, ok := node.Children[code]
+			if !ok {
+				child = NewKeywordTrieNode()
+				node.Children[code] = child
+			}
+			node = child
+		}
+		if !slices.Contains(node.Alternatives, kv.Value) {
+			node.Alternatives = append(node.Alternatives, kv.Value)
+		}
+	}
+	return root
+}
+
+// ParserExtensions is the static class ParserExtensions: its members become
+// package-level functions.
+
+// CreateTerminalFunc is ParserExtensions.CreateTerminalFunc.
+type CreateTerminalFunc func(structure NodeStructure, value string, ruleId int, width int) *GreenNode
+
+// DfaMatcher is ParserExtensions.DfaMatcher; the C# out parameter matchValue
+// becomes an additional return value.
+type DfaMatcher func(text ITextDocument, offset int) (matchValue string, ok bool)
+
+// KeywordCandidates is ParserExtensions.KeywordCandidates: keyword dispatch, a
+// bit mask of alternatives whose literal prefix extends the text at the
+// offset. math.MaxUint64 means "attempt everything" (no trie, or nothing can
+// be ruled out).
+func KeywordCandidates(root *KeywordTrieNode, text ITextDocument, offset int, triviaCanMatch func(ITextDocument, int) bool) uint64 {
+	if root == nil {
+		return math.MaxUint64
+	}
+	from := offset
+	if triviaCanMatch != nil && triviaCanMatch(text, offset) {
+		// Trivia sits between the offset and the token: probe after the
+		// whitespace run, unless a whitespace-led literal exists or trivia
+		// could start there too.
+		if root.HasWhitespaceLiteral {
+			return math.MaxUint64
+		}
+		p := offset
+		for p < text.Length() && unicode.IsSpace(text.At(p)) {
+			p++
+		}
+		if p == offset || triviaCanMatch(text, p) {
+			return math.MaxUint64
+		}
+		from = p
+	}
+	mask := root.AlwaysMask
+	node := root
+	for i := from; i < text.Length() && node != nil; i++ {
+		child, ok := node.Children[int(unicode.ToLower(text.At(i)))]
+		if ok {
+			node = child
+		} else {
+			node = nil
+		}
+		if node != nil {
+			for _, alt := range node.Alternatives {
+				if alt < 64 {
+					mask |= 1 << uint(alt)
+				}
+			}
+		}
+	}
+	return mask
+}
+
+// MatchLiteral is ParserExtensions.MatchLiteral. The optional ignoreCase
+// parameter is variadic.
+func MatchLiteral(text ITextDocument, offset int, literal string, literalLength int, ignoreCase ...bool) bool {
+	if offset+literalLength > text.Length() {
+		return false
+	}
+	ic := len(ignoreCase) > 0 && ignoreCase[0]
+	return runesEqual(text.GetText(offset, literalLength), []rune(literal), ic)
+}
+
+// MatchCharacter is ParserExtensions.MatchCharacter. The optional ignoreCase
+// parameter is variadic.
+func MatchCharacter(text ITextDocument, offset int, literal rune, ignoreCase ...bool) bool {
+	if offset >= text.Length() {
+		return false
+	}
+	segment := text.GetText(offset, 1)
+	if len(ignoreCase) > 0 && ignoreCase[0] {
+		return unicode.ToLower(segment[0]) == unicode.ToLower(literal)
+	}
+	return segment[0] == literal
+}
+
+// MatchRegex is ParserExtensions.MatchRegex; the C# out parameter
+// matchedValue becomes an additional return value.
+func MatchRegex(text ITextDocument, offset int, regex *regexp.Regexp) (matchedValue string, ok bool) {
+	if offset >= text.Length() {
+		return "", false
+	}
+	lineEndingLength := text.GetLineEnding(offset)
+	if lineEndingLength <= 0 {
+		return "", false
+	}
+	lineText := text.GetText(offset, lineEndingLength)
+	if len(lineText) <= 0 {
+		return "", false
+	}
+	slice := string(lineText)
+	match := regex.FindStringIndex(slice)
+	if match != nil && match[0] == 0 {
+		return slice[match[0]:match[1]], true
+	}
+	return "", false
+}
+
+// runesEqual compares two rune slices like MemoryExtensions.Equals with
+// StringComparison.Ordinal / OrdinalIgnoreCase. The ignore-case branch folds
+// with ToUpper because .NET's OrdinalIgnoreCase compares uppercased chars
+// (strings.EqualFold would fold more aggressively).
+func runesEqual(a []rune, b []rune, ignoreCase bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if ignoreCase {
+			if unicode.ToUpper(a[i]) != unicode.ToUpper(b[i]) {
+				return false
+			}
+		} else if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchAndAddCharacter is ParserExtensions.MatchAndAddCharacter. ref
+// parameters become pointers and the C# out ParseResult failRes is the second
+// named result.
+func MatchAndAddCharacter(
+	text ITextDocument,
+	parser IParserRunner,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	uniqueId int,
+	lit rune,
+	esc string,
+	ignoreCase bool,
+	currentOffset *int,
+	hasCommitted *bool,
+	localMaxOffset *int,
+	results *[]*GreenNode,
+	lastStructuralResultsCount int,
+	panicked *bool,
+	isRoot bool,
+	ctx *ParserContext,
+	expectedMsg string,
+) (ok bool, failRes *ParseResult) {
+	failRes = nil
+	if *panicked {
+		return true, nil
+	}
+
+	*localMaxOffset = max(*localMaxOffset, *currentOffset+1)
+	if MatchCharacter(text, *currentOffset, lit, ignoreCase) {
+		matchedText := esc
+		if ignoreCase {
+			matchedText = string(text.GetText(*currentOffset, 1))
+		}
+		*results = append(*results, createTerminal(NodeStructureLiteral, matchedText, ruleId, 1))
+		*currentOffset += 1
+		*hasCommitted = true
+		return true, nil
+	}
+	return TryRecover(text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx)
+}
+
+// MatchAndAddLiteral is ParserExtensions.MatchAndAddLiteral.
+func MatchAndAddLiteral(
+	text ITextDocument,
+	parser IParserRunner,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	uniqueId int,
+	lit string,
+	litLen int,
+	ignoreCase bool,
+	currentOffset *int,
+	hasCommitted *bool,
+	localMaxOffset *int,
+	results *[]*GreenNode,
+	lastStructuralResultsCount int,
+	panicked *bool,
+	isRoot bool,
+	ctx *ParserContext,
+	expectedMsg string,
+) (ok bool, failRes *ParseResult) {
+	failRes = nil
+	if *panicked {
+		return true, nil
+	}
+
+	*localMaxOffset = max(*localMaxOffset, *currentOffset+litLen)
+	if MatchLiteral(text, *currentOffset, lit, litLen, ignoreCase) {
+		matchedText := lit
+		if ignoreCase {
+			matchedText = string(text.GetText(*currentOffset, litLen))
+		}
+		*results = append(*results, createTerminal(NodeStructureLiteral, matchedText, ruleId, litLen))
+		*currentOffset += litLen
+		*hasCommitted = true
+		return true, nil
+	}
+	return TryRecover(text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx)
+}
+
+// MatchAndAddDfa is ParserExtensions.MatchAndAddDfa.
+func MatchAndAddDfa(
+	text ITextDocument,
+	parser IParserRunner,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	uniqueId int,
+	dfaId int,
+	structure NodeStructure,
+	matcher DfaMatcher,
+	currentOffset *int,
+	hasCommitted *bool,
+	localMaxOffset *int,
+	results *[]*GreenNode,
+	lastStructuralResultsCount int,
+	panicked *bool,
+	isRoot bool,
+	ctx *ParserContext,
+	expectedMsg string,
+) (ok bool, failRes *ParseResult) {
+	failRes = nil
+	if *panicked {
+		return true, nil
+	}
+
+	cacheKey := int64(*currentOffset)<<32 | int64(uint32(dfaId))
+	useDfaCache := ctx.Options.EnableDfaCache
+	var mval string
+	if v, cached := ctx.DfaCache[cacheKey]; useDfaCache && cached {
+		// cached
+		mval = v
+	} else if mv, matched := matcher(text, *currentOffset); matched {
+		mval = mv
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = mval
+		}
+	} else {
+		mval = ""
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = ""
+		}
+	}
+
+	if mval != "" {
+		length := len([]rune(mval))
+		*results = append(*results, createTerminal(structure, mval, ruleId, length))
+		*currentOffset += length
+		*hasCommitted = true
+		*localMaxOffset = max(*localMaxOffset, *currentOffset)
+		return true, nil
+	}
+	return TryRecover(text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx)
+}
+
+// MatchAndAddDfaStrict is ParserExtensions.MatchAndAddDfaStrict.
+func MatchAndAddDfaStrict(
+	text ITextDocument,
+	parser IParserRunner,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	uniqueId int,
+	dfaId int,
+	matcher DfaMatcher,
+	targetLiteral string,
+	ignoreCase bool,
+	currentOffset *int,
+	hasCommitted *bool,
+	localMaxOffset *int,
+	results *[]*GreenNode,
+	lastStructuralResultsCount int,
+	panicked *bool,
+	isRoot bool,
+	ctx *ParserContext,
+	expectedMsg string,
+) (ok bool, failRes *ParseResult) {
+	failRes = nil
+	if *panicked {
+		return true, nil
+	}
+
+	cacheKey := int64(*currentOffset)<<32 | int64(uint32(dfaId))
+	useDfaCache := ctx.Options.EnableDfaCache
+	var mval string
+	if v, cached := ctx.DfaCache[cacheKey]; useDfaCache && cached {
+		// cached
+		mval = v
+	} else if mv, matched := matcher(text, *currentOffset); matched {
+		mval = mv
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = mval
+		}
+	} else {
+		mval = ""
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = ""
+		}
+	}
+
+	if mval != "" {
+		if equalsString(mval, targetLiteral, ignoreCase) {
+			length := len([]rune(mval))
+			*results = append(*results, createTerminal(NodeStructureLiteral, mval, ruleId, length))
+			*currentOffset += length
+			*hasCommitted = true
+			*localMaxOffset = max(*localMaxOffset, *currentOffset)
+			return true, nil
+		}
+	}
+	return TryRecover(text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx)
+}
+
+// ParseAndAddElement is ParserExtensions.ParseAndAddElement.
+func ParseAndAddElement(
+	text ITextDocument,
+	parser IParserRunner,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	uniqueId int,
+	parseFunc func(text ITextDocument, offset int, memo *SpatialCSTIndex, ctx *ParserContext) *ParseResult,
+	memo *SpatialCSTIndex,
+	currentOffset *int,
+	hasCommitted *bool,
+	localMaxOffset *int,
+	results *[]*GreenNode,
+	lastStructuralResultsCount int,
+	panicked *bool,
+	isRoot bool,
+	ctx *ParserContext,
+	expectedMsg string,
+) (ok bool, failRes *ParseResult) {
+	failRes = nil
+	if *panicked {
+		return true, nil
+	}
+
+	res := parseFunc(text, *currentOffset, memo, ctx)
+	*localMaxOffset = max(*localMaxOffset, res.DependencyLimit)
+	if res.Success {
+		if res.Node != nil && (res.Node.Width > 0 || res.Node.Structure == NodeStructureEof) {
+			*results = append(*results, res.Node)
+		}
+		*currentOffset = res.NewOffset
+		*hasCommitted = true
+		return true, nil
+	}
+	recoverMsg := res.Error
+	if recoverMsg == "" {
+		recoverMsg = expectedMsg
+	}
+	return TryRecover(text, parser, createTerminal, *currentOffset, ruleId, uniqueId, recoverMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx)
+}
+
+// equalsString is the C# string.Equals(a, b, ignoreCase ? OrdinalIgnoreCase :
+// Ordinal) call used by the strict DFA matchers.
+func equalsString(a string, b string, ignoreCase bool) bool {
+	if !ignoreCase {
+		return a == b
+	}
+	return runesEqual([]rune(a), []rune(b), true)
+}
+
+// SpeculativeMatchCharacter is ParserExtensions.SpeculativeMatchCharacter;
+// the C# out parameters become additional return values.
+func SpeculativeMatchCharacter(
+	text ITextDocument,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	lit rune,
+	esc string,
+	ignoreCase bool,
+	currentOffset int,
+	localMaxOffset *int,
+	ctx *ParserContext,
+) (ok bool, parsedNode *GreenNode, newOffset int) {
+	*localMaxOffset = max(*localMaxOffset, currentOffset+1)
+	if MatchCharacter(text, currentOffset, lit, ignoreCase) {
+		matchedText := esc
+		if ignoreCase {
+			matchedText = string(text.GetText(currentOffset, 1))
+		}
+		return true, createTerminal(NodeStructureLiteral, matchedText, ruleId, 1), currentOffset + 1
+	}
+	return false, nil, currentOffset
+}
+
+// SpeculativeMatchLiteral is ParserExtensions.SpeculativeMatchLiteral.
+func SpeculativeMatchLiteral(
+	text ITextDocument,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	lit string,
+	litLen int,
+	ignoreCase bool,
+	currentOffset int,
+	localMaxOffset *int,
+	ctx *ParserContext,
+) (ok bool, parsedNode *GreenNode, newOffset int) {
+	*localMaxOffset = max(*localMaxOffset, currentOffset+litLen)
+	if MatchLiteral(text, currentOffset, lit, litLen, ignoreCase) {
+		matchedText := lit
+		if ignoreCase {
+			matchedText = string(text.GetText(currentOffset, litLen))
+		}
+		return true, createTerminal(NodeStructureLiteral, matchedText, ruleId, litLen), currentOffset + litLen
+	}
+	return false, nil, currentOffset
+}
+
+// SpeculativeMatchDfa is ParserExtensions.SpeculativeMatchDfa.
+func SpeculativeMatchDfa(
+	text ITextDocument,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	dfaId int,
+	matcher DfaMatcher,
+	currentOffset int,
+	localMaxOffset *int,
+	ctx *ParserContext,
+) (ok bool, parsedNode *GreenNode, newOffset int) {
+	cacheKey := int64(currentOffset)<<32 | int64(uint32(dfaId))
+	useDfaCache := ctx.Options.EnableDfaCache
+	var mval string
+	if v, cached := ctx.DfaCache[cacheKey]; useDfaCache && cached {
+		// cached
+		mval = v
+	} else if mv, matched := matcher(text, currentOffset); matched {
+		mval = mv
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = mval
+		}
+	} else {
+		mval = ""
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = ""
+		}
+	}
+
+	if mval != "" {
+		length := len([]rune(mval))
+		parsedNode = createTerminal(NodeStructureToken, mval, ruleId, length)
+		newOffset = currentOffset + length
+		*localMaxOffset = max(*localMaxOffset, newOffset)
+		return true, parsedNode, newOffset
+	}
+	*localMaxOffset = max(*localMaxOffset, currentOffset+1)
+	return false, nil, currentOffset
+}
+
+// SpeculativeMatchDfaStrict is ParserExtensions.SpeculativeMatchDfaStrict.
+func SpeculativeMatchDfaStrict(
+	text ITextDocument,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	dfaId int,
+	matcher DfaMatcher,
+	targetLiteral string,
+	ignoreCase bool,
+	currentOffset int,
+	localMaxOffset *int,
+	ctx *ParserContext,
+) (ok bool, parsedNode *GreenNode, newOffset int) {
+	cacheKey := int64(currentOffset)<<32 | int64(uint32(dfaId))
+	useDfaCache := ctx.Options.EnableDfaCache
+	var mval string
+	if v, cached := ctx.DfaCache[cacheKey]; useDfaCache && cached {
+		// cached
+		mval = v
+	} else if mv, matched := matcher(text, currentOffset); matched {
+		mval = mv
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = mval
+		}
+	} else {
+		mval = ""
+		if useDfaCache {
+			ctx.DfaCache[cacheKey] = ""
+		}
+	}
+
+	if mval != "" {
+		if equalsString(mval, targetLiteral, ignoreCase) {
+			length := len([]rune(mval))
+			parsedNode = createTerminal(NodeStructureLiteral, mval, ruleId, length)
+			newOffset = currentOffset + length
+			*localMaxOffset = max(*localMaxOffset, newOffset)
+			return true, parsedNode, newOffset
+		}
+	}
+	*localMaxOffset = max(*localMaxOffset, currentOffset+1)
+	return false, nil, currentOffset
+}
+
+// SpeculativeParseElement is ParserExtensions.SpeculativeParseElement.
+func SpeculativeParseElement(
+	text ITextDocument,
+	createTerminal CreateTerminalFunc,
+	ruleId int,
+	parseFunc func(text ITextDocument, offset int, memo *SpatialCSTIndex, ctx *ParserContext) *ParseResult,
+	memo *SpatialCSTIndex,
+	currentOffset int,
+	localMaxOffset *int,
+	ctx *ParserContext,
+) (ok bool, parsedNode *GreenNode, newOffset int) {
+	res := parseFunc(text, currentOffset, memo, ctx)
+	*localMaxOffset = max(*localMaxOffset, res.DependencyLimit)
+	if res.Success {
+		return true, res.Node, res.NewOffset
+	}
+	return false, nil, currentOffset
+}
+
+// TryRecover is ParserExtensions.TryRecover. The Lists mutated by the callee
+// are passed as pointers, ref parameters become pointers and the C# out
+// ParseResult failResult is the second named result.
+func TryRecover(
+	text ITextDocument,
+	parser IParserRunner,
+	createTerminal CreateTerminalFunc,
+	failStartOffset int,
+	ruleId int,
+	uniqueId int,
+	errorMsg string,
+	localMaxOffset *int,
+	results *[]*GreenNode,
+	truncateResultsCount int,
+	currentOffsetRef *int,
+	panicked *bool,
+	hasCommitted bool,
+	ctx *ParserContext,
+) (recovered bool, failResult *ParseResult) {
+	failResult = nil
+	if ctx != nil && (ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery) {
+		failResult = &ParseResult{
+			Success:         false,
+			Error:           errorMsg,
+			NewOffset:       failStartOffset,
+			DependencyLimit: *localMaxOffset,
+			RuleId:          ruleId,
+		}
+		return false, failResult
+	}
+
+	shouldRecover := hasCommitted || (ctx != nil && ctx.ForceRecover)
+
+	recoveredOffset := -1
+	recoveredRuleId := -1
+	// Sibling arrays never contain the rule itself, so no dedupe is needed
+	// for the initial fill; later stack-derived additions do overlap.
+	sibs := parser.RuleNextSiblings()[uniqueId]
+	candidateUniqueIds := make([]int, 0, len(sibs)+1)
+	candidateUniqueIds = append(candidateUniqueIds, uniqueId)
+	for _, sibId := range sibs {
+		candidateUniqueIds = append(candidateUniqueIds, sibId)
+	}
+	if shouldRecover && ctx != nil && ctx.ActiveRuleStack != nil {
+		for sIdx := len(ctx.ActiveRuleStack) - 1; sIdx >= 0; sIdx-- {
+			parentId := ctx.ActiveRuleStack[sIdx]
+			if _, isLoop := parser.RuleIsLoop()[parentId]; isLoop && !slices.Contains(candidateUniqueIds, parentId) {
+				candidateUniqueIds = append(candidateUniqueIds, parentId)
+			}
+			if parentSibs, ok := parser.RuleNextSiblings()[parentId]; ok && parentSibs != nil {
+				for _, sibId := range parentSibs {
+					if !slices.Contains(candidateUniqueIds, sibId) {
+						candidateUniqueIds = append(candidateUniqueIds, sibId)
+					}
+				}
+			}
+		}
+	}
+
+	// Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+	candidateRuleIds := make([]int, 0, len(candidateUniqueIds))
+	for _, uid := range candidateUniqueIds {
+		mappedId := uid
+		if mapped, ok := parser.RuleIdMapping()[uid]; ok {
+			mappedId = mapped
+		}
+		candidateRuleIds = append(candidateRuleIds, mappedId)
+	}
+
+	if shouldRecover && len(candidateRuleIds) > 0 {
+		recoveryMemo := NewSpatialCSTIndex()
+		candidateCtx := NewParserContext()
+		if ctx != nil {
+			candidateCtx.Options = ctx.Options
+			candidateCtx.CancellationToken = ctx.CancellationToken
+		}
+		if ctx != nil && ctx.ActiveRuleStack != nil {
+			candidateCtx.ActiveRuleStack = slices.Clone(ctx.ActiveRuleStack)
+		}
+		candidateCtx.IsRecoveringSkip = true
+
+		maxScanDep := failStartOffset
+		for i := failStartOffset; i <= text.Length(); i++ {
+			for _, candId := range candidateRuleIds {
+				res := parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx)
+				if res != nil && res.DependencyLimit > maxScanDep {
+					maxScanDep = res.DependencyLimit
+				}
+				if res != nil && res.Success && res.Error == "" && (res.NewOffset > i || i == text.Length()) {
+					recoveredOffset = i
+					recoveredRuleId = candId
+					break
+				}
+			}
+			if recoveredOffset != -1 {
+				break
+			}
+		}
+		if recoveredOffset != -1 {
+			*localMaxOffset = max(*localMaxOffset, maxScanDep)
+		} else {
+			*localMaxOffset = max(*localMaxOffset, text.Length())
+		}
+	}
+
+	if recoveredOffset != -1 {
+		length := recoveredOffset - failStartOffset
+
+		// Refine only from the failed rule and its statically known next siblings.
+		// Accumulated expected-path state depends on exploration history, which
+		// would make the message differ between parses of the same text.
+		msgSibs := parser.RuleNextSiblings()[uniqueId]
+		msgRuleIds := make([]int, 0, len(msgSibs)+1)
+		msgRuleIds = append(msgRuleIds, uniqueId)
+		msgRuleIds = append(msgRuleIds, msgSibs...)
+		msgDescriptions := make([]string, 0, len(msgRuleIds))
+		for _, uid := range msgRuleIds {
+			if templates, ok := parser.RuleExpectations()[uid]; ok && templates != nil {
+				for _, t := range templates {
+					if t.Description != "" && !slices.Contains(msgDescriptions, t.Description) {
+						msgDescriptions = append(msgDescriptions, t.Description)
+					}
+				}
+			}
+		}
+
+		elementName := "parser"
+		if ownTemplates, ok := parser.RuleExpectations()[uniqueId]; ok && ownTemplates != nil && len(ownTemplates) > 0 && ownTemplates[0].ElementName != "" {
+			elementName = ownTemplates[0].ElementName
+		}
+
+		var unexpected string
+		var messageDependencyEnd int
+		if recoveredOffset > failStartOffset {
+			unexpected = strings.TrimSpace(string(text.GetText(failStartOffset, length)))
+			messageDependencyEnd = recoveredOffset
+		} else {
+			// Look ahead only as far as the next token instead of materializing
+			// the whole remaining document.
+			scan := failStartOffset
+			for scan < text.Length() && unicode.IsSpace(text.At(scan)) {
+				scan++
+			}
+			tokenStart := scan
+			for scan < text.Length() && !unicode.IsSpace(text.At(scan)) {
+				scan++
+			}
+			if scan > tokenStart {
+				unexpected = string(text.GetText(tokenStart, scan-tokenStart))
+			} else {
+				unexpected = "EOF"
+			}
+			messageDependencyEnd = scan
+		}
+		// The message embeds this text, so the cached result must declare the
+		// dependency: an edit inside the quoted snippet would otherwise leave a
+		// stale message in a memoized error.
+		*localMaxOffset = max(*localMaxOffset, messageDependencyEnd)
+
+		refinedErrorMsg := errorMsg
+		if len(msgDescriptions) > 1 {
+			refinedErrorMsg = fmt.Sprintf("Expected one of: %s, got '%s'", strings.Join(msgDescriptions, ", "), unexpected)
+		} else if len(msgDescriptions) == 1 {
+			expectedDesc := msgDescriptions[0]
+			prefix := "Expected "
+			if strings.HasPrefix(strings.ToLower(expectedDesc), "expected") {
+				prefix = ""
+			}
+			refinedErrorMsg = fmt.Sprintf("%s%s, got '%s'", prefix, expectedDesc, unexpected)
+		}
+
+		// No absolute offsets in the node text: shared nodes are shifted on later
+		// edits but their embedded message cannot be, so offsets would go stale.
+		// The error node's position/width and the ParseError fields encode them.
+		msg := fmt.Sprintf("Syntax Error in %s: %s", elementName, refinedErrorMsg)
+		if ctx != nil {
+			// Payload only: build it lazily so failed recovery scans pay nothing.
+			var expectedRules []ExpectedRule
+			if ctx.Options.PopulateExpectedRules {
+				expectedRules = []ExpectedRule{}
+				expectedSeen := []string{}
+				for _, uid := range candidateUniqueIds {
+					if templates, ok := parser.RuleExpectations()[uid]; ok && templates != nil {
+						for _, t := range templates {
+							key := fmt.Sprintf("%d|%s|%s", t.RuleId, t.Description, t.ElementName)
+							if !slices.Contains(expectedSeen, key) {
+								expectedSeen = append(expectedSeen, key)
+								expectedRules = append(expectedRules, ExpectedRule{RuleId: t.RuleId, Description: t.Description, ElementName: t.ElementName})
+							}
+						}
+					}
+				}
+			}
+			recoveredOffsetCopy := recoveredOffset
+			ctx.RecoveredErrors = append(ctx.RecoveredErrors, &ParseError{Message: msg, Offset: failStartOffset, RecoveredOffset: &recoveredOffsetCopy, ExpectedRules: expectedRules})
+		}
+		errNode := createTerminal(NodeStructureErrorNode, msg, 0, recoveredOffset-failStartOffset)
+		*results = append(*results, errNode)
+
+		if recoveredRuleId == ruleId {
+			res := parser.ParseRule(ruleId, text, recoveredOffset, NewSpatialCSTIndex(), ctx)
+			if res != nil && res.Node != nil {
+				*results = append(*results, res.Node)
+			}
+			if res != nil {
+				*currentOffsetRef = res.NewOffset
+			} else {
+				*currentOffsetRef = recoveredOffset
+			}
+			*panicked = false
+			return true, nil
+		}
+
+		*currentOffsetRef = recoveredOffset
+		// Continue with the remaining rules of the element at the recovered
+		// offset instead of skipping them. The rule sequence is finite, so
+		// this always terminates.
+		*panicked = false
+		return true, nil
+	}
+
+	failResult = &ParseResult{
+		Success:         false,
+		Error:           errorMsg,
+		NewOffset:       failStartOffset,
+		DependencyLimit: *localMaxOffset,
+		RuleId:          ruleId,
+	}
+	return false, failResult
+}
+
+// StringTextDocument is the ITextDocument over a string. length is measured
+// in runes so it matches the rune-based offsets of this port.
+type StringTextDocument struct {
+	text   string
+	memory []rune
+}
+
+func NewStringTextDocument(text string) *StringTextDocument {
+	// The C# stores text ?? string.Empty; Go strings are never null.
+	d := &StringTextDocument{text: text}
+	d.memory = []rune(text)
+	return d
+}
+
+// FindDiff ports the StringTextDocument.FindDiff(ITextDocument, ITextDocument)
+// overload.
+func FindDiff(oldText ITextDocument, newText ITextDocument) (editOffset int, removedLength int, insertedLength int) {
+	var oldRunes []rune
+	if oldStr, ok := oldText.(*StringTextDocument); ok {
+		oldRunes = oldStr.memory
+	} else {
+		oldRunes = oldText.GetText(0, oldText.Length())
+	}
+	var newRunes []rune
+	if newStr, ok := newText.(*StringTextDocument); ok {
+		newRunes = newStr.memory
+	} else {
+		newRunes = newText.GetText(0, newText.Length())
+	}
+	return FindDiffRunes(oldRunes, newRunes)
+}
+
+// FindDiffRunes ports the StringTextDocument.FindDiff(ReadOnlyMemory<char>,
+// ReadOnlyMemory<char>) overload; Go has no overloads, so the two get
+// distinct names.
+func FindDiffRunes(oldStr []rune, newStr []rune) (editOffset int, removedLength int, insertedLength int) {
+	prefix := 0
+	for prefix < len(oldStr) && prefix < len(newStr) && oldStr[prefix] == newStr[prefix] {
+		prefix++
+	}
+	oldLen := len(oldStr) - prefix
+	newLen := len(newStr) - prefix
+	suffix := 0
+	for suffix < oldLen && suffix < newLen && oldStr[len(oldStr)-1-suffix] == newStr[len(newStr)-1-suffix] {
+		suffix++
+	}
+	removedLength = oldLen - suffix
+	insertedLength = newLen - suffix
+	return prefix, removedLength, insertedLength
+}
+
+func (d *StringTextDocument) Length() int { return len(d.memory) }
+
+func (d *StringTextDocument) GetText(start int, length int) []rune {
+	return d.memory[start : start+length]
+}
+
+func (d *StringTextDocument) At(index int) rune { return d.memory[index] }
+
+func (d *StringTextDocument) GetLineEnd(offset int) int {
+	if offset < 0 {
+		return 0
+	}
+	if offset >= len(d.memory) {
+		return len(d.memory)
+	}
+	for i := offset; i < len(d.memory); i++ {
+		c := d.memory[i]
+		if c == '\r' || c == '\n' {
+			return i
+		}
+	}
+	return len(d.memory)
+}
+
+func (d *StringTextDocument) GetLineEnding(offset int) int {
+	if offset < 0 || offset >= len(d.memory) {
+		return 0
+	}
+	end := d.GetLineEnd(offset)
+	return end - offset
+}
+
+// String is the C# override of ToString.
+func (d *StringTextDocument) String() string { return d.text }
+
+// ExpectedRule is one expected-rule entry: both the static table data and the
+// per-error payload.
+type ExpectedRule struct {
+	RuleId      int
+	Description string
+	ElementName string
+}
+
+type ParseError struct {
+	Message         string
+	Offset          int
+	RecoveredOffset *int
+	ExpectedRules   []ExpectedRule
+}
+
+type ParseResult struct {
+	Success   bool
+	Node      *GreenNode
+	NewOffset int
+	Error     string
+	RuleId    int
+	// Null when the element parse produced no recovered errors: this is
+	// created for every element parse, so an eager empty list is pure garbage.
+	RecoveredErrors []*ParseError
+	DependencyLimit int
+	redNodeCache    *RedNode
+}
+
+// Root is the C# ParseResult.Root property; the red tree is cached on the
+// result.
+func (r *ParseResult) Root() *RedNode {
+	if r.redNodeCache != nil {
+		return r.redNodeCache
+	}
+	if r.Node == nil {
+		return nil
+	}
+	r.redNodeCache = CreateRedNode(r.Node, nil, 0)
+	return r.redNodeCache
+}
+
+type NodeStructure int
+
+const (
+	NodeStructureLiteral NodeStructure = iota
+	NodeStructureToken
+	NodeStructureEof
+	NodeStructureErrorNode
+	NodeStructureZeroOrMore
+	NodeStructureOneOrMore
+	NodeStructureNode
+)
+
+// GreenNode is the abstract green node base. Fields are the C# properties;
+// the abstract members are dispatch slots because Go embedding does not
+// dispatch dynamically through a base reference.
+type GreenNode struct {
+	Id        int
+	Structure NodeStructure
+	// Value is a string or []*GreenNode (C#: object Value).
+	Value  any
+	RuleId int
+	Width  int
+
+	// Wired by each concrete node constructor. TypeObject returns the
+	// generated node type, CreateWith builds a same-kind node and
+	// CreateRedNode builds the red counterpart.
+	typeObject    func() any
+	createWith    func(structure NodeStructure, value any, width int) *GreenNode
+	createRedNode func(parent *RedNode, offset int) *RedNode
+}
+
+var nextGreenNodeId int32
+
+func NewGreenNode(value any, ruleId int, width int, structure NodeStructure) GreenNode {
+	return GreenNode{
+		Id:        int(atomic.AddInt32(&nextGreenNodeId, 1)),
+		Value:     value,
+		RuleId:    ruleId,
+		Width:     width,
+		Structure: structure,
+	}
+}
+
+// TypeObject is the C# abstract object TypeObject { get; }.
+func (n *GreenNode) TypeObject() any { return n.typeObject() }
+
+// CreateWith is the C# abstract GreenNode CreateWith(...).
+func (n *GreenNode) CreateWith(structure NodeStructure, value any, width int) *GreenNode {
+	return n.createWith(structure, value, width)
+}
+
+// CreateRedNode is the C# abstract RedNode CreateRedNode(...).
+func (n *GreenNode) CreateRedNode(parent *RedNode, offset int) *RedNode {
+	return n.createRedNode(parent, offset)
+}
+
+func (n *GreenNode) ReplaceChild(oldChild *GreenNode, newChild *GreenNode) *GreenNode {
+	if list, ok := n.Value.([]*GreenNode); ok {
+		newList := make([]*GreenNode, 0, len(list))
+		wDiff := 0
+		found := false
+		for _, child := range list {
+			if !found && child == oldChild {
+				if newChild != nil {
+					newList = append(newList, newChild)
+				}
+				newWidth := 0
+				if newChild != nil {
+					newWidth = newChild.Width
+				}
+				oldWidth := 0
+				if oldChild != nil {
+					oldWidth = oldChild.Width
+				}
+				wDiff = newWidth - oldWidth
+				found = true
+			} else {
+				newList = append(newList, child)
+			}
+		}
+		if found {
+			return n.CreateWith(n.Structure, newList, n.Width+wDiff)
+		}
+	}
+	return n
+}
+
+func (n *GreenNode) ReplaceChildAt(index int, newChild *GreenNode) *GreenNode {
+	if list, ok := n.Value.([]*GreenNode); ok {
+		if index < 0 || index >= len(list) {
+			return n
+		}
+		newList := slices.Clone(list)
+		oldChild := newList[index]
+		newList[index] = newChild
+		newWidth := 0
+		if newChild != nil {
+			newWidth = newChild.Width
+		}
+		oldWidth := 0
+		if oldChild != nil {
+			oldWidth = oldChild.Width
+		}
+		return n.CreateWith(n.Structure, newList, n.Width+(newWidth-oldWidth))
+	}
+	return n
+}
+
+// EnsureTerminal panics with an error where the C# throws
+// InvalidOperationException.
+func (n *GreenNode) EnsureTerminal() string {
+	if str, ok := n.Value.(string); ok {
+		return str
+	}
+	panic(errors.New("This operation is only valid on a terminal token."))
+}
+
+func (n *GreenNode) AsText() string    { return n.EnsureTerminal() }
+func (n *GreenNode) AsLiteral() string { return n.EnsureTerminal() }
+
+// The As* parsers panic with the strconv error where the C# BCL parse throws.
+
+func (n *GreenNode) AsInteger() int {
+	v, err := strconv.Atoi(n.EnsureTerminal())
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func (n *GreenNode) AsFloat() float32 {
+	v, err := strconv.ParseFloat(n.EnsureTerminal(), 32)
+	if err != nil {
+		panic(err)
+	}
+	return float32(v)
+}
+
+func (n *GreenNode) AsByte() byte {
+	v, err := strconv.ParseUint(n.EnsureTerminal(), 10, 8)
+	if err != nil {
+		panic(err)
+	}
+	return byte(v)
+}
+
+func (n *GreenNode) AsSByte() int8 {
+	v, err := strconv.ParseInt(n.EnsureTerminal(), 10, 8)
+	if err != nil {
+		panic(err)
+	}
+	return int8(v)
+}
+
+func (n *GreenNode) AsInt16() int16 {
+	v, err := strconv.ParseInt(n.EnsureTerminal(), 10, 16)
+	if err != nil {
+		panic(err)
+	}
+	return int16(v)
+}
+
+func (n *GreenNode) AsUInt16() uint16 {
+	v, err := strconv.ParseUint(n.EnsureTerminal(), 10, 16)
+	if err != nil {
+		panic(err)
+	}
+	return uint16(v)
+}
+
+func (n *GreenNode) AsInt32() int {
+	v, err := strconv.ParseInt(n.EnsureTerminal(), 10, 32)
+	if err != nil {
+		panic(err)
+	}
+	return int(v)
+}
+
+func (n *GreenNode) AsUInt32() uint32 {
+	v, err := strconv.ParseUint(n.EnsureTerminal(), 10, 32)
+	if err != nil {
+		panic(err)
+	}
+	return uint32(v)
+}
+
+func (n *GreenNode) AsInt64() int64 {
+	v, err := strconv.ParseInt(n.EnsureTerminal(), 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func (n *GreenNode) AsUInt64() uint64 {
+	v, err := strconv.ParseUint(n.EnsureTerminal(), 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func (n *GreenNode) AsSingle() float32 {
+	v, err := strconv.ParseFloat(n.EnsureTerminal(), 32)
+	if err != nil {
+		panic(err)
+	}
+	return float32(v)
+}
+
+func (n *GreenNode) AsDouble() float64 {
+	v, err := strconv.ParseFloat(n.EnsureTerminal(), 64)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func (n *GreenNode) AsBoolean() bool {
+	v, err := strconv.ParseBool(n.EnsureTerminal())
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// GreenNodeGeneric is the C# GreenNode<TNodeType> (the non-generic base keeps
+// the GreenNode name). The C# enum constraint becomes comparable.
+type GreenNodeGeneric[TNodeType comparable] struct {
+	GreenNode
+	Type TNodeType
+}
+
+// NewGreenNodeGeneric returns a pointer so the TypeObject slot observes the
+// same instance embedders hold.
+func NewGreenNodeGeneric[TNodeType comparable](value any, ruleId int, width int, nodeType TNodeType, structure NodeStructure) *GreenNodeGeneric[TNodeType] {
+	n := &GreenNodeGeneric[TNodeType]{GreenNode: NewGreenNode(value, ruleId, width, structure), Type: nodeType}
+	n.GreenNode.typeObject = func() any { return n.Type }
+	return n
+}
+
+// TypeObject mirrors the C# override GreenNode<TNodeType>.TypeObject => Type.
+func (n *GreenNodeGeneric[TNodeType]) TypeObject() any { return n.Type }
+
+// GreenNodeKey is GreenNodeKey<TNodeType>. Equals and GetHashCode are
+// preserved, but the struct cannot be used directly as a Go map key when
+// Value holds a []*GreenNode (interface values holding slices are not
+// comparable); a bucketed cache keyed by GetHashCode works instead.
+type GreenNodeKey[TNodeType comparable] struct {
+	Type      TNodeType
+	Structure NodeStructure
+	Width     int
+	Value     any
+}
+
+func NewGreenNodeKey[TNodeType comparable](nodeType TNodeType, structure NodeStructure, width int, value any) GreenNodeKey[TNodeType] {
+	return GreenNodeKey[TNodeType]{Type: nodeType, Structure: structure, Width: width, Value: value}
+}
+
+func (k GreenNodeKey[TNodeType]) Equals(other GreenNodeKey[TNodeType]) bool {
+	if k.Type != other.Type || k.Structure != other.Structure || k.Width != other.Width {
+		return false
+	}
+	if k.Value == nil && other.Value == nil {
+		return true
+	}
+	if k.Value == nil || other.Value == nil {
+		return false
+	}
+	if s1, ok := k.Value.(string); ok {
+		if s2, ok := other.Value.(string); ok {
+			return s1 == s2
+		}
+	}
+	if l1, ok := k.Value.([]*GreenNode); ok {
+		if l2, ok := other.Value.([]*GreenNode); ok {
+			if len(l1) != len(l2) {
+				return false
+			}
+			for i := range l1 {
+				e1 := l1[i]
+				e2 := l2[i]
+				if e1 == nil && e2 == nil {
+					continue
+				}
+				if e1 == nil || e2 == nil || e1.Id != e2.Id {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	// C#: return Value.Equals(other.Value).
+	return reflect.DeepEqual(k.Value, other.Value)
+}
+
+// EqualsObject is the C# override Equals(object obj).
+func (k GreenNodeKey[TNodeType]) EqualsObject(obj any) bool {
+	other, ok := obj.(GreenNodeKey[TNodeType])
+	return ok && k.Equals(other)
+}
+
+func (k GreenNodeKey[TNodeType]) GetHashCode() int {
+	hash := 17
+	hash = hash*23 + hashCodeOf(k.Type)
+	hash = hash*23 + int(k.Structure)
+	hash = hash*23 + k.Width
+	switch v := k.Value.(type) {
+	case nil:
+	case string:
+		hash = hash*23 + hashCodeOf(v)
+	case []*GreenNode:
+		for _, child := range v {
+			if child != nil {
+				hash = hash*23 + child.Id
+			} else {
+				hash = hash*23 + 0
+			}
+		}
+	default:
+		hash = hash*23 + hashCodeOf(v)
+	}
+	return hash
+}
+
+// hashCodeOf stands in for Object.GetHashCode, which Go values do not have;
+// it is only used for cache bucketing.
+func hashCodeOf(v any) int {
+	h := 17
+	for _, r := range fmt.Sprintf("%v", v) {
+		h ^= int(r)
+		h *= 16777619
+	}
+	return h
+}
+
+type CSTNode struct {
+	RuleId          int
+	Start           int
+	End             int
+	DependencyLimit int
+	Result          *ParseResult
+}
+
+// SpatialCSTIndex is the offset/rule memo. Has, Get and TryGet are virtual in
+// C#, so they are dispatch slots wired by the constructors.
+type SpatialCSTIndex struct {
+	NodesByOffset      map[int]map[int]*CSTNode
+	TotalNodes         int
+	LastDiscardedNodes []*CSTNode
+
+	has    func(ruleId int, offset int) bool
+	get    func(ruleId int, offset int) *ParseResult
+	tryGet func(ruleId int, offset int) (cached *ParseResult, ok bool)
+}
+
+func NewSpatialCSTIndex() *SpatialCSTIndex {
+	s := &SpatialCSTIndex{
+		NodesByOffset:      map[int]map[int]*CSTNode{},
+		LastDiscardedNodes: []*CSTNode{},
+	}
+	s.has = s.hasImpl
+	s.get = s.getImpl
+	s.tryGet = s.tryGetImpl
+	return s
+}
+
+func (s *SpatialCSTIndex) Has(ruleId int, offset int) bool { return s.has(ruleId, offset) }
+
+func (s *SpatialCSTIndex) hasImpl(ruleId int, offset int) bool {
+	if ruleMap, ok := s.NodesByOffset[offset]; ok {
+		_, ok := ruleMap[ruleId]
+		return ok
+	}
+	return false
+}
+
+func (s *SpatialCSTIndex) Get(ruleId int, offset int) *ParseResult { return s.get(ruleId, offset) }
+
+func (s *SpatialCSTIndex) getImpl(ruleId int, offset int) *ParseResult {
+	if ruleMap, ok := s.NodesByOffset[offset]; ok {
+		if node, ok := ruleMap[ruleId]; ok {
+			return node.Result
+		}
+	}
+	return nil
+}
+
+func (s *SpatialCSTIndex) TryGet(ruleId int, offset int) (cached *ParseResult, ok bool) {
+	return s.tryGet(ruleId, offset)
+}
+
+func (s *SpatialCSTIndex) tryGetImpl(ruleId int, offset int) (cached *ParseResult, ok bool) {
+	if ruleMap, ok := s.NodesByOffset[offset]; ok {
+		if node, ok := ruleMap[ruleId]; ok {
+			return node.Result, true
+		}
+	}
+	return nil, false
+}
+
+func (s *SpatialCSTIndex) Set(ruleId int, offset int, result *ParseResult) {
+	dependencyLimit := result.DependencyLimit
+	node := &CSTNode{
+		RuleId:          ruleId,
+		Start:           offset,
+		End:             result.NewOffset,
+		DependencyLimit: dependencyLimit,
+		Result:          result,
+	}
+	ruleMap, ok := s.NodesByOffset[offset]
+	if !ok {
+		ruleMap = map[int]*CSTNode{}
+		s.NodesByOffset[offset] = ruleMap
+	}
+	if _, exists := ruleMap[ruleId]; !exists {
+		s.TotalNodes++
+	}
+	ruleMap[ruleId] = node
+}
+
+func (s *SpatialCSTIndex) Clear() {
+	clear(s.NodesByOffset)
+	s.TotalNodes = 0
+	s.LastDiscardedNodes = s.LastDiscardedNodes[:0]
+}
+
+func (s *SpatialCSTIndex) EvictTainted() {
+	nextNodesByOffset := make(map[int]map[int]*CSTNode, len(s.NodesByOffset))
+	nextTotalNodes := 0
+	for offset, ruleMap := range s.NodesByOffset {
+		for ruleId, node := range ruleMap {
+			res := node.Result
+			if res == nil || !res.Success || res.Error != "" || len(res.RecoveredErrors) > 0 {
+				continue
+			}
+			rMap, ok := nextNodesByOffset[offset]
+			if !ok {
+				rMap = make(map[int]*CSTNode, len(ruleMap))
+				nextNodesByOffset[offset] = rMap
+			}
+			rMap[ruleId] = node
+			nextTotalNodes++
+		}
+	}
+	s.NodesByOffset = nextNodesByOffset
+	s.TotalNodes = nextTotalNodes
+}
+
+func (s *SpatialCSTIndex) ApplyEdit(editOffset int, removedLength int, delta int) {
+	// Pre-sized like the source index: without capacities the maps rehash
+	// repeatedly per edit.
+	nextNodesByOffset := make(map[int]map[int]*CSTNode, len(s.NodesByOffset))
+	nextTotalNodes := 0
+	discarded := []*CSTNode{}
+	for _, ruleMap := range s.NodesByOffset {
+		for ruleId, node := range ruleMap {
+			dependencyLimit := node.DependencyLimit
+			// Case 1: Parse started before the edit point
+			if node.Start < editOffset {
+				if dependencyLimit >= editOffset {
+					discarded = append(discarded, node)
+					continue // Overlaps with edit, discard
+				}
+				rMap, ok := nextNodesByOffset[node.Start]
+				if !ok {
+					rMap = make(map[int]*CSTNode, len(ruleMap))
+					nextNodesByOffset[node.Start] = rMap
+				}
+				rMap[ruleId] = node
+				nextTotalNodes++
+			} else if node.Start >= editOffset && node.Start < editOffset+removedLength {
+				// Case 2: Parse started inside edited/deleted range
+				discarded = append(discarded, node)
+				continue // Discard completely
+			} else {
+				// Case 3: Parse started after the edited/deleted range
+				newStart := node.Start + delta
+				newEnd := node.End + delta
+				newDependencyLimit := node.DependencyLimit + delta
+				var recoveredErrors []*ParseError
+				if node.Result.RecoveredErrors != nil {
+					recoveredErrors = make([]*ParseError, 0, len(node.Result.RecoveredErrors))
+					for _, err := range node.Result.RecoveredErrors {
+						recoveredErrors = append(recoveredErrors, &ParseError{
+							Message: err.Message,
+							Offset:  err.Offset + delta,
+						})
+					}
+				} else {
+					recoveredErrors = []*ParseError{}
+				}
+				shiftedResult := &ParseResult{
+					Success:         node.Result.Success,
+					NewOffset:       node.Result.NewOffset + delta,
+					DependencyLimit: newDependencyLimit,
+					Error:           node.Result.Error,
+					RuleId:          node.Result.RuleId,
+					Node:            node.Result.Node, // Identity copy! O(1) shifting under Red-Green design!
+					RecoveredErrors: recoveredErrors,
+				}
+				shiftedNode := &CSTNode{
+					RuleId:          ruleId,
+					Start:           newStart,
+					End:             newEnd,
+					DependencyLimit: newDependencyLimit,
+					Result:          shiftedResult,
+				}
+				rMap, ok := nextNodesByOffset[newStart]
+				if !ok {
+					rMap = make(map[int]*CSTNode, len(ruleMap))
+					nextNodesByOffset[newStart] = rMap
+				}
+				rMap[ruleId] = shiftedNode
+				nextTotalNodes++
+			}
+		}
+	}
+	s.NodesByOffset = nextNodesByOffset
+	s.TotalNodes = nextTotalNodes
+	s.LastDiscardedNodes = discarded
+}
+
+// TransactionalCSTIndex is a write-buffering view over a SpatialCSTIndex:
+// reads fall through to the parent, writes stay local until Commit. A failed
+// convergence candidate therefore cannot poison the memo shared with the
+// fallback parse. The C# overrides of Has/Get/TryGet are rewired dispatch
+// slots.
+type TransactionalCSTIndex struct {
+	*SpatialCSTIndex
+	parent *SpatialCSTIndex
+}
+
+func NewTransactionalCSTIndex(parent *SpatialCSTIndex) *TransactionalCSTIndex {
+	t := &TransactionalCSTIndex{SpatialCSTIndex: NewSpatialCSTIndex(), parent: parent}
+	t.SpatialCSTIndex.has = func(ruleId int, offset int) bool {
+		return t.SpatialCSTIndex.hasImpl(ruleId, offset) || t.parent.Has(ruleId, offset)
+	}
+	t.SpatialCSTIndex.get = func(ruleId int, offset int) *ParseResult {
+		if r := t.SpatialCSTIndex.getImpl(ruleId, offset); r != nil {
+			return r
+		}
+		return t.parent.Get(ruleId, offset)
+	}
+	t.SpatialCSTIndex.tryGet = func(ruleId int, offset int) (cached *ParseResult, ok bool) {
+		if cached, ok := t.SpatialCSTIndex.tryGetImpl(ruleId, offset); ok {
+			return cached, true
+		}
+		return t.parent.TryGet(ruleId, offset)
+	}
+	return t
+}
+
+func (t *TransactionalCSTIndex) Commit() {
+	for offset, ruleMap := range t.NodesByOffset {
+		for ruleId, node := range ruleMap {
+			t.parent.Set(ruleId, offset, node.Result)
+		}
+	}
+}
+
+// PendingEdit is one queued edit kept by IncrementalParser: Offset is in
+// sequence coordinates (relative to the document after the preceding queued
+// edits), BaseStart/BaseEnd are the same span in the memo's coordinates.
+type PendingEdit struct {
+	Offset         int
+	RemovedLength  int
+	InsertedLength int
+	BaseStart      int
+	BaseEnd        int
+}
+
+func NewPendingEdit(offset int, removedLength int, insertedLength int, baseStart int) PendingEdit {
+	return PendingEdit{
+		Offset:         offset,
+		RemovedLength:  removedLength,
+		InsertedLength: insertedLength,
+		BaseStart:      baseStart,
+		BaseEnd:        baseStart + removedLength,
+	}
+}
+
+func (p PendingEdit) Delta() int { return p.InsertedLength - p.RemovedLength }
+
+// MemoOffsetMap is the static class MemoOffsetMap.
+
+// ToBase inverse-maps an offset through queued edits (newest first).
+func ToBase(pending []PendingEdit, offset int) int {
+	o := offset
+	for i := len(pending) - 1; i >= 0; i-- {
+		p := pending[i]
+		if o >= p.Offset+p.InsertedLength {
+			o -= p.Delta()
+		} else if o > p.Offset {
+			o = p.Offset // inside inserted text: clamp
+		}
+	}
+	return o
+}
+
+// TranslatedCSTIndex is the memo view used while edits are queued instead of
+// applied: lookups translate current offsets back into the memo's coordinate
+// space and are rejected when the entry could have observed edited text.
+// Writes stay in this view and are discarded with it, so the shared memo is
+// never poisoned by a candidate parse.
+type TranslatedCSTIndex struct {
+	*SpatialCSTIndex
+	inner   *SpatialCSTIndex
+	pending []PendingEdit
+}
+
+func NewTranslatedCSTIndex(inner *SpatialCSTIndex, pending []PendingEdit) *TranslatedCSTIndex {
+	t := &TranslatedCSTIndex{SpatialCSTIndex: NewSpatialCSTIndex(), inner: inner, pending: pending}
+	t.SpatialCSTIndex.tryGet = func(ruleId int, offset int) (cached *ParseResult, ok bool) {
+		if cached, ok := t.SpatialCSTIndex.tryGetImpl(ruleId, offset); ok {
+			return cached, true
+		}
+
+		baseOffset := ToBase(t.pending, offset)
+		entry, ok := t.inner.TryGet(ruleId, baseOffset)
+		if !ok {
+			return nil, false
+		}
+		if t.isInvalid(baseOffset, entry.DependencyLimit) {
+			return nil, false
+		}
+
+		shift := 0
+		for _, p := range t.pending {
+			if p.BaseStart <= baseOffset {
+				shift += p.Delta()
+			}
+		}
+		// The mapping is ambiguous at edit boundaries: only serve the entry
+		// if it actually starts here in the current document.
+		if baseOffset+shift != offset {
+			return nil, false
+		}
+		if shift == 0 {
+			return entry, true
+		}
+		var recoveredErrors []*ParseError
+		if entry.RecoveredErrors != nil {
+			recoveredErrors = make([]*ParseError, 0, len(entry.RecoveredErrors))
+			for _, err := range entry.RecoveredErrors {
+				var recoveredOffset *int
+				if err.RecoveredOffset != nil {
+					v := *err.RecoveredOffset + shift
+					recoveredOffset = &v
+				}
+				recoveredErrors = append(recoveredErrors, &ParseError{
+					Message:         err.Message,
+					Offset:          err.Offset + shift,
+					RecoveredOffset: recoveredOffset,
+				})
+			}
+		}
+		return &ParseResult{
+			Success:         entry.Success,
+			Node:            entry.Node,
+			NewOffset:       entry.NewOffset + shift,
+			Error:           entry.Error,
+			RuleId:          entry.RuleId,
+			DependencyLimit: entry.DependencyLimit + shift,
+			RecoveredErrors: recoveredErrors,
+		}, true
+	}
+	return t
+}
+
+func (t *TranslatedCSTIndex) isInvalid(start int, dependencyLimit int) bool {
+	for _, p := range t.pending {
+		if start < p.BaseStart {
+			if dependencyLimit >= p.BaseStart {
+				return true
+			}
+		} else if start < p.BaseEnd {
+			return true
+		}
+	}
+	return false
+}
+
+type IncrementalMode int
+
+const (
+	IncrementalModeNone        IncrementalMode = 0
+	IncrementalModePackratMemo IncrementalMode = 1
+	IncrementalModeConvergence IncrementalMode = 2
+	IncrementalModeBoth        IncrementalMode = 3
+)
+
+type ParserOptions struct {
+	// EnableRecovery: attempt to recover from syntax errors instead of failing the parse.
+	EnableRecovery bool
+	// PopulateExpectedRules: populate ExpectedRules on recovered ParseErrors
+	// (diagnostic payload only).
+	PopulateExpectedRules bool
+	// EnableDfaCache: cache DFA matches by (offset, dfa) for the duration of a parse.
+	EnableDfaCache bool
+}
+
+func NewParserOptions() ParserOptions {
+	return ParserOptions{
+		EnableRecovery:        true,
+		PopulateExpectedRules: true,
+		EnableDfaCache:        true,
+	}
+}
+
+// ParserOptionsDefault is the shared default instance (ParserOptions.Default).
+// Go structs are values, so contexts copy it; mutate the copy instead of the
+// shared instance to change one parse's behavior.
+var ParserOptionsDefault = NewParserOptions()
+
+// __PROFILER_START__
+// ProfilerNode is the timing node for ParserContext.Profile: one per element
+// parse call.
+type ProfilerNode struct {
+	Name          string
+	Offset        int
+	StartTicks    int64
+	DurationTicks int64
+	SelfTicks     int64
+	CacheHit      bool
+	Children      []*ProfilerNode
+}
+
+func NewProfilerNode() *ProfilerNode {
+	return &ProfilerNode{Children: []*ProfilerNode{}}
+}
+
+// stopwatchFrequency and getTimestamp stand in for Stopwatch.Frequency and
+// Stopwatch.GetTimestamp: Go's monotonic clock exposed in nanoseconds.
+var stopwatchFrequency = int64(time.Second)
+var profileEpoch = time.Now()
+
+func getTimestamp() int64 { return int64(time.Since(profileEpoch)) }
+
+func (p *ProfilerNode) DurationMs() float64 {
+	return float64(p.DurationTicks) * 1000.0 / float64(stopwatchFrequency)
+}
+
+func (p *ProfilerNode) SelfMs() float64 {
+	return float64(p.SelfTicks) * 1000.0 / float64(stopwatchFrequency)
+}
+
+// __PROFILER_END__
+
+type ParserContext struct {
+	// Options points at the shared defaults unless the owning
+	// IncrementalParser (or a direct caller) assigns its own.
+	Options ParserOptions
+	// __PROFILER_START__
+	// Profile collects per-element timing into ProfileRoot (see ProfilerNode).
+	Profile      bool
+	ProfileRoot  *ProfilerNode
+	ProfileStack []*ProfilerNode
+	// __PROFILER_END__
+
+	ActiveRuleStack  []int
+	MaxOffset        int
+	RecoveredErrors  []*ParseError
+	IsRecoveringSkip bool
+	// ForceRecover is true once any ancestor rule committed: mirrors
+	// forceRecover in the TS engine so recovery can fire inside a child
+	// element too.
+	ForceRecover bool
+	DfaCache     map[int64]string
+	// CancellationToken: cooperative cancellation; the parse panics with
+	// errParseCancelled when this token is cancelled. Checked at every element
+	// entry (see CheckCancellation).
+	CancellationToken CancellationToken
+	// CancelledAtOffset is the offset where cancellation was last observed (diagnostics).
+	CancelledAtOffset int
+}
+
+func NewParserContext() *ParserContext {
+	c := &ParserContext{
+		Options:           ParserOptionsDefault,
+		ActiveRuleStack:   []int{},
+		MaxOffset:         -1,
+		RecoveredErrors:   []*ParseError{},
+		DfaCache:          map[int64]string{},
+		CancellationToken: CancellationTokenNone,
+		CancelledAtOffset: -1,
+	}
+	// The profiler field initializer stays inside a marker region so the
+	// profiler can be stripped.
+	// __PROFILER_START__
+	c.ProfileStack = []*ProfilerNode{}
+	// __PROFILER_END__
+	return c
+}
+
+// __PROFILER_START__
+// BeginProfile and EndProfile bracket one element parse call.
+func (c *ParserContext) BeginProfile(name string, offset int) *ProfilerNode {
+	node := NewProfilerNode()
+	node.Name = name
+	node.Offset = offset
+	node.StartTicks = getTimestamp()
+	if len(c.ProfileStack) > 0 {
+		last := c.ProfileStack[len(c.ProfileStack)-1]
+		last.Children = append(last.Children, node)
+	} else {
+		c.ProfileRoot = node
+	}
+	c.ProfileStack = append(c.ProfileStack, node)
+	return node
+}
+
+func (c *ParserContext) EndProfile(node *ProfilerNode) {
+	elapsed := getTimestamp() - node.StartTicks
+	node.DurationTicks = elapsed
+	var childrenTicks int64
+	for _, child := range node.Children {
+		childrenTicks += child.DurationTicks
+	}
+	node.SelfTicks = max(int64(0), elapsed-childrenTicks)
+	c.ProfileStack = c.ProfileStack[:len(c.ProfileStack)-1]
+}
+
+// __PROFILER_END__
+
+func (c *ParserContext) CheckCancellation(offset int) {
+	// A default token returns false without touching any state.
+	if c.CancellationToken.IsCancellationRequested() {
+		c.CancelledAtOffset = offset
+		c.CancellationToken.ThrowIfCancellationRequested()
+	}
+}
+
+// CancellationToken ports System.Threading.CancellationToken: a value that
+// reports cancellation once its Done channel is closed.
+type CancellationToken struct {
+	Done <-chan struct{}
+}
+
+var CancellationTokenNone = CancellationToken{}
+
+func (t CancellationToken) IsCancellationRequested() bool {
+	if t.Done == nil {
+		return false
+	}
+	select {
+	case <-t.Done:
+		return true
+	default:
+		return false
+	}
+}
+
+// ThrowIfCancellationRequested panics with errParseCancelled where the C#
+// throws OperationCanceledException.
+func (t CancellationToken) ThrowIfCancellationRequested() {
+	if t.IsCancellationRequested() {
+		panic(errParseCancelled)
+	}
+}
+
+// errParseCancelled is the panic value that models OperationCanceledException.
+var errParseCancelled = errors.New("operation canceled")
+
+// RuleIdSpace is the static class RuleIdSpace.
+// Element rules are keyed in their own space in the ParseRule switch so
+// element ids never collide with rule ids (they are independent counters).
+const ElementCaseBase = 1000000
+
+// TextEdit is one text change in sequence coordinates: each offset is
+// relative to the document as it was after the preceding edits of the same
+// batch.
+type TextEdit struct {
+	EditOffset     int
+	RemovedLength  int
+	InsertedLength int
+}
+
+func NewTextEdit(editOffset int, removedLength int, insertedLength int) TextEdit {
+	return TextEdit{EditOffset: editOffset, RemovedLength: removedLength, InsertedLength: insertedLength}
+}
+
+func (e TextEdit) Delta() int { return e.InsertedLength - e.RemovedLength }
+
+// IParserRunner is implemented by the generated parser. Interface properties
+// become getter methods.
+type IParserRunner interface {
+	RuleIdMapping() map[int]int
+	RuleNextSiblings() map[int][]int
+	RuleIsLoop() map[int]struct{}
+	RuleExpectations() map[int][]ExpectedRule
+	// TryGetElementRuleId maps a GreenNode type (the generated NodeType enum)
+	// to the element id it was produced by. GreenNode.RuleId is not identity -
+	// the node cache omits it - so candidate selection must use the type.
+	TryGetElementRuleId(typeObject any) (elementId int, ok bool)
+
+	Parse(text ITextDocument, offset int, memo *SpatialCSTIndex, ctx *ParserContext) *ParseResult
+	ParseRule(ruleId int, text ITextDocument, offset int, memo *SpatialCSTIndex, ctx *ParserContext) *ParseResult
+}
+
+// IncrementalParser keeps the memo and the last parse across edits.
+type IncrementalParser struct {
+	lastText   ITextDocument
+	memo       *SpatialCSTIndex
+	lastResult *ParseResult
+	// Offset where the last parse stopped failing, or -1 after a clean parse.
+	failedParseEnd int
+	// Edits queued by ApplyEdit, consumed by the next ParsePending. The text
+	// they lead to is kept separately so lastText keeps describing the
+	// document lastResult was produced from.
+	pendingEdits []TextEdit
+	pendingText  ITextDocument
+	// Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+	// Compaction applies them all at once, amortizing the O(memo) rebuild.
+	pendingMemoEdits []PendingEdit
+
+	// Mode is the memo strategy, mirroring the TS IncrementalMode.
+	Mode IncrementalMode
+	// Options is assigned to every ParserContext this parser creates.
+	Options            ParserOptions
+	LastParseConverged bool
+	// CancellationToken: cooperative cancellation for in-flight parses. When
+	// cancelled, the parse panics with errParseCancelled and leaves the parser
+	// ready for the next parse (the memo keeps only valid entries).
+	CancellationToken CancellationToken
+}
+
+const maxPendingMemoEdits = 8
+
+func NewIncrementalParser() *IncrementalParser {
+	return &IncrementalParser{
+		memo:              NewSpatialCSTIndex(),
+		failedParseEnd:    -1,
+		pendingEdits:      []TextEdit{},
+		pendingMemoEdits:  []PendingEdit{},
+		Mode:              IncrementalModeBoth,
+		Options:           ParserOptionsDefault,
+		CancellationToken: CancellationTokenNone,
+	}
+}
+
+// Memo is the C# Memo property.
+func (p *IncrementalParser) Memo() *SpatialCSTIndex { return p.memo }
+
+// LastText is the C# LastText property.
+func (p *IncrementalParser) LastText() ITextDocument { return p.lastText }
+
+func (p *IncrementalParser) Clear() {
+	p.lastText = nil
+	p.memo.Clear()
+	p.lastResult = nil
+	p.failedParseEnd = -1
+	p.pendingEdits = p.pendingEdits[:0]
+	p.pendingText = nil
+	p.pendingMemoEdits = p.pendingMemoEdits[:0]
+	p.LastParseConverged = false
+}
+
+// ApplyEdit queues an edit. It is applied to the memo (and the document
+// advances) on the next ParsePending call, which runs the convergence check
+// for the whole queued batch. Do not mix with the Parse overloads that take
+// explicit edits.
+func (p *IncrementalParser) ApplyEdit(editOffset int, removedLength int, insertedLength int, newText ITextDocument) {
+	p.pendingEdits = append(p.pendingEdits, NewTextEdit(editOffset, removedLength, insertedLength))
+	p.pendingText = newText
+}
+
+// ApplyEdits queues several edits at once; same pairing as ApplyEdit.
+func (p *IncrementalParser) ApplyEdits(edits []TextEdit, newText ITextDocument) {
+	p.pendingEdits = append(p.pendingEdits, edits...)
+	p.pendingText = newText
+}
+
+func (p *IncrementalParser) ensureNoPendingEdits() {
+	if len(p.pendingEdits) > 0 {
+		panic(errors.New("ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits."))
+	}
+}
+
+// queueMemoEdit records an edit in sequence coordinates without touching the memo.
+func (p *IncrementalParser) queueMemoEdit(offset int, removedLength int, insertedLength int) {
+	baseStart := ToBase(p.pendingMemoEdits, offset)
+	p.pendingMemoEdits = append(p.pendingMemoEdits, NewPendingEdit(offset, removedLength, insertedLength, baseStart))
+}
+
+// compactPendingMemoEdits applies every queued edit to the memo in one pass
+// (the O(memo) rebuild).
+func (p *IncrementalParser) compactPendingMemoEdits() {
+	if len(p.pendingMemoEdits) == 0 {
+		return
+	}
+	for _, pending := range p.pendingMemoEdits {
+		if pending.RemovedLength > 0 || pending.InsertedLength > 0 {
+			// Sequence offsets: each ApplyEdit leaves the index in the
+			// coordinate space the next queued edit was expressed in.
+			// BaseStart is only for TranslatedCSTIndex's validity checks.
+			p.memo.ApplyEdit(pending.Offset, pending.RemovedLength, pending.Delta())
+		}
+	}
+	p.pendingMemoEdits = p.pendingMemoEdits[:0]
+}
+
+// resetMemo drops the memo (non-persistent modes); queued edits describe it,
+// so they go too.
+func (p *IncrementalParser) resetMemo() {
+	p.memo.Clear()
+	p.pendingMemoEdits = p.pendingMemoEdits[:0]
+}
+
+// Parse is the C# Parse(IParserRunner, string) overload.
+func (p *IncrementalParser) Parse(parser IParserRunner, newText string) *ParseResult {
+	p.ensureNoPendingEdits()
+	newTextStr := NewStringTextDocument(newText)
+	if p.lastText == nil {
+		return p.ParseWithEdit(parser, newTextStr, 0, 0, 0)
+	}
+	editOffset, removedLength, insertedLength := FindDiff(p.lastText, newTextStr)
+	return p.ParseWithEdit(parser, newTextStr, editOffset, removedLength, insertedLength)
+}
+
+// ParseWithEdit is the C# Parse(IParserRunner, ITextDocument, int, int, int)
+// overload.
+func (p *IncrementalParser) ParseWithEdit(parser IParserRunner, newText ITextDocument, editOffset int, removedLength int, insertedLength int) *ParseResult {
+	return p.ParseEdits(parser, newText, []TextEdit{NewTextEdit(editOffset, removedLength, insertedLength)})
+}
+
+// ParseEdits parses a batch of edits applied since the previous parse. Edit
+// offsets are in sequence coordinates: each is relative to the document after
+// the preceding edits.
+func (p *IncrementalParser) ParseEdits(parser IParserRunner, newText ITextDocument, edits []TextEdit) (result *ParseResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			if r == errParseCancelled {
+				// The parse stopped mid-way. The memo is already in the new
+				// text's coordinates (queued edits are committed on fallback),
+				// but the tree is incomplete: treat it as a failed parse of the
+				// new text. A failedParseEnd of the text length makes the next
+				// edit evict tainted entries, keeping only valid ones.
+				p.lastText = newText
+				p.lastResult = nil
+				p.failedParseEnd = newText.Length()
+				p.LastParseConverged = false
+			}
+			panic(r)
+		}
+	}()
+	return p.parseCore(parser, newText, edits)
+}
+func (p *IncrementalParser) parseCore(parser IParserRunner, newText ITextDocument, edits []TextEdit) *ParseResult {
+	p.ensureNoPendingEdits()
+	p.LastParseConverged = false
+
+	// Baseline: full parse without the persistent memo (the memo is left untouched).
+	if p.Mode == IncrementalModeNone {
+		noneCtx := NewParserContext()
+		noneCtx.Options = p.Options
+		noneCtx.CancellationToken = p.CancellationToken
+		noneRes := parser.Parse(newText, 0, NewSpatialCSTIndex(), noneCtx)
+		p.lastText = newText
+		p.lastResult = noneRes
+		return p.lastResult
+	}
+
+	if p.lastText == nil {
+		context := NewParserContext()
+		context.Options = p.Options
+		context.CancellationToken = p.CancellationToken
+		res := parser.Parse(newText, 0, p.memo, context)
+		p.lastText = newText
+		p.lastResult = res
+		if res == nil || !res.Success || res.Error != "" || res.Node == nil || res.NewOffset < newText.Length() || len(res.RecoveredErrors) > 0 {
+			failedEnd := 0
+			if res != nil {
+				failedEnd = res.NewOffset
+			}
+			p.failedParseEnd = failedEnd
+		} else {
+			p.failedParseEnd = -1
+		}
+		if p.Mode == IncrementalModeConvergence {
+			p.resetMemo()
+		}
+		return p.lastResult
+	}
+
+	// Capture completeness before the edits update the memo state.
+	lastParseComplete := p.lastResult != nil &&
+		p.lastResult.Success &&
+		p.lastResult.Error == "" &&
+		len(p.lastResult.RecoveredErrors) == 0 &&
+		p.lastResult.NewOffset == p.lastText.Length()
+
+	// Span of the changed text in the previous text's coordinates. Edit
+	// offsets are relative to the document after the preceding edits, so
+	// each one maps back by subtracting their accumulated delta. Taking
+	// the raw min/max instead mixes coordinate spaces and overshoots the
+	// changed region, which made batched keystrokes miss the node they
+	// could re-parse.
+	editStart := 0
+	editEnd := 0
+	delta := 0
+	if len(edits) > 0 {
+		prefixDelta := 0
+		editStart = math.MaxInt32
+		editEnd = -1
+		for _, edit := range edits {
+			oldOffset := edit.EditOffset - prefixDelta
+			editStart = min(editStart, oldOffset)
+			editEnd = max(editEnd, oldOffset+edit.RemovedLength)
+			prefixDelta += edit.Delta()
+		}
+		delta = prefixDelta
+
+		// Record the edits instead of applying them: the whole-memo
+		// rebuild is deferred and amortized (see compactPendingMemoEdits).
+		for _, edit := range edits {
+			if edit.RemovedLength > 0 || edit.InsertedLength > 0 {
+				p.queueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength)
+			}
+		}
+	}
+
+	// Applying queued edits to the whole memo is the expensive part, so
+	// it is deferred: once enough edits accumulate they are compacted
+	// in one pass.
+	if len(p.pendingMemoEdits) >= maxPendingMemoEdits {
+		p.compactPendingMemoEdits()
+	}
+
+	// Entries in the failed tail (or produced via recovery/failure) can under-report
+	// DependencyLimit or encode context-dependent truncation, and survive edits that
+	// do not overlap them. An edit at or before the failure point can repair that
+	// tail, so evict only tainted (error/recovered) memo entries while preserving valid
+	// prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+	if p.failedParseEnd >= 0 && editStart <= p.failedParseEnd {
+		p.memo.EvictTainted()
+	}
+
+	// --- CONVERGENCE CHECK START ---
+	performConvergenceCheck := p.Mode == IncrementalModeConvergence || p.Mode == IncrementalModeBoth
+	// Only converge from a complete previous parse: a partial/error tree
+	// has no trustworthy suffix to keep.
+	// The previous tree is the source of truth for what can be re-parsed:
+	// FindTreeCandidate picks the deepest node containing the whole changed
+	// span. The memo's LastDiscardedNodes describe the same region, but
+	// only the last edit's discards survive ApplyEdit, so a batch of edits
+	// would lose the candidate entirely.
+	if performConvergenceCheck && p.lastResult != nil && p.lastResult.Node != nil && lastParseComplete {
+		if candidateElementId, candidateStart, candidateEnd, found := findTreeCandidate(parser, p.lastResult.Node, editStart, editEnd); found {
+			candidateCtx := NewParserContext()
+			candidateCtx.Options = p.Options
+			candidateCtx.CancellationToken = p.CancellationToken
+			// Reads fall through to the persistent memo while writes stay
+			// local: a failed candidate must not poison the fallback full
+			// parse below (context-dependent truncation, mixed coordinates),
+			// so the buffer is committed only once the patch is accepted.
+			// With queued memo edits the view also translates offsets; its
+			// writes are discarded with it (they are in current coordinates).
+			var candidateMemo *SpatialCSTIndex
+			// commitCandidate is the C# (TransactionalCSTIndex)candidateMemo
+			// cast kept as a reference; nil when the translated view is used.
+			var commitCandidate *TransactionalCSTIndex
+			if len(p.pendingMemoEdits) > 0 {
+				candidateMemo = NewTranslatedCSTIndex(p.memo, p.pendingMemoEdits).SpatialCSTIndex
+				commitCandidate = nil
+			} else {
+				commitCandidate = NewTransactionalCSTIndex(p.memo)
+				candidateMemo = commitCandidate.SpatialCSTIndex
+			}
+			result := parser.ParseRule(ElementCaseBase+candidateElementId, newText, candidateStart, candidateMemo, candidateCtx)
+			// A zero-width result is rejected: it can shrink trivia to
+			// nothing without re-checking the token boundary it was
+			// attached to (removing the space in "ZWrite On" made
+			// "ZWriteOn" parse cleanly).
+			if result != nil && result.Success && result.Error == "" && len(result.RecoveredErrors) == 0 && result.NewOffset > candidateStart &&
+				result.NewOffset == candidateEnd+delta {
+				oldRoot := p.lastResult.Node
+				var candidateType any
+				if result.Node != nil {
+					candidateType = result.Node.TypeObject()
+				}
+				replacedRoot, matched, _ := replaceInGreenTree(
+					oldRoot,
+					0,
+					candidateStart,
+					candidateEnd-candidateStart,
+					candidateType,
+					result.Node,
+				)
+
+				if matched && replacedRoot != nil {
+					if commitCandidate != nil {
+						commitCandidate.Commit()
+					}
+					var recoveredErrors []*ParseError
+					if p.lastResult.RecoveredErrors != nil {
+						recoveredErrors = make([]*ParseError, 0, len(p.lastResult.RecoveredErrors))
+						for _, err := range p.lastResult.RecoveredErrors {
+							recoveredErrors = append(recoveredErrors, &ParseError{
+								Message: err.Message,
+								Offset:  err.Offset + delta,
+							})
+						}
+					} else {
+						recoveredErrors = []*ParseError{}
+					}
+					finalResult := &ParseResult{
+						Success:         p.lastResult.Success,
+						NewOffset:       p.lastResult.NewOffset + delta,
+						DependencyLimit: p.lastResult.DependencyLimit + delta,
+						Error:           p.lastResult.Error,
+						RuleId:          p.lastResult.RuleId,
+						Node:            replacedRoot,
+						RecoveredErrors: recoveredErrors,
+					}
+
+					p.lastText = newText
+					p.lastResult = finalResult
+					p.failedParseEnd = -1
+					p.LastParseConverged = true
+					if p.Mode == IncrementalModeConvergence {
+						p.resetMemo()
+					}
+					return finalResult
+				}
+			}
+		}
+	}
+	// --- CONVERGENCE CHECK END ---
+
+	// Run regular incremental parsing, the nodes didn't converge.
+	// The memo must be in current coordinates before a full parse writes into it.
+	p.compactPendingMemoEdits()
+	ctx := NewParserContext()
+	ctx.Options = p.Options
+	ctx.CancellationToken = p.CancellationToken
+	nextRes := parser.Parse(newText, 0, p.memo, ctx)
+	p.lastText = newText
+	p.lastResult = nextRes
+	// Remember where the parse stopped: an edit at or before this point
+	// drops the memo (see above), an edit after it keeps the prefix.
+	if nextRes == nil || !nextRes.Success || nextRes.Error != "" || nextRes.Node == nil || nextRes.NewOffset < newText.Length() || len(nextRes.RecoveredErrors) > 0 {
+		failedEnd := 0
+		if nextRes != nil {
+			failedEnd = nextRes.NewOffset
+		}
+		p.failedParseEnd = failedEnd
+	} else {
+		p.failedParseEnd = -1
+	}
+	if p.Mode == IncrementalModeConvergence {
+		p.resetMemo()
+	}
+	return p.lastResult
+}
+
+// ParsePending consumes edits queued with ApplyEdit through the convergence
+// path, or re-parses the current document when nothing is queued (the C#
+// Parse(IParserRunner) overload).
+func (p *IncrementalParser) ParsePending(parser IParserRunner) *ParseResult {
+	if len(p.pendingEdits) > 0 {
+		edits := p.pendingEdits
+		text := p.pendingText
+		p.pendingEdits = []TextEdit{}
+		p.pendingText = nil
+		return p.ParseEdits(parser, text, edits)
+	}
+	if p.lastText == nil {
+		panic(errors.New("No document has been parsed yet. Call Parse(parser, document) first."))
+	}
+	// A re-parse reads the memo from offset 0: it must be current.
+	p.compactPendingMemoEdits()
+	ctx := NewParserContext()
+	ctx.Options = p.Options
+	ctx.CancellationToken = p.CancellationToken
+	nextRes := parser.Parse(p.lastText, 0, p.memo, ctx)
+	p.lastResult = nextRes
+	return p.lastResult
+}
+
+// findTreeCandidate finds the deepest tree node that fully contains the
+// changed span and maps to an element. GreenNode.RuleId is not identity (the
+// node cache omits it), so the element is resolved through the node type
+// instead. The C# out parameters are additional named results.
+func findTreeCandidate(parser IParserRunner, root *GreenNode, editStart int, editEnd int) (elementId int, start int, end int, ok bool) {
+	elementId = -1
+	start = 0
+	end = 0
+	path := []KeyValuePair[*GreenNode, int]{}
+	current := root
+	currentOffset := 0
+
+	for current != nil && editStart >= currentOffset && editStart <= currentOffset+current.Width {
+		path = append(path, KeyValuePair[*GreenNode, int]{Key: current, Value: currentOffset})
+		var next *GreenNode
+		nextOffset := currentOffset
+		if children, isList := current.Value.([]*GreenNode); isList {
+			childOffset := currentOffset
+			for _, child := range children {
+				if child == nil {
+					continue
+				}
+				if editStart >= childOffset && editStart <= childOffset+child.Width {
+					next = child
+					nextOffset = childOffset
+					break
+				}
+				childOffset += child.Width
+			}
+		} else if childNode, isNode := current.Value.(*GreenNode); isNode {
+			next = childNode
+		}
+		current = next
+		currentOffset = nextOffset
+	}
+
+	for i := len(path) - 1; i >= 0; i-- {
+		node := path[i].Key
+		nodeStart := path[i].Value
+		// Zero-width nodes are ambiguous replacement targets.
+		if node.Width <= 0 {
+			continue
+		}
+		// The node must fully contain the changed span, or the untouched
+		// suffix would start inside changed text.
+		if nodeStart > editStart || nodeStart+node.Width < editEnd {
+			continue
+		}
+		if id, found := parser.TryGetElementRuleId(node.TypeObject()); found {
+			elementId = id
+			start = nodeStart
+			end = nodeStart + node.Width
+			return elementId, start, end, true
+		}
+	}
+	return elementId, start, end, false
+}
+
+// replaceInGreenTree rebuilds the path to one node; the C# out parameters
+// become additional return values.
+func replaceInGreenTree(
+	node *GreenNode,
+	currentOffset int,
+	targetStart int,
+	targetWidth int,
+	candidateType any,
+	replacement *GreenNode,
+) (result *GreenNode, matched bool, widthDelta int) {
+	if node == nil {
+		return nil, false, 0
+	}
+	// GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+	// structurally identical node created earlier; the node type is the stable identity.
+	isMatch := currentOffset == targetStart &&
+		node.Width == targetWidth &&
+		candidateType != nil &&
+		node.TypeObject() != nil &&
+		reflect.DeepEqual(node.TypeObject(), candidateType)
+
+	if isMatch {
+		replacementWidth := 0
+		if replacement != nil {
+			replacementWidth = replacement.Width
+		}
+		return replacement, true, replacementWidth - node.Width
+	}
+
+	if targetStart >= currentOffset+node.Width || targetStart < currentOffset {
+		return node, false, 0
+	}
+
+	switch value := node.Value.(type) {
+	case []*GreenNode:
+		childOffset := currentOffset
+		newChildren := []*GreenNode{}
+		matchedAny := false
+		accumulatedDelta := 0
+
+		for _, childNode := range value {
+			if childNode != nil {
+				resNode, m, d := replaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement)
+				if resNode != nil {
+					newChildren = append(newChildren, resNode)
+				}
+				if m {
+					matchedAny = true
+					accumulatedDelta += d
+				}
+				childOffset += childNode.Width
+			} else {
+				newChildren = append(newChildren, nil)
+			}
+		}
+
+		if matchedAny {
+			return node.CreateWith(node.Structure, newChildren, node.Width+accumulatedDelta), true, accumulatedDelta
+		}
+	case *GreenNode:
+		resNode, m, d := replaceInGreenTree(value, currentOffset, targetStart, targetWidth, candidateType, replacement)
+		if m {
+			if resNode != nil {
+				return node.CreateWith(node.Structure, resNode, node.Width+d), true, d
+			}
+			return nil, true, d
+		}
+	}
+
+	return node, false, 0
+}
+
+type QueryCapture struct {
+	Name string
+	Node *RedNode
+}
+
+type QueryMatch struct {
+	PatternIndex int
+	Captures     []*QueryCapture
+	Node         *RedNode
+}
+
+func NewQueryMatch() *QueryMatch {
+	return &QueryMatch{Captures: []*QueryCapture{}}
+}
+
+type QueryPatternType int
+
+const (
+	QueryPatternTypeNode QueryPatternType = iota
+	QueryPatternTypeLiteral
+	QueryPatternTypeWildcard
+	QueryPatternTypeAlternation
+)
+
+type QueryPattern struct {
+	Type         QueryPatternType
+	NodeType     string
+	LiteralValue string
+	Children     []*QueryPattern
+	Alternatives []*QueryPattern
+	Capture      string
+	Field        string
+	// Quantifier is the C# char? Quantifier ('*', '+', '?'); 0 means null.
+	Quantifier   rune
+	IsDescendant bool
+	Predicates   []*QueryPredicate
+
+	fieldProperty     []int
+	fieldPropertyType reflect.Type
+}
+
+func NewQueryPattern() *QueryPattern {
+	return &QueryPattern{
+		Children:     []*QueryPattern{},
+		Alternatives: []*QueryPattern{},
+		Predicates:   []*QueryPredicate{},
+	}
+}
+
+// GetFieldProperty is the reflection lookup for the field pattern, cached per
+// node type. PropertyInfo becomes the struct field index path; the C# cache
+// fields stay on the pattern.
+func (p *QueryPattern) GetFieldProperty(nodeType reflect.Type) []int {
+	if p.fieldPropertyType == nodeType {
+		return p.fieldProperty
+	}
+	name := p.Field
+	capitalized := string(unicode.ToUpper(rune(name[0]))) + name[1:]
+	p.fieldProperty = nil
+	if field, ok := nodeType.FieldByName(name); ok {
+		p.fieldProperty = field.Index
+	} else if field, ok := nodeType.FieldByName(capitalized); ok {
+		p.fieldProperty = field.Index
+	}
+	p.fieldPropertyType = nodeType
+	return p.fieldProperty
+}
+
+type QueryPredicateOperator int
+
+const (
+	// QueryPredicateOperatorUnknown: unrecognized operator matches everything
+	// (legacy behavior).
+	QueryPredicateOperatorUnknown QueryPredicateOperator = iota
+	QueryPredicateOperatorEq
+	QueryPredicateOperatorNotEq
+	QueryPredicateOperatorMatch
+)
+
+type QueryPredicate struct {
+	Operator QueryPredicateOperator
+	Capture  string
+	Value    string
+	// compiled is the compiled pattern for Match, created on first use.
+	compiled *regexp.Regexp
+}
+
+// CompiledPattern is the C# CompiledPattern property; an invalid pattern
+// panics like the Regex constructor throws.
+func (p *QueryPredicate) CompiledPattern() *regexp.Regexp {
+	if p.compiled == nil {
+		p.compiled = regexp.MustCompile(p.Value)
+	}
+	return p.compiled
+}
+
+type RelativeQueryCapture struct {
+	Name     string
+	NodePath []int
+}
+
+type RelativeQueryMatch struct {
+	PatternIndex int
+	NodePath     []int
+	Captures     []*RelativeQueryCapture
+}
+type CSTQuery struct {
+	// Source: query text; also the cache key (with the token names).
+	Source         string
+	RuleTokenNames map[int]string
+	Patterns       []*QueryPattern
+	cacheKey       string
+}
+
+func NewCSTQuery(queryStr string, ruleTokenNames ...map[int]string) *CSTQuery {
+	q := &CSTQuery{Source: queryStr}
+	q.Patterns = ParseQuery(queryStr)
+	if len(ruleTokenNames) > 0 && ruleTokenNames[0] != nil {
+		q.RuleTokenNames = ruleTokenNames[0]
+	} else {
+		q.RuleTokenNames = map[int]string{}
+	}
+	return q
+}
+
+// getCacheKey is keyed by text (not instance) so a fresh CSTQuery per render
+// still hits the cache, and by token names since they affect matching. The
+// C# null check becomes "" (an empty key is simply recomputed).
+func (q *CSTQuery) getCacheKey() string {
+	if q.cacheKey != "" {
+		return q.cacheKey
+	}
+	var sb strings.Builder
+	sb.WriteString(q.Source)
+	if len(q.RuleTokenNames) > 0 {
+		sb.WriteRune(0)
+		keys := make([]int, 0, len(q.RuleTokenNames))
+		for k := range q.RuleTokenNames {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		for _, k := range keys {
+			sb.WriteString(strconv.Itoa(k))
+			sb.WriteRune('=')
+			sb.WriteString(q.RuleTokenNames[k])
+			sb.WriteRune(';')
+		}
+	}
+	q.cacheKey = sb.String()
+	return q.cacheKey
+}
+
+// queryTokenType is the nested private enum CSTQuery.TokenType.
+type queryTokenType int
+
+const (
+	queryTokenLPAREN queryTokenType = iota
+	queryTokenRPAREN
+	queryTokenLBRACKET
+	queryTokenRBRACKET
+	queryTokenSTRING
+	queryTokenIDENTIFIER
+	queryTokenCAPTURE
+	queryTokenFIELD
+	queryTokenQUANTIFIER
+	queryTokenWILDCARD
+	queryTokenPREDICATE
+)
+
+// queryToken is the nested private class CSTQuery.QueryToken.
+type queryToken struct {
+	Type  queryTokenType
+	Value string
+}
+
+func tokenizeQuery(queryStr string) []*queryToken {
+	chars := []rune(queryStr)
+	tokens := []*queryToken{}
+	i := 0
+	for i < len(chars) {
+		if unicode.IsSpace(chars[i]) {
+			i++
+			continue
+		}
+		if chars[i] == '(' {
+			tokens = append(tokens, &queryToken{Type: queryTokenLPAREN, Value: "("})
+			i++
+			continue
+		}
+		if chars[i] == ')' {
+			tokens = append(tokens, &queryToken{Type: queryTokenRPAREN, Value: ")"})
+			i++
+			continue
+		}
+		if chars[i] == '[' {
+			tokens = append(tokens, &queryToken{Type: queryTokenLBRACKET, Value: "["})
+			i++
+			continue
+		}
+		if chars[i] == ']' {
+			tokens = append(tokens, &queryToken{Type: queryTokenRBRACKET, Value: "]"})
+			i++
+			continue
+		}
+		if i+1 < len(chars) && string(chars[i:i+2]) == ".." {
+			tokens = append(tokens, &queryToken{Type: queryTokenIDENTIFIER, Value: ".."})
+			i += 2
+			continue
+		}
+		if chars[i] == '+' || chars[i] == '?' {
+			tokens = append(tokens, &queryToken{Type: queryTokenQUANTIFIER, Value: string(chars[i])})
+			i++
+			continue
+		}
+		if chars[i] == '*' {
+			tokens = append(tokens, &queryToken{Type: queryTokenWILDCARD, Value: "*"})
+			i++
+			continue
+		}
+		if chars[i] == '"' || chars[i] == '\'' {
+			quote := chars[i]
+			i++
+			val := []rune{}
+			for i < len(chars) && chars[i] != quote {
+				if chars[i] == '\\' && i+1 < len(chars) {
+					val = append(val, chars[i+1])
+					i += 2
+				} else {
+					val = append(val, chars[i])
+					i++
+				}
+			}
+			if i < len(chars) {
+				i++
+			}
+			tokens = append(tokens, &queryToken{Type: queryTokenSTRING, Value: string(val)})
+			continue
+		}
+		if chars[i] == '@' {
+			i++
+			val := []rune{}
+			for i < len(chars) && (unicode.IsLetter(chars[i]) || unicode.IsDigit(chars[i]) || chars[i] == '_' || chars[i] == '-') {
+				val = append(val, chars[i])
+				i++
+			}
+			tokens = append(tokens, &queryToken{Type: queryTokenCAPTURE, Value: string(val)})
+			continue
+		}
+		if chars[i] == ';' {
+			for i < len(chars) && chars[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		start := i
+		for i < len(chars) && (unicode.IsLetter(chars[i]) || unicode.IsDigit(chars[i]) || chars[i] == '_' || chars[i] == '-' || chars[i] == '.' || chars[i] == '#') {
+			i++
+		}
+		if i < len(chars) && chars[i] == '?' {
+			i++
+		}
+		if i < len(chars) && chars[i] == ':' {
+			tokens = append(tokens, &queryToken{Type: queryTokenFIELD, Value: string(chars[start:i])})
+			i++
+			continue
+		}
+		chunk := string(chars[start:i])
+		if chunk == "" {
+			i++
+			continue
+		}
+		if chunk == "_" {
+			tokens = append(tokens, &queryToken{Type: queryTokenWILDCARD, Value: "_"})
+		} else if strings.HasPrefix(chunk, "#") {
+			tokens = append(tokens, &queryToken{Type: queryTokenPREDICATE, Value: chunk})
+		} else {
+			tokens = append(tokens, &queryToken{Type: queryTokenIDENTIFIER, Value: chunk})
+		}
+	}
+	return tokens
+}
+
+// parsePattern is CSTQuery.ParsePattern; ref int index becomes *int and the
+// nullable QueryPattern return is nil when nothing matched.
+func parsePattern(tokens []*queryToken, index *int) *QueryPattern {
+	if *index >= len(tokens) {
+		return nil
+	}
+	var pattern *QueryPattern
+	field := ""
+	if tokens[*index].Type == queryTokenFIELD {
+		field = tokens[*index].Value
+		*index = *index + 1
+	}
+	if *index >= len(tokens) {
+		return nil
+	}
+	token := tokens[*index]
+	if token.Type == queryTokenWILDCARD {
+		pattern = NewQueryPattern()
+		pattern.Type = QueryPatternTypeWildcard
+		*index = *index + 1
+	} else if token.Type == queryTokenSTRING {
+		pattern = NewQueryPattern()
+		pattern.Type = QueryPatternTypeLiteral
+		pattern.LiteralValue = token.Value
+		*index = *index + 1
+	} else if token.Type == queryTokenIDENTIFIER {
+		pattern = NewQueryPattern()
+		pattern.Type = QueryPatternTypeNode
+		pattern.NodeType = token.Value
+		*index = *index + 1
+	} else if token.Type == queryTokenLBRACKET {
+		*index = *index + 1
+		alts := []*QueryPattern{}
+		for *index < len(tokens) && tokens[*index].Type != queryTokenRBRACKET {
+			alt := parsePattern(tokens, index)
+			if alt != nil {
+				alts = append(alts, alt)
+			} else {
+				*index = *index + 1
+			}
+		}
+		if *index < len(tokens) {
+			*index = *index + 1
+		}
+		pattern = NewQueryPattern()
+		pattern.Type = QueryPatternTypeAlternation
+		pattern.Alternatives = alts
+	} else if token.Type == queryTokenLPAREN {
+		*index = *index + 1
+		if *index >= len(tokens) {
+			return nil
+		}
+		nextToken := tokens[*index]
+		if nextToken.Type == queryTokenIDENTIFIER || nextToken.Type == queryTokenWILDCARD {
+			nodeType := nextToken.Value
+			patternType := QueryPatternTypeNode
+			if nextToken.Value == "_" || nextToken.Value == "*" {
+				nodeType = ""
+				patternType = QueryPatternTypeWildcard
+			}
+			*index = *index + 1
+			children := []*QueryPattern{}
+			predicates := []*QueryPredicate{}
+			innerCapture := ""
+			nextIsDescendant := false
+			for *index < len(tokens) && tokens[*index].Type != queryTokenRPAREN {
+				if tokens[*index].Type == queryTokenLPAREN && *index+1 < len(tokens) && tokens[*index+1].Type == queryTokenPREDICATE {
+					*index = *index + 2
+					op := tokens[*index-1].Value
+					cap := ""
+					val := ""
+					for *index < len(tokens) && tokens[*index].Type != queryTokenRPAREN {
+						if tokens[*index].Type == queryTokenCAPTURE {
+							cap = tokens[*index].Value
+							*index = *index + 1
+						} else if tokens[*index].Type == queryTokenSTRING {
+							val = tokens[*index].Value
+							*index = *index + 1
+						} else {
+							*index = *index + 1
+						}
+					}
+					if *index < len(tokens) {
+						*index = *index + 1
+					}
+					predicates = append(predicates, &QueryPredicate{Operator: parsePredicateOperator(op), Capture: cap, Value: val})
+				} else if tokens[*index].Type == queryTokenCAPTURE {
+					innerCapture = tokens[*index].Value
+					*index = *index + 1
+				} else if tokens[*index].Type == queryTokenIDENTIFIER && tokens[*index].Value == ".." {
+					nextIsDescendant = true
+					*index = *index + 1
+				} else {
+					child := parsePattern(tokens, index)
+					if child != nil {
+						if nextIsDescendant {
+							child.IsDescendant = true
+							nextIsDescendant = false
+						}
+						children = append(children, child)
+					} else {
+						*index = *index + 1
+					}
+				}
+			}
+			if *index < len(tokens) {
+				*index = *index + 1
+			}
+			pattern = NewQueryPattern()
+			pattern.Type = patternType
+			pattern.NodeType = nodeType
+			pattern.Children = children
+			pattern.Predicates = predicates
+			if innerCapture != "" {
+				pattern.Capture = innerCapture
+			}
+		} else {
+			pattern = parsePattern(tokens, index)
+			if pattern != nil {
+				for *index < len(tokens) && tokens[*index].Type != queryTokenRPAREN {
+					if tokens[*index].Type == queryTokenLPAREN && *index+1 < len(tokens) && tokens[*index+1].Type == queryTokenPREDICATE {
+						*index = *index + 2
+						op := tokens[*index-1].Value
+						cap := ""
+						val := ""
+						for *index < len(tokens) && tokens[*index].Type != queryTokenRPAREN {
+							if tokens[*index].Type == queryTokenCAPTURE {
+								cap = tokens[*index].Value
+								*index = *index + 1
+							} else if tokens[*index].Type == queryTokenSTRING {
+								val = tokens[*index].Value
+								*index = *index + 1
+							} else {
+								*index = *index + 1
+							}
+						}
+						if *index < len(tokens) {
+							*index = *index + 1
+						}
+						if pattern.Predicates == nil {
+							pattern.Predicates = []*QueryPredicate{}
+						}
+						pattern.Predicates = append(pattern.Predicates, &QueryPredicate{Operator: parsePredicateOperator(op), Capture: cap, Value: val})
+					} else {
+						*index = *index + 1
+					}
+				}
+				if *index < len(tokens) {
+					*index = *index + 1
+				}
+			}
+		}
+	} else {
+		*index = *index + 1
+	}
+	if pattern == nil {
+		return nil
+	}
+	if field != "" {
+		pattern.Field = field
+	}
+	for *index < len(tokens) {
+		postToken := tokens[*index]
+		if postToken.Type == queryTokenQUANTIFIER || (postToken.Type == queryTokenWILDCARD && postToken.Value == "*") {
+			pattern.Quantifier = []rune(postToken.Value)[0]
+			*index = *index + 1
+		} else if postToken.Type == queryTokenCAPTURE {
+			pattern.Capture = postToken.Value
+			*index = *index + 1
+		} else {
+			break
+		}
+	}
+	return pattern
+}
+
+// ParseQuery is the static CSTQuery.ParseQuery.
+func ParseQuery(queryStr string) []*QueryPattern {
+	tokens := tokenizeQuery(queryStr)
+	patterns := []*QueryPattern{}
+	index := 0
+	for index < len(tokens) {
+		pat := parsePattern(tokens, &index)
+		if pat != nil {
+			patterns = append(patterns, pat)
+		} else {
+			index++
+		}
+	}
+	return patterns
+}
+func getPathFromRoot(node *RedNode, root *RedNode) []int {
+	path := []int{}
+	curr := node
+	for curr != root && curr.Parent != nil {
+		index := slices.Index(curr.Parent.Children(), curr)
+		if index != -1 {
+			path = append(path, index)
+		} else {
+			break
+		}
+		curr = curr.Parent
+	}
+	slices.Reverse(path)
+	return path
+}
+
+func resolveNodePath(root *RedNode, path []int) *RedNode {
+	current := root
+	for _, idx := range path {
+		children := current.Children()
+		if idx < len(children) {
+			current = children[idx]
+		} else {
+			break
+		}
+	}
+	return current
+}
+
+// greenQueryCache stands in for the ConditionalWeakTable<GreenNode, ...>:
+// weak keys are unavailable in Go, so entries live as long as this map (the
+// grammar's lifetime). The mutex preserves the CWT's thread safety; the inner
+// map is used unsynchronized exactly like the C# inner Dictionary.
+var (
+	greenQueryCacheMu sync.Mutex
+	greenQueryCache   = map[*GreenNode]map[string][]*RelativeQueryMatch{}
+)
+
+func (q *CSTQuery) GetMatchesForNode(node *RedNode) []*RelativeQueryMatch {
+	if node == nil {
+		return []*RelativeQueryMatch{}
+	}
+	greenQueryCacheMu.Lock()
+	cacheMap, ok := greenQueryCache[node.Green]
+	if !ok {
+		cacheMap = map[string][]*RelativeQueryMatch{}
+		greenQueryCache[node.Green] = cacheMap
+	}
+	greenQueryCacheMu.Unlock()
+	cacheKey := q.getCacheKey()
+	if cached, ok := cacheMap[cacheKey]; ok {
+		return cached
+	}
+	localMatches := []*RelativeQueryMatch{}
+	for i := 0; i < len(q.Patterns); i++ {
+		pat := q.Patterns[i]
+		captures := []*QueryCapture{}
+		if ExecutePatternMatch(node, pat, &captures, q.RuleTokenNames) {
+			caps := []*RelativeQueryCapture{}
+			for _, c := range captures {
+				relPath := getPathFromRoot(c.Node, node)
+				caps = append(caps, &RelativeQueryCapture{
+					Name:     c.Name,
+					NodePath: relPath,
+				})
+			}
+			localMatches = append(localMatches, &RelativeQueryMatch{
+				PatternIndex: i,
+				NodePath:     []int{},
+				Captures:     caps,
+			})
+		}
+	}
+	children := node.Children()
+	for idx := 0; idx < len(children); idx++ {
+		child := children[idx]
+		if child != nil {
+			childMatches := q.GetMatchesForNode(child)
+			for _, m := range childMatches {
+				shiftedPath := []int{idx}
+				shiftedPath = append(shiftedPath, m.NodePath...)
+				shiftedCaps := []*RelativeQueryCapture{}
+				for _, c := range m.Captures {
+					shiftedCapPath := []int{idx}
+					shiftedCapPath = append(shiftedCapPath, c.NodePath...)
+					shiftedCaps = append(shiftedCaps, &RelativeQueryCapture{
+						Name:     c.Name,
+						NodePath: shiftedCapPath,
+					})
+				}
+				localMatches = append(localMatches, &RelativeQueryMatch{
+					PatternIndex: m.PatternIndex,
+					NodePath:     shiftedPath,
+					Captures:     shiftedCaps,
+				})
+			}
+		}
+	}
+	cacheMap[cacheKey] = localMatches
+	return localMatches
+}
+
+func (q *CSTQuery) Run(ast *RedNode) []*QueryMatch {
+	if ast == nil {
+		return []*QueryMatch{}
+	}
+	cached := q.GetMatchesForNode(ast)
+	results := []*QueryMatch{}
+	for _, rel := range cached {
+		matchNode := resolveNodePath(ast, rel.NodePath)
+		caps := []*QueryCapture{}
+		for _, cap := range rel.Captures {
+			caps = append(caps, &QueryCapture{
+				Name: cap.Name,
+				Node: resolveNodePath(ast, cap.NodePath),
+			})
+		}
+		results = append(results, &QueryMatch{
+			PatternIndex: rel.PatternIndex,
+			Node:         matchNode,
+			Captures:     caps,
+		})
+	}
+	return results
+}
+
+func parsePredicateOperator(op string) QueryPredicateOperator {
+	switch op {
+	case "#eq?":
+		return QueryPredicateOperatorEq
+	case "#not-eq?":
+		return QueryPredicateOperatorNotEq
+	case "#match?":
+		return QueryPredicateOperatorMatch
+	default:
+		return QueryPredicateOperatorUnknown
+	}
+}
+
+// evaluatePredicates has a startIndex default in C#, so it is variadic.
+func evaluatePredicates(pat *QueryPattern, captures []*QueryCapture, startIndex ...int) bool {
+	if len(pat.Predicates) == 0 {
+		return true
+	}
+	start := 0
+	if len(startIndex) > 0 {
+		start = startIndex[0]
+	}
+	for _, pred := range pat.Predicates {
+		// Iterating instead of Where(...).ToList(): no allocation per
+		// predicate, and only the captures added since the pattern began.
+		for i := start; i < len(captures); i++ {
+			cap := captures[i]
+			if cap.Name != pred.Capture {
+				continue
+			}
+			val := getNodeText(cap.Node)
+			switch pred.Operator {
+			case QueryPredicateOperatorEq:
+				if val != pred.Value {
+					return false
+				}
+			case QueryPredicateOperatorNotEq:
+				if val == pred.Value {
+					return false
+				}
+			case QueryPredicateOperatorMatch:
+				r, ok := tryCompiledPattern(pred)
+				if !ok {
+					return false
+				}
+				if !r.MatchString(val) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// tryCompiledPattern reproduces the C# try/catch around CompiledPattern: an
+// invalid pattern fails the predicate instead of aborting the query.
+func tryCompiledPattern(pred *QueryPredicate) (r *regexp.Regexp, ok bool) {
+	defer func() {
+		if recover() != nil {
+			r = nil
+			ok = false
+		}
+	}()
+	return pred.CompiledPattern(), true
+}
+
+func getNodeText(n *RedNode) string {
+	if n == nil {
+		return ""
+	}
+	return n.Value()
+}
+
+// CandInfo is the nested public class CSTQuery.CandInfo; nested types move
+// to package scope in Go.
+type CandInfo struct {
+	Node     *RedNode
+	IsDirect bool
+}
+
+// candidateFrame is the private nested struct CandidateCursor.Frame.
+type candidateFrame struct {
+	Nodes    []*RedNode
+	Index    int
+	IsDirect bool
+}
+
+// CandidateCursor is the nested public sealed class
+// CSTQuery.CandidateCursor: a pre-order walk over structural nodes,
+// materialized on demand. Matching only needs candidates up to the position
+// it is testing, so a failed pattern at a shallow node no longer walks its
+// whole subtree (the eager version was O(subtree) per node and O(n^2)
+// overall on typical queries).
+type CandidateCursor struct {
+	items     []*CandInfo
+	stack     []candidateFrame
+	exhausted bool
+}
+
+func NewCandidateCursor(nodes []*RedNode) *CandidateCursor {
+	return &CandidateCursor{
+		items: []*CandInfo{},
+		stack: []candidateFrame{{Nodes: slices.Clone(nodes), Index: 0, IsDirect: true}},
+	}
+}
+
+// Ensure materializes up to index; false when the stream is shorter.
+func (c *CandidateCursor) Ensure(index int) bool {
+	for len(c.items) <= index && !c.exhausted {
+		c.step()
+	}
+	return index < len(c.items)
+}
+
+func (c *CandidateCursor) Get(index int) *CandInfo { return c.items[index] }
+
+func isWrapper(n *RedNode) bool {
+	return n.Green.Structure == NodeStructureZeroOrMore || n.Green.Structure == NodeStructureOneOrMore
+}
+
+func (c *CandidateCursor) step() {
+	for len(c.stack) > 0 {
+		top := len(c.stack) - 1
+		frame := c.stack[top]
+		if frame.Index >= len(frame.Nodes) {
+			c.stack = c.stack[:top]
+			continue
+		}
+		node := frame.Nodes[frame.Index]
+		frame.Index++
+		c.stack[top] = frame
+		if node == nil {
+			continue
+		}
+		if isWrapper(node) {
+			// Flatten wrappers in place instead of recursing into them.
+			c.stack = append(c.stack, candidateFrame{Nodes: node.Children(), Index: 0, IsDirect: frame.IsDirect})
+			continue
+		}
+		c.items = append(c.items, &CandInfo{Node: node, IsDirect: frame.IsDirect})
+		c.stack = append(c.stack, candidateFrame{Nodes: node.Children(), Index: 0, IsDirect: false})
+		return
+	}
+	c.exhausted = true
+}
+
+// GetPreOrderCandidates is the static CSTQuery.GetPreOrderCandidates.
+func GetPreOrderCandidates(nodes []*RedNode) []*CandInfo {
+	cursor := NewCandidateCursor(nodes)
+	result := []*CandInfo{}
+	for i := 0; cursor.Ensure(i); i++ {
+		result = append(result, cursor.Get(i))
+	}
+	return result
+}
+
+// CaptureStack is the nested private sealed class CSTQuery.CaptureStack:
+// capture stack mutated in place, so backtracking truncates it back to a
+// saved mark instead of copying the capture list for every candidate.
+type CaptureStack struct {
+	items []*QueryCapture
+}
+
+func NewCaptureStack() *CaptureStack { return &CaptureStack{items: []*QueryCapture{}} }
+
+func (s *CaptureStack) Mark() int { return len(s.items) }
+
+func (s *CaptureStack) Push(capture *QueryCapture) { s.items = append(s.items, capture) }
+
+func (s *CaptureStack) Rollback(mark int) {
+	if len(s.items) > mark {
+		s.items = s.items[:mark]
+	}
+}
+
+// Since returns a view of the items added since mark; the C# GetRange copy is
+// never mutated by its callers.
+func (s *CaptureStack) Since(mark int) []*QueryCapture {
+	return s.items[mark:]
+}
+
+func (s *CaptureStack) Snapshot() []*QueryCapture {
+	return slices.Clone(s.items)
+}
+
+// Normalizing names allocates, and the same handful of names is checked
+// against every node, so results are memoized. The ConcurrentDictionary
+// becomes a mutex-guarded map.
+var (
+	normalizedNameCacheMu sync.Mutex
+	normalizedNameCache   = map[string]string{}
+)
+
+// NormalizeQueryName is the static CSTQuery.NormalizeQueryName; a null name
+// maps to "".
+func NormalizeQueryName(name string) string {
+	if name == "" {
+		return ""
+	}
+	normalizedNameCacheMu.Lock()
+	v, ok := normalizedNameCache[name]
+	normalizedNameCacheMu.Unlock()
+	if ok {
+		return v
+	}
+	v = strings.ReplaceAll(strings.ToLower(name), "_", "")
+	normalizedNameCacheMu.Lock()
+	normalizedNameCache[name] = v
+	normalizedNameCacheMu.Unlock()
+	return v
+}
+
+// matchChildren has two optional parameters in C#, so callers pass
+// ruleTokenNames and repeating explicitly here.
+func matchChildren(
+	parent *RedNode,
+	candidates *CandidateCursor,
+	childPatterns []*QueryPattern,
+	childIdx int,
+	nodeIdx int,
+	captures *CaptureStack,
+	ruleTokenNames map[int]string,
+	repeating bool,
+) bool {
+	if childIdx >= len(childPatterns) {
+		return true
+	}
+	pat := childPatterns[childIdx]
+	// Inside a repeat the pattern behaves like '*': zero or more.
+	q := pat.Quantifier
+	if repeating {
+		q = '*'
+	}
+	isDescendantPat := pat.IsDescendant
+	if pat.Field != "" {
+		fieldPath := pat.GetFieldProperty(reflect.TypeOf(parent).Elem())
+		var targetVal any
+		if fieldPath != nil {
+			targetVal = reflect.ValueOf(parent).Elem().FieldByIndex(fieldPath).Interface()
+		}
+		if targetVal != nil {
+			// The C# is-check matches any RedNode subclass; with struct
+			// embedding the field must hold *RedNode (or []*RedNode).
+			targetNodes := []*RedNode{}
+			if an, ok := targetVal.(*RedNode); ok {
+				targetNodes = append(targetNodes, an)
+			} else if en, ok := targetVal.([]*RedNode); ok {
+				targetNodes = append(targetNodes, en...)
+			}
+			for _, tn := range targetNodes {
+				mark := captures.Mark()
+				if matchPattern(tn, pat, captures, ruleTokenNames) &&
+					matchChildren(parent, candidates, childPatterns, childIdx+1, nodeIdx, captures, ruleTokenNames, false) {
+					return true
+				}
+				captures.Rollback(mark)
+			}
+		}
+		// A '*' or '?' quantifier implies the field is optional.
+		if q == '*' || q == '?' {
+			return matchChildren(parent, candidates, childPatterns, childIdx+1, nodeIdx, captures, ruleTokenNames, false)
+		}
+		return false
+	}
+	for i := nodeIdx; candidates.Ensure(i); i++ {
+		cand := candidates.Get(i)
+		if !isDescendantPat && !cand.IsDirect {
+			continue
+		}
+		mark := captures.Mark()
+		if matchPattern(cand.Node, pat, captures, ruleTokenNames) {
+			if q == '*' || q == '+' {
+				// Greedily repeat, then fall through to the next
+				// pattern once the repeat is exhausted.
+				if matchChildren(parent, candidates, childPatterns, childIdx, i+1, captures, ruleTokenNames, true) {
+					return true
+				}
+			} else if matchChildren(parent, candidates, childPatterns, childIdx+1, i+1, captures, ruleTokenNames, false) {
+				return true
+			}
+		}
+		captures.Rollback(mark)
+	}
+	if q == '*' || q == '?' {
+		return matchChildren(parent, candidates, childPatterns, childIdx+1, nodeIdx, captures, ruleTokenNames, false)
+	}
+	return false
+}
+
+// matchPattern matches one pattern against one node. Atomic: on failure the
+// capture stack is rolled back to where it was before the call.
+func matchPattern(node *RedNode, pat *QueryPattern, stack *CaptureStack, ruleTokenNames map[int]string) bool {
+	start := stack.Mark()
+	if matchPatternInner(node, pat, stack, ruleTokenNames) {
+		return true
+	}
+	stack.Rollback(start)
+	return false
+}
+
+func matchPatternInner(node *RedNode, pat *QueryPattern, stack *CaptureStack, ruleTokenNames map[int]string) bool {
+	if node == nil && pat.Type != QueryPatternTypeWildcard {
+		return false
+	}
+	start := stack.Mark()
+	if pat.Type == QueryPatternTypeWildcard {
+		if pat.Capture != "" {
+			stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
+		}
+		return evaluatePredicates(pat, stack.Since(start))
+	}
+	if node == nil {
+		return false
+	}
+	if pat.Type == QueryPatternTypeLiteral {
+		textVal := node.Value()
+		if textVal == pat.LiteralValue {
+			if pat.Capture != "" {
+				stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
+			}
+			return evaluatePredicates(pat, stack.Since(start))
+		}
+		return false
+	}
+	if pat.Type == QueryPatternTypeAlternation {
+		for _, alt := range pat.Alternatives {
+			if matchPattern(node, alt, stack, ruleTokenNames) {
+				if pat.Capture != "" {
+					stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
+				}
+				return evaluatePredicates(pat, stack.Since(start))
+			}
+		}
+		return false
+	}
+	if pat.Type == QueryPatternTypeNode {
+		if pat.NodeType != "" && pat.NodeType != "_" {
+			target := NormalizeQueryName(pat.NodeType)
+			// node.GetType().Name cannot see an outer wrapper type through
+			// embedding, so the runtime name of *RedNode ("RedNode") is used.
+			currentType := strings.ReplaceAll(NormalizeQueryName(reflect.TypeOf(node).Elem().Name()), "node", "")
+			nodeTypeName := NormalizeQueryName(fmt.Sprint(node.TypeObject()))
+			ruleTokenName := ""
+			if ruleTokenNames != nil {
+				if rName, ok := ruleTokenNames[node.RuleId()]; ok {
+					ruleTokenName = NormalizeQueryName(rName)
+				}
+			}
+			if currentType != target && nodeTypeName != target && ruleTokenName != target {
+				return false
+			}
+		}
+		if len(pat.Children) > 0 {
+			candidates := NewCandidateCursor(node.Children())
+			if !matchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames, false) {
+				return false
+			}
+		}
+		if pat.Capture != "" {
+			stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
+		}
+		return evaluatePredicates(pat, stack.Since(start))
+	}
+	return false
+}
+
+// ExecutePatternMatch is the static CSTQuery.ExecutePatternMatch; the C#
+// List<QueryCapture> is appended to through a pointer and the optional
+// ruleTokenNames parameter is variadic.
+func ExecutePatternMatch(node *RedNode, pat *QueryPattern, captures *[]*QueryCapture, ruleTokenNames ...map[int]string) bool {
+	var names map[int]string
+	if len(ruleTokenNames) > 0 {
+		names = ruleTokenNames[0]
+	}
+	stack := NewCaptureStack()
+	if !matchPattern(node, pat, stack, names) {
+		return false
+	}
+	*captures = append(*captures, stack.Snapshot()...)
+	return true
+}
+
+// RedNode is the abstract red tree base: C# inheritance becomes an
+// embeddable struct, and the cached ChildrenValue property is kept as an
+// unexported field.
+type RedNode struct {
+	Green  *GreenNode
+	Parent *RedNode
+	Offset int
+
+	valueCache any
+}
+
+func NewRedNode(green *GreenNode, parent *RedNode, offset int) *RedNode {
+	return &RedNode{Green: green, Parent: parent, Offset: offset}
+}
+
+func CreateRedNode(green *GreenNode, parent *RedNode, offset int) *RedNode {
+	if green == nil {
+		return nil
+	}
+	return green.CreateRedNode(parent, offset)
+}
+
+// RuleId is the C# int RuleId => Green.RuleId.
+func (n *RedNode) RuleId() int { return n.Green.RuleId }
+
+// Start is the C# int Start => Offset.
+func (n *RedNode) Start() int { return n.Offset }
+
+// End is the C# int End => Offset + Green.Width.
+func (n *RedNode) End() int { return n.Offset + n.Green.Width }
+
+// TypeObject is the C# object TypeObject => Green.TypeObject.
+func (n *RedNode) TypeObject() any { return n.Green.TypeObject() }
+
+func (n *RedNode) Value() string {
+	val := n.childrenValue()
+	if s, ok := val.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// emptyChildren: terminal nodes have no children, and traversal reads this
+// constantly. Do not mutate.
+var emptyChildren = []*RedNode{}
+
+func (n *RedNode) Children() []*RedNode {
+	val := n.childrenValue()
+	if list, ok := val.([]*RedNode); ok {
+		return list
+	}
+	return emptyChildren
+}
+
+func (n *RedNode) childrenValue() any {
+	if n.valueCache != nil {
+		return n.valueCache
+	}
+	if s, ok := n.Green.Value.(string); ok {
+		n.valueCache = s
+		return n.valueCache
+	}
+	if greenChildren, ok := n.Green.Value.([]*GreenNode); ok {
+		currentOffset := n.Offset
+		redChildren := []*RedNode{}
+		for _, childGreen := range greenChildren {
+			if childGreen != nil {
+				redChildren = append(redChildren, CreateRedNode(childGreen, n, currentOffset))
+				currentOffset += childGreen.Width
+			}
+		}
+		n.valueCache = redChildren
+		return n.valueCache
+	}
+	n.valueCache = ""
+	return n.valueCache
+}
+
+// FindChild ports RedNode.FindChild<T>; Go methods cannot have type
+// parameters, so it is a package-level function. T is matched with a type
+// assertion like Enumerable.OfType<T>.
+func FindChild[T any](n *RedNode) T {
+	var zero T
+	for _, child := range n.Children() {
+		if v, ok := any(child).(T); ok {
+			return v
+		}
+	}
+	return zero
+}
+
+// FindChildren ports RedNode.FindChildren<T>.
+func FindChildren[T any](n *RedNode) []T {
+	result := []T{}
+	for _, child := range n.Children() {
+		if v, ok := any(child).(T); ok {
+			result = append(result, v)
+		}
+	}
+	return result
+}
+
+func (n *RedNode) ReplaceNode(oldNode *RedNode, newNode *RedNode) *RedNode {
+	if oldNode == nil {
+		panic(errors.New("ArgumentNullException: oldNode"))
+	}
+	if n == oldNode {
+		return newNode
+	}
+	path := []*RedNode{}
+	curr := oldNode
+	for curr != nil && curr != n {
+		path = append(path, curr)
+		curr = curr.Parent
+	}
+	if curr != n {
+		return n
+	}
+	var currentNewGreen *GreenNode
+	if newNode != nil {
+		currentNewGreen = newNode.Green
+	}
+	for i := 0; i < len(path); i++ {
+		childNode := path[i]
+		ancestor := childNode.Parent
+		if ancestor == nil {
+			break
+		}
+		if greenList, ok := ancestor.Green.Value.([]*GreenNode); ok {
+			redIndex := slices.Index(ancestor.Children(), childNode)
+			greenIndex := -1
+			nonNullCount := 0
+			for g := 0; g < len(greenList); g++ {
+				if greenList[g] != nil {
+					if nonNullCount == redIndex {
+						greenIndex = g
+						break
+					}
+					nonNullCount++
+				}
+			}
+			if greenIndex != -1 {
+				currentNewGreen = ancestor.Green.ReplaceChildAt(greenIndex, currentNewGreen)
+			} else {
+				currentNewGreen = ancestor.Green.ReplaceChild(childNode.Green, currentNewGreen)
+			}
+		} else {
+			currentNewGreen = ancestor.Green
+		}
+	}
+	return CreateRedNode(currentNewGreen, nil, 0)
+}
+
+// DescendantNodes is the C# iterator method; iter.Seq preserves laziness.
+func (n *RedNode) DescendantNodes() iter.Seq[*RedNode] {
+	return func(yield func(*RedNode) bool) {
+		for _, child := range n.Children() {
+			if child != nil {
+				if !yield(child) {
+					return
+				}
+				for desc := range child.DescendantNodes() {
+					if !yield(desc) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// DescendantNodesAndSelf is the C# iterator method.
+func (n *RedNode) DescendantNodesAndSelf() iter.Seq[*RedNode] {
+	return func(yield func(*RedNode) bool) {
+		if !yield(n) {
+			return
+		}
+		for desc := range n.DescendantNodes() {
+			if !yield(desc) {
+				return
+			}
+		}
+	}
+}
+
+func (n *RedNode) AsText() string    { return n.Green.AsText() }
+func (n *RedNode) AsLiteral() string { return n.Green.AsLiteral() }
+func (n *RedNode) AsInteger() int    { return n.Green.AsInteger() }
+func (n *RedNode) AsFloat() float32  { return n.Green.AsFloat() }
+func (n *RedNode) AsByte() byte      { return n.Green.AsByte() }
+func (n *RedNode) AsSByte() int8     { return n.Green.AsSByte() }
+func (n *RedNode) AsInt16() int16    { return n.Green.AsInt16() }
+func (n *RedNode) AsUInt16() uint16  { return n.Green.AsUInt16() }
+func (n *RedNode) AsInt32() int      { return n.Green.AsInt32() }
+func (n *RedNode) AsUInt32() uint32  { return n.Green.AsUInt32() }
+func (n *RedNode) AsInt64() int64    { return n.Green.AsInt64() }
+func (n *RedNode) AsUInt64() uint64  { return n.Green.AsUInt64() }
+func (n *RedNode) AsSingle() float32 { return n.Green.AsSingle() }
+func (n *RedNode) AsDouble() float64 { return n.Green.AsDouble() }
+func (n *RedNode) AsBoolean() bool   { return n.Green.AsBoolean() }

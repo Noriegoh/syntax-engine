@@ -1,0 +1,3640 @@
+// C++20 port of the hand-written C# parser runtime template (csharp-core.txt).
+//
+// Porting conventions - only the mechanical changes C# -> C++ requires; the
+// parser logic, control flow and comments are unchanged:
+//   * interface                        -> abstract class with a virtual destructor
+//   * property { get; }/{ get; set; }   -> public field (computed ones -> getX())
+//   * int? / char?                     -> std::optional<int> / std::optional<char>
+//   * List<T>                          -> std::vector<T>
+//   * Dictionary<K,V>                  -> std::unordered_map<K,V>
+//   * HashSet<T>                       -> std::unordered_set<T>
+//   * KeyValuePair<K,V>                -> std::pair<K,V>
+//   * string / ReadOnlyMemory<char>     -> std::string / std::string_view
+//   * object Value (green/red)         -> std::variant of the exact runtime shapes
+//   * ref/out parameters               -> C++ references (a nullable out
+//                                         ParseResult becomes ParseResultPtr&,
+//                                         since C++ has no null references)
+//   * class references                 -> pointers (nullable) or std::shared_ptr (owned)
+//   * GreenNode/RedNode                -> std::shared_ptr (the C# relies on the GC)
+//   * InvalidOperationException        -> std::logic_error
+//   * ArgumentNullException            -> std::invalid_argument
+//   * OperationCanceledException       -> OperationCanceledException (defined below)
+//   * [MethodImpl(AggressiveInlining)]  -> dropped
+//
+// C# string is a UTF-16 sequence; the port uses std::string, i.e. one char per
+// text element, so generated code supplies byte (UTF-8) text.
+//
+// C# resolves type references in any order; C++ needs declarations before use,
+// so a few type blocks are emitted in dependency order (RedNode before
+// ParseResult, ParserExtensions after the types its bodies construct). Members,
+// names and bodies are unchanged.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <regex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <typeinfo>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace __NAMESPACE_NAME__
+{
+    // ------------------------------------------------------------------
+    // C++ stand-ins for the .NET framework types used by the C# source.
+    // ------------------------------------------------------------------
+
+    // C# OperationCanceledException.
+    class OperationCanceledException : public std::runtime_error
+    {
+    public:
+        OperationCanceledException() : std::runtime_error("The operation was canceled.") {}
+    };
+
+    // C# System.Threading.CancellationToken: a struct handle over a shared
+    // cancellation source. The port keeps a shared atomic flag; copies of the
+    // token observe the same source, like the .NET struct.
+    class CancellationToken
+    {
+    public:
+        CancellationToken() = default;
+        explicit CancellationToken(std::shared_ptr<std::atomic<bool>> flag) : _flag(std::move(flag)) {}
+
+        static CancellationToken None; // defined after the class: C++ needs the complete type
+
+        bool IsCancellationRequested() const { return _flag != nullptr && _flag->load(); }
+        void ThrowIfCancellationRequested() const
+        {
+            if (IsCancellationRequested()) throw OperationCanceledException();
+        }
+
+    private:
+        std::shared_ptr<std::atomic<bool>> _flag;
+    };
+    inline CancellationToken CancellationToken::None;
+
+    // C# System.Diagnostics.Stopwatch: monotonic timestamps plus the tick
+    // frequency used to convert them to milliseconds.
+    struct Stopwatch
+    {
+        static int64_t GetTimestamp()
+        {
+            return static_cast<int64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        }
+        static constexpr int64_t Frequency =
+            static_cast<int64_t>(std::chrono::steady_clock::period::den) /
+            static_cast<int64_t>(std::chrono::steady_clock::period::num);
+    };
+
+    class GreenNode;
+    using GreenNodePtr = std::shared_ptr<GreenNode>;
+    class RedNode;
+    using RedNodePtr = std::shared_ptr<RedNode>;
+    class ParseResult;
+    using ParseResultPtr = std::shared_ptr<ParseResult>;
+
+    // C# `object Value` holds a string, a List<GreenNode> or (defensively) a
+    // single GreenNode. std::variant keeps exactly those runtime shapes
+    // type-safe instead of an untyped std::any.
+    using GreenValue = std::variant<std::monostate, std::string, std::vector<GreenNodePtr>, GreenNodePtr>;
+
+    // C# obtains enum member names through Enum.ToString() (reflection). C++
+    // has no reflection, so the boxed NodeType enum is represented by its text:
+    // the fallback prints the numeric value and generated code can specialize
+    // this trait to return the real NodeType member names used by CST queries.
+    template <typename TEnum>
+    struct EnumTraits
+    {
+        static std::string ToString(TEnum value)
+        {
+            return std::to_string(static_cast<long long>(value));
+        }
+    };
+
+    // Small stand-ins for the .NET BCL string calls used by the C# source.
+    namespace detail
+    {
+        inline std::string ToLowerInvariant(std::string value)
+        {
+            for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return value;
+        }
+        inline std::string ReplaceAll(std::string value, const std::string& from, const std::string& to)
+        {
+            if (from.empty()) return value;
+            std::string result;
+            std::string::size_type pos = 0;
+            while (true)
+            {
+                auto next = value.find(from, pos);
+                if (next == std::string::npos) break;
+                result.append(value, pos, next - pos);
+                result += to;
+                pos = next + from.size();
+            }
+            result.append(value, pos, std::string::npos);
+            return result;
+        }
+        inline std::string Trim(const std::string& value)
+        {
+            std::string::size_type begin = 0;
+            std::string::size_type end = value.size();
+            while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) begin++;
+            while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) end--;
+            return value.substr(begin, end - begin);
+        }
+        inline std::string Join(const std::string& separator, const std::vector<std::string>& values)
+        {
+            std::string result;
+            for (size_t i = 0; i < values.size(); i++)
+            {
+                if (i > 0) result += separator;
+                result += values[i];
+            }
+            return result;
+        }
+        inline bool StartsWith(const std::string& value, const std::string& prefix)
+        {
+            return value.compare(0, prefix.size(), prefix) == 0;
+        }
+        inline bool EqualsIgnoreCase(const std::string& left, const std::string& right)
+        {
+            if (left.size() != right.size()) return false;
+            for (size_t i = 0; i < left.size(); i++)
+            {
+                if (std::tolower(static_cast<unsigned char>(left[i])) != std::tolower(static_cast<unsigned char>(right[i]))) return false;
+            }
+            return true;
+        }
+    }
+
+    class ITextDocument
+    {
+    public:
+        virtual ~ITextDocument() = default;
+        // C#: int Length { get; }
+        virtual int getLength() const = 0;
+        // C#: ReadOnlyMemory<char> GetText(int start, int length). A non-owning
+        // view: no allocation per access, like the C# memory slice.
+        virtual std::string_view GetText(int start, int length) const = 0;
+        // C#: char this[int index] { get; } (the indexer).
+        virtual char operator[](int index) const = 0;
+        virtual int GetLineEnd(int offset) const = 0;
+        virtual int GetLineEnding(int offset) const = 0;
+    };
+
+    /// <summary>Trie of lowercased literal prefixes for keyword dispatch;
+    /// leaves carry the alternative indices whose required prefix ends there.</summary>
+    class KeywordTrieNode
+    {
+    public:
+        std::unordered_map<int, KeywordTrieNode> Children;
+        std::vector<int> Alternatives;
+        /// <summary>Alternatives that must always be attempted (no literal start,
+        /// regex-led, or nullable), as a bit mask.</summary>
+        uint64_t AlwaysMask = 0;
+        /// <summary>Any literal starts with whitespace: the post-whitespace probe
+        /// is then unsafe (the token could start inside the run).</summary>
+        bool HasWhitespaceLiteral = false;
+
+        static KeywordTrieNode Build(const std::vector<std::pair<std::string, int>>& literals, uint64_t alwaysMask, bool hasWhitespaceLiteral)
+        {
+            KeywordTrieNode root;
+            root.AlwaysMask = alwaysMask;
+            root.HasWhitespaceLiteral = hasWhitespaceLiteral;
+            for (const auto& kv : literals)
+            {
+                if (kv.first.empty()) continue;
+                KeywordTrieNode* node = &root;
+                for (char ch : kv.first)
+                {
+                    int code = std::tolower(static_cast<unsigned char>(ch));
+                    auto it = node->Children.find(code);
+                    if (it == node->Children.end())
+                    {
+                        // References into an unordered_map stay valid across rehashing.
+                        it = node->Children.emplace(code, KeywordTrieNode()).first;
+                    }
+                    node = &it->second;
+                }
+                if (std::find(node->Alternatives.begin(), node->Alternatives.end(), kv.second) == node->Alternatives.end())
+                {
+                    node->Alternatives.push_back(kv.second);
+                }
+            }
+            return root;
+        }
+    };
+
+    // C# enums -> C++ enum class: unscoped enumerators of NodeStructure and
+    // QueryPatternType would otherwise collide (Literal, Node) in one namespace.
+    enum class NodeStructure
+    {
+        Literal,
+        Token,
+        Eof,
+        ErrorNode,
+        ZeroOrMore,
+        OneOrMore,
+        Node
+    };
+
+    /// <summary>One expected-rule entry: both the static table data and the
+    /// per-error payload. A readonly struct keeps table arrays and payload
+    /// lists allocation-free per entry.</summary>
+    struct ExpectedRule
+    {
+        int RuleId = 0;
+        std::string Description;
+        std::string ElementName;
+    };
+
+    class ParseError
+    {
+    public:
+        std::string Message;
+        int Offset = 0;
+        std::optional<int> RecoveredOffset;
+        // C# nullable List<ExpectedRule>: null and empty are both "no payload".
+        std::vector<ExpectedRule> ExpectedRules;
+    };
+
+    class GreenNode : public std::enable_shared_from_this<GreenNode>
+    {
+    public:
+        int Id = 0;
+        NodeStructure Structure;
+        GreenValue Value; // string or List<GreenNode>
+        int RuleId = 0;
+        int Width = 0;
+
+        virtual ~GreenNode() = default;
+
+        // C#: public abstract object TypeObject { get; } - the boxed NodeType enum.
+        virtual std::string getTypeObject() const = 0;
+
+    protected:
+        GreenNode(const GreenValue& value, int ruleId, int width, NodeStructure structure)
+        {
+            Id = ++_nextGreenNodeId; // C#: Interlocked.Increment(ref _nextGreenNodeId)
+            Value = value;
+            RuleId = ruleId;
+            Width = width;
+            Structure = structure;
+        }
+
+    private:
+        // C#: private static int _nextGreenNodeId = 0 (Interlocked.Increment).
+        inline static std::atomic<int> _nextGreenNodeId{0};
+
+    public:
+        virtual GreenNodePtr CreateWith(NodeStructure structure, const GreenValue& value, int width) = 0;
+        virtual RedNodePtr CreateRedNode(RedNodePtr parent, int offset) = 0;
+
+        GreenNodePtr ReplaceChild(GreenNodePtr oldChild, GreenNodePtr newChild)
+        {
+            if (auto* list = std::get_if<std::vector<GreenNodePtr>>(&Value))
+            {
+                std::vector<GreenNodePtr> newList;
+                newList.reserve(list->size());
+                int wDiff = 0;
+                bool found = false;
+                for (auto& child : *list)
+                {
+                    if (!found && child == oldChild)
+                    {
+                        if (newChild != nullptr) newList.push_back(newChild);
+                        wDiff = (newChild != nullptr ? newChild->Width : 0) - (oldChild != nullptr ? oldChild->Width : 0);
+                        found = true;
+                    }
+                    else
+                    {
+                        newList.push_back(child);
+                    }
+                }
+                if (found)
+                {
+                    return CreateWith(Structure, newList, Width + wDiff);
+                }
+            }
+            // C# returns `this`; nodes are shared_ptr-owned, so recover the handle.
+            return shared_from_this();
+        }
+
+        GreenNodePtr ReplaceChildAt(int index, GreenNodePtr newChild)
+        {
+            if (auto* list = std::get_if<std::vector<GreenNodePtr>>(&Value))
+            {
+                if (index < 0 || index >= static_cast<int>(list->size())) return shared_from_this();
+                std::vector<GreenNodePtr> newList(*list);
+                GreenNodePtr oldChild = newList[index];
+                newList[index] = newChild;
+                int wDiff = (newChild != nullptr ? newChild->Width : 0) - (oldChild != nullptr ? oldChild->Width : 0);
+                return CreateWith(Structure, newList, Width + wDiff);
+            }
+            return shared_from_this();
+        }
+
+    protected:
+        std::string EnsureTerminal()
+        {
+            if (auto* str = std::get_if<std::string>(&Value)) return *str;
+            throw std::logic_error("This operation is only valid on a terminal token.");
+        }
+
+    public:
+        std::string AsText() { return EnsureTerminal(); }
+        std::string AsLiteral() { return EnsureTerminal(); }
+        int AsInteger() { return std::stoi(EnsureTerminal()); }
+        float AsFloat() { return std::stof(EnsureTerminal()); }
+        uint8_t AsByte() { return static_cast<uint8_t>(std::stoul(EnsureTerminal())); }
+        int8_t AsSByte() { return static_cast<int8_t>(std::stoi(EnsureTerminal())); }
+        int16_t AsInt16() { return static_cast<int16_t>(std::stoi(EnsureTerminal())); }
+        uint16_t AsUInt16() { return static_cast<uint16_t>(std::stoul(EnsureTerminal())); }
+        int AsInt32() { return std::stoi(EnsureTerminal()); }
+        uint32_t AsUInt32() { return static_cast<uint32_t>(std::stoul(EnsureTerminal())); }
+        int64_t AsInt64() { return std::stoll(EnsureTerminal()); }
+        uint64_t AsUInt64() { return std::stoull(EnsureTerminal()); }
+        float AsSingle() { return std::stof(EnsureTerminal()); }
+        double AsDouble() { return std::stod(EnsureTerminal()); }
+        bool AsBoolean()
+        {
+            // C# bool.Parse accepts case-insensitive "true"/"false".
+            const std::string text = EnsureTerminal();
+            if (detail::EqualsIgnoreCase(text, "true")) return true;
+            if (detail::EqualsIgnoreCase(text, "false")) return false;
+            throw std::invalid_argument("String was not recognized as a valid Boolean.");
+        }
+    };
+
+    // C# declares GreenNode<TNodeType> next to GreenNode; C++ forbids two types
+    // with the same name differing only in template arity, so the generic
+    // variant is renamed (as the Java port does).
+    template <typename TNodeType>
+    class TypedGreenNode : public GreenNode
+    {
+        static_assert(std::is_enum_v<TNodeType>, "TNodeType must be an enum (C#: where TNodeType : struct, System.Enum)");
+
+    public:
+        TNodeType Type;
+
+        std::string getTypeObject() const override { return EnumTraits<TNodeType>::ToString(Type); }
+
+    protected:
+        TypedGreenNode(const GreenValue& value, int ruleId, int width, TNodeType type, NodeStructure structure)
+            : GreenNode(value, ruleId, width, structure)
+        {
+            Type = type;
+        }
+    };
+
+    template <typename TNodeType>
+    struct GreenNodeKey
+    {
+        TNodeType Type{};
+        NodeStructure Structure{};
+        int Width = 0;
+        GreenValue Value;
+
+        GreenNodeKey() = default;
+        GreenNodeKey(TNodeType type, NodeStructure structure, int width, const GreenValue& value)
+            : Type(type), Structure(structure), Width(width), Value(value) {}
+
+        // C# IEquatable<GreenNodeKey<TNodeType>>.Equals.
+        bool Equals(const GreenNodeKey& other) const
+        {
+            if (!(Type == other.Type) || Structure != other.Structure || Width != other.Width)
+            {
+                return false;
+            }
+            bool valueNull = std::holds_alternative<std::monostate>(Value);
+            bool otherNull = std::holds_alternative<std::monostate>(other.Value);
+            if (valueNull && otherNull) return true;
+            if (valueNull || otherNull) return false;
+            if (auto* s1 = std::get_if<std::string>(&Value))
+            {
+                auto* s2 = std::get_if<std::string>(&other.Value);
+                return s2 != nullptr && *s1 == *s2;
+            }
+            if (auto* l1 = std::get_if<std::vector<GreenNodePtr>>(&Value))
+            {
+                auto* l2 = std::get_if<std::vector<GreenNodePtr>>(&other.Value);
+                if (l2 == nullptr) return false;
+                if (l1->size() != l2->size()) return false;
+                for (size_t i = 0; i < l1->size(); i++)
+                {
+                    const GreenNodePtr& e1 = (*l1)[i];
+                    const GreenNodePtr& e2 = (*l2)[i];
+                    if (e1 == nullptr && e2 == nullptr) continue;
+                    if (e1 == nullptr || e2 == nullptr || e1->Id != e2->Id) return false;
+                }
+                return true;
+            }
+            // C# fallback Value.Equals(other.Value): reference equality for the
+            // remaining shape (a single GreenNode).
+            if (auto* n1 = std::get_if<GreenNodePtr>(&Value))
+            {
+                auto* n2 = std::get_if<GreenNodePtr>(&other.Value);
+                return n2 != nullptr && *n1 == *n2;
+            }
+            return false;
+        }
+
+        bool operator==(const GreenNodeKey& other) const { return Equals(other); }
+
+        // C#: public override int GetHashCode() with unchecked arithmetic. The
+        // port uses uint32_t so the wrap is well defined (signed overflow is UB).
+        int GetHashCode() const
+        {
+            uint32_t hash = 17;
+            hash = hash * 23 + static_cast<uint32_t>(std::hash<TNodeType>{}(Type));
+            hash = hash * 23 + static_cast<uint32_t>(Structure);
+            hash = hash * 23 + static_cast<uint32_t>(Width);
+            if (auto* s = std::get_if<std::string>(&Value))
+            {
+                hash = hash * 23 + static_cast<uint32_t>(std::hash<std::string>{}(*s));
+            }
+            else if (auto* list = std::get_if<std::vector<GreenNodePtr>>(&Value))
+            {
+                for (auto& child : *list)
+                {
+                    hash = hash * 23 + static_cast<uint32_t>(child != nullptr ? child->Id : 0);
+                }
+            }
+            else if (auto* single = std::get_if<GreenNodePtr>(&Value))
+            {
+                hash = hash * 23 + static_cast<uint32_t>(std::hash<const GreenNode*>{}(single->get()));
+            }
+            return static_cast<int>(hash);
+        }
+    };
+
+    class RedNode : public std::enable_shared_from_this<RedNode>
+    {
+    public:
+        GreenNodePtr Green;
+        // C# keeps a strong parent reference and relies on the GC for cycles.
+        // shared_ptr would leak every tree through parent <-> cached children,
+        // so the back reference is weak; children stay strongly owned by the
+        // parent's _valueCache. Red nodes must therefore be created with
+        // std::make_shared (shared_from_this is used for child creation).
+        std::weak_ptr<RedNode> Parent;
+        int Offset = 0;
+
+        // C#: public object TypeObject => Green.TypeObject;
+        std::string getTypeObject() const { return Green->getTypeObject(); }
+
+    private:
+        // C# object _valueCache = null: a cached string or List<RedNode>.
+        using RedValue = std::variant<std::monostate, std::string, std::vector<RedNodePtr>>;
+        RedValue _valueCache;
+
+    public:
+        RedNode(GreenNodePtr green, RedNodePtr parent, int offset)
+        {
+            Green = green;
+            Parent = parent;
+            Offset = offset;
+        }
+
+        static RedNodePtr CreateRedNode(GreenNodePtr green, RedNodePtr parent, int offset)
+        {
+            if (green == nullptr) return nullptr;
+            return green->CreateRedNode(parent, offset);
+        }
+
+        // C#: public int RuleId => Green.RuleId;
+        int getRuleId() const { return Green->RuleId; }
+        // C#: public int Start => Offset;
+        int getStart() const { return Offset; }
+        // C#: public int End => Offset + Green.Width;
+        int getEnd() const { return Offset + Green->Width; }
+        std::string getValue()
+        {
+            auto& val = ChildrenValue();
+            if (auto* s = std::get_if<std::string>(&val)) return *s;
+            return std::string();
+        }
+        // Shared: terminal nodes have no children, and traversal reads this
+        // property constantly. Do not mutate.
+        inline static std::vector<RedNodePtr> EmptyChildren;
+        const std::vector<RedNodePtr>& Children()
+        {
+            auto& val = ChildrenValue();
+            if (auto* list = std::get_if<std::vector<RedNodePtr>>(&val)) return *list;
+            return EmptyChildren;
+        }
+
+        // C++-specific: C# reads red-node fields through reflection (see
+        // QueryPattern.GetFieldProperty). C++ has no reflection, so generated
+        // red-node subclasses override this to expose a named field as nodes.
+        virtual std::vector<RedNodePtr> GetFieldNodes(const std::string&) { return {}; }
+
+    private:
+        RedValue& ChildrenValue()
+        {
+            if (!std::holds_alternative<std::monostate>(_valueCache)) return _valueCache;
+            if (auto* s = std::get_if<std::string>(&Green->Value))
+            {
+                _valueCache = *s;
+                return _valueCache;
+            }
+            if (auto* greenChildren = std::get_if<std::vector<GreenNodePtr>>(&Green->Value))
+            {
+                int currentOffset = Offset;
+                std::vector<RedNodePtr> redChildren;
+                for (auto& childGreen : *greenChildren)
+                {
+                    if (childGreen != nullptr)
+                    {
+                        redChildren.push_back(CreateRedNode(childGreen, shared_from_this(), currentOffset));
+                        currentOffset += childGreen->Width;
+                    }
+                }
+                _valueCache = redChildren;
+                return _valueCache;
+            }
+            _valueCache = std::string();
+            return _valueCache;
+        }
+
+    public:
+        template <typename T> requires std::is_base_of_v<RedNode, T>
+        std::shared_ptr<T> FindChild()
+        {
+            for (auto& child : Children())
+            {
+                auto typed = std::dynamic_pointer_cast<T>(child);
+                if (typed != nullptr) return typed;
+            }
+            return nullptr;
+        }
+        template <typename T> requires std::is_base_of_v<RedNode, T>
+        std::vector<std::shared_ptr<T>> FindChildren()
+        {
+            std::vector<std::shared_ptr<T>> result;
+            for (auto& child : Children())
+            {
+                auto typed = std::dynamic_pointer_cast<T>(child);
+                if (typed != nullptr) result.push_back(typed);
+            }
+            return result;
+        }
+        RedNodePtr ReplaceNode(RedNodePtr oldNode, RedNodePtr newNode)
+        {
+            if (oldNode == nullptr) throw std::invalid_argument("oldNode");
+            RedNodePtr self = shared_from_this();
+            if (self == oldNode) return newNode;
+            std::vector<RedNodePtr> path;
+            RedNodePtr curr = oldNode;
+            while (curr != nullptr && curr != self)
+            {
+                path.push_back(curr);
+                curr = curr->Parent.lock();
+            }
+            if (curr != self)
+            {
+                return self;
+            }
+            GreenNodePtr currentNewGreen = newNode != nullptr ? newNode->Green : nullptr;
+            for (size_t i = 0; i < path.size(); i++)
+            {
+                RedNodePtr childNode = path[i];
+                RedNodePtr ancestor = childNode->Parent.lock();
+                if (ancestor == nullptr) break;
+                if (auto* greenList = std::get_if<std::vector<GreenNodePtr>>(&ancestor->Green->Value))
+                {
+                    const auto& children = ancestor->Children();
+                    auto found = std::find(children.begin(), children.end(), childNode);
+                    int redIndex = found != children.end() ? static_cast<int>(std::distance(children.begin(), found)) : -1;
+                    int greenIndex = -1;
+                    int nonNullCount = 0;
+                    for (int g = 0; g < static_cast<int>(greenList->size()); g++)
+                    {
+                        if ((*greenList)[g] != nullptr)
+                        {
+                            if (nonNullCount == redIndex)
+                            {
+                                greenIndex = g;
+                                break;
+                            }
+                            nonNullCount++;
+                        }
+                    }
+                    if (greenIndex != -1)
+                    {
+                        currentNewGreen = ancestor->Green->ReplaceChildAt(greenIndex, currentNewGreen);
+                    }
+                    else
+                    {
+                        currentNewGreen = ancestor->Green->ReplaceChild(childNode->Green, currentNewGreen);
+                    }
+                }
+                else
+                {
+                    currentNewGreen = ancestor->Green;
+                }
+            }
+            return CreateRedNode(currentNewGreen, nullptr, 0);
+        }
+        // C# yields lazily (IEnumerable). C++ has no yield, so the same
+        // pre-order sequence is materialized into a vector.
+        std::vector<RedNodePtr> DescendantNodes()
+        {
+            std::vector<RedNodePtr> result;
+            for (auto& child : Children())
+            {
+                if (child != nullptr)
+                {
+                    result.push_back(child);
+                    auto descendants = child->DescendantNodes();
+                    result.insert(result.end(), descendants.begin(), descendants.end());
+                }
+            }
+            return result;
+        }
+        std::vector<RedNodePtr> DescendantNodesAndSelf()
+        {
+            std::vector<RedNodePtr> result;
+            result.push_back(shared_from_this());
+            auto descendants = DescendantNodes();
+            result.insert(result.end(), descendants.begin(), descendants.end());
+            return result;
+        }
+
+        std::string AsText() { return Green->AsText(); }
+        std::string AsLiteral() { return Green->AsLiteral(); }
+        int AsInteger() { return Green->AsInteger(); }
+        float AsFloat() { return Green->AsFloat(); }
+        uint8_t AsByte() { return Green->AsByte(); }
+        int8_t AsSByte() { return Green->AsSByte(); }
+        int16_t AsInt16() { return Green->AsInt16(); }
+        uint16_t AsUInt16() { return Green->AsUInt16(); }
+        int AsInt32() { return Green->AsInt32(); }
+        uint32_t AsUInt32() { return Green->AsUInt32(); }
+        int64_t AsInt64() { return Green->AsInt64(); }
+        uint64_t AsUInt64() { return Green->AsUInt64(); }
+        float AsSingle() { return Green->AsSingle(); }
+        double AsDouble() { return Green->AsDouble(); }
+        bool AsBoolean() { return Green->AsBoolean(); }
+    };
+
+    class ParseResult
+    {
+    public:
+        bool Success = false;
+        GreenNodePtr Node;
+        int NewOffset = 0;
+        // C# string Error: null and "" are distinguished (Error == null vs
+        // Error ?? expectedMsg), so the port keeps null as std::nullopt.
+        std::optional<std::string> Error;
+        int RuleId = 0;
+        // Null when the element parse produced no recovered errors: this is
+        // created for every element parse, so an eager empty list is pure garbage.
+        // C# nullable List<ParseError> -> std::vector (null is the empty vector:
+        // every consumer checks the count or maps it).
+        std::vector<ParseError> RecoveredErrors;
+        int DependencyLimit = 0;
+
+    private:
+        RedNodePtr _redNodeCache;
+
+    public:
+        RedNodePtr getRoot()
+        {
+            if (_redNodeCache != nullptr) return _redNodeCache;
+            if (Node == nullptr) return nullptr;
+            _redNodeCache = RedNode::CreateRedNode(Node, nullptr, 0);
+            return _redNodeCache;
+        }
+    };
+
+    class CSTNode
+    {
+    public:
+        int RuleId = 0;
+        int Start = 0;
+        int End = 0;
+        int DependencyLimit = 0;
+        ParseResultPtr Result;
+    };
+
+    class SpatialCSTIndex
+    {
+    public:
+        std::unordered_map<int, std::unordered_map<int, CSTNode>> NodesByOffset;
+        int TotalNodes = 0;
+        std::vector<CSTNode> LastDiscardedNodes;
+
+        virtual ~SpatialCSTIndex() = default;
+
+        virtual bool Has(int ruleId, int offset) const
+        {
+            auto it = NodesByOffset.find(offset);
+            if (it != NodesByOffset.end())
+            {
+                return it->second.find(ruleId) != it->second.end();
+            }
+            return false;
+        }
+        virtual ParseResultPtr Get(int ruleId, int offset) const
+        {
+            auto it = NodesByOffset.find(offset);
+            if (it != NodesByOffset.end())
+            {
+                auto nodeIt = it->second.find(ruleId);
+                if (nodeIt != it->second.end())
+                {
+                    return nodeIt->second.Result;
+                }
+            }
+            return nullptr;
+        }
+        virtual bool TryGet(int ruleId, int offset, ParseResultPtr& cached) const
+        {
+            auto it = NodesByOffset.find(offset);
+            if (it != NodesByOffset.end())
+            {
+                auto nodeIt = it->second.find(ruleId);
+                if (nodeIt != it->second.end())
+                {
+                    cached = nodeIt->second.Result;
+                    return true;
+                }
+            }
+            cached = nullptr;
+            return false;
+        }
+        void Set(int ruleId, int offset, ParseResultPtr result)
+        {
+            int dependencyLimit = result->DependencyLimit;
+            CSTNode node;
+            node.RuleId = ruleId;
+            node.Start = offset;
+            node.End = result->NewOffset;
+            node.DependencyLimit = dependencyLimit;
+            node.Result = result;
+            auto it = NodesByOffset.find(offset);
+            if (it == NodesByOffset.end())
+            {
+                it = NodesByOffset.emplace(offset, std::unordered_map<int, CSTNode>()).first;
+            }
+            if (it->second.find(ruleId) == it->second.end())
+            {
+                TotalNodes++;
+            }
+            it->second[ruleId] = node;
+        }
+        void Clear()
+        {
+            NodesByOffset.clear();
+            TotalNodes = 0;
+            LastDiscardedNodes.clear();
+        }
+        void EvictTainted()
+        {
+            std::unordered_map<int, std::unordered_map<int, CSTNode>> nextNodesByOffset;
+            nextNodesByOffset.reserve(NodesByOffset.size());
+            int nextTotalNodes = 0;
+            for (auto& kvp : NodesByOffset)
+            {
+                for (auto& ruleKvp : kvp.second)
+                {
+                    const CSTNode& node = ruleKvp.second;
+                    ParseResultPtr res = node.Result;
+                    if (res == nullptr || !res->Success || res->Error.has_value() || !res->RecoveredErrors.empty())
+                    {
+                        continue;
+                    }
+                    auto it = nextNodesByOffset.find(kvp.first);
+                    if (it == nextNodesByOffset.end())
+                    {
+                        it = nextNodesByOffset.emplace(kvp.first, std::unordered_map<int, CSTNode>()).first;
+                        it->second.reserve(kvp.second.size());
+                    }
+                    it->second[ruleKvp.first] = node;
+                    nextTotalNodes++;
+                }
+            }
+            NodesByOffset = std::move(nextNodesByOffset);
+            TotalNodes = nextTotalNodes;
+        }
+        void ApplyEdit(int editOffset, int removedLength, int delta)
+        {
+            // Pre-sized like the source index: without capacities the dictionaries
+            // rehash repeatedly per edit, which the sampled profile showed as a
+            // top cost (Array.Copy/Buffer.Memmove under ApplyEdit).
+            std::unordered_map<int, std::unordered_map<int, CSTNode>> nextNodesByOffset;
+            nextNodesByOffset.reserve(NodesByOffset.size());
+            int nextTotalNodes = 0;
+            std::vector<CSTNode> discarded;
+            for (auto& kvp : NodesByOffset)
+            {
+                for (auto& ruleKvp : kvp.second)
+                {
+                    int ruleId = ruleKvp.first;
+                    const CSTNode& node = ruleKvp.second;
+                    int dependencyLimit = node.DependencyLimit;
+                    // Case 1: Parse started before the edit point
+                    if (node.Start < editOffset)
+                    {
+                        if (dependencyLimit >= editOffset)
+                        {
+                            discarded.push_back(node);
+                            continue; // Overlaps with edit, discard
+                        }
+                        auto it = nextNodesByOffset.find(node.Start);
+                        if (it == nextNodesByOffset.end())
+                        {
+                            it = nextNodesByOffset.emplace(node.Start, std::unordered_map<int, CSTNode>()).first;
+                            it->second.reserve(kvp.second.size());
+                        }
+                        it->second[ruleId] = node;
+                        nextTotalNodes++;
+                    }
+                    // Case 2: Parse started inside edited/deleted range
+                    else if (node.Start >= editOffset && node.Start < editOffset + removedLength)
+                    {
+                        discarded.push_back(node);
+                        continue; // Discard completely
+                    }
+                    // Case 3: Parse started after the edited/deleted range
+                    else
+                    {
+                        int newStart = node.Start + delta;
+                        int newEnd = node.End + delta;
+                        int newDependencyLimit = node.DependencyLimit + delta;
+                        ParseResultPtr shiftedResult = std::make_shared<ParseResult>();
+                        shiftedResult->Success = node.Result->Success;
+                        shiftedResult->NewOffset = node.Result->NewOffset + delta;
+                        shiftedResult->DependencyLimit = newDependencyLimit;
+                        shiftedResult->Error = node.Result->Error;
+                        shiftedResult->RuleId = node.Result->RuleId;
+                        shiftedResult->Node = node.Result->Node; // Identity copy! O(1) shifting under Red-Green design!
+                        for (auto& err : node.Result->RecoveredErrors)
+                        {
+                            ParseError shiftedError;
+                            shiftedError.Message = err.Message;
+                            shiftedError.Offset = err.Offset + delta;
+                            shiftedResult->RecoveredErrors.push_back(shiftedError);
+                        }
+                        CSTNode shiftedNode;
+                        shiftedNode.RuleId = ruleId;
+                        shiftedNode.Start = newStart;
+                        shiftedNode.End = newEnd;
+                        shiftedNode.DependencyLimit = newDependencyLimit;
+                        shiftedNode.Result = shiftedResult;
+                        auto it = nextNodesByOffset.find(newStart);
+                        if (it == nextNodesByOffset.end())
+                        {
+                            it = nextNodesByOffset.emplace(newStart, std::unordered_map<int, CSTNode>()).first;
+                            it->second.reserve(kvp.second.size());
+                        }
+                        it->second[ruleId] = shiftedNode;
+                        nextTotalNodes++;
+                    }
+                }
+            }
+            NodesByOffset = std::move(nextNodesByOffset);
+            TotalNodes = nextTotalNodes;
+            LastDiscardedNodes = std::move(discarded);
+        }
+    };
+
+    /// <summary>Write-buffering view over a SpatialCSTIndex: reads fall through
+    /// to the parent, writes stay local until Commit. Mirrors the TS
+    /// TransactionalMemo so a failed convergence candidate cannot poison the
+    /// memo shared with the fallback parse.</summary>
+    class TransactionalCSTIndex : public SpatialCSTIndex
+    {
+    private:
+        SpatialCSTIndex* _parent;
+
+    public:
+        TransactionalCSTIndex(SpatialCSTIndex* parent)
+        {
+            _parent = parent;
+        }
+
+        bool Has(int ruleId, int offset) const override
+        {
+            return SpatialCSTIndex::Has(ruleId, offset) || _parent->Has(ruleId, offset);
+        }
+
+        ParseResultPtr Get(int ruleId, int offset) const override
+        {
+            ParseResultPtr result = SpatialCSTIndex::Get(ruleId, offset);
+            return result != nullptr ? result : _parent->Get(ruleId, offset);
+        }
+
+        bool TryGet(int ruleId, int offset, ParseResultPtr& cached) const override
+        {
+            if (SpatialCSTIndex::TryGet(ruleId, offset, cached)) return true;
+            return _parent->TryGet(ruleId, offset, cached);
+        }
+
+        void Commit()
+        {
+            for (auto& kvp : NodesByOffset)
+            {
+                for (auto& ruleKvp : kvp.second)
+                {
+                    _parent->Set(ruleKvp.first, kvp.first, ruleKvp.second.Result);
+                }
+            }
+        }
+    };
+
+    /// <summary>One queued edit kept by IncrementalParser: Offset is in sequence
+    /// coordinates (relative to the document after the preceding queued edits),
+    /// BaseStart/BaseEnd are the same span in the memo's coordinates.</summary>
+    struct PendingEdit
+    {
+        int Offset = 0;
+        int RemovedLength = 0;
+        int InsertedLength = 0;
+        int BaseStart = 0;
+        int BaseEnd = 0;
+
+        PendingEdit() = default;
+        PendingEdit(int offset, int removedLength, int insertedLength, int baseStart)
+            : Offset(offset), RemovedLength(removedLength), InsertedLength(insertedLength), BaseStart(baseStart), BaseEnd(baseStart + removedLength)
+        {
+        }
+
+        // C#: public int Delta => InsertedLength - RemovedLength;
+        int getDelta() const { return InsertedLength - RemovedLength; }
+    };
+
+    class MemoOffsetMap
+    {
+    public:
+        /// <summary>Inverse-maps an offset through queued edits (newest first).</summary>
+        static int ToBase(const std::vector<PendingEdit>& pending, int offset)
+        {
+            int o = offset;
+            for (int i = static_cast<int>(pending.size()) - 1; i >= 0; i--)
+            {
+                const PendingEdit& p = pending[i];
+                if (o >= p.Offset + p.InsertedLength) o -= p.getDelta();
+                else if (o > p.Offset) o = p.Offset; // inside inserted text: clamp
+            }
+            return o;
+        }
+    };
+
+    /// <summary>Memo view used while edits are queued instead of applied:
+    /// lookups translate current offsets back into the memo's coordinate space
+    /// and are rejected when the entry could have observed edited text. Writes
+    /// stay in this view and are discarded with it, so the shared memo is never
+    /// poisoned by a candidate parse. Mirrors the TS TranslatedMemo.</summary>
+    class TranslatedCSTIndex : public SpatialCSTIndex
+    {
+    private:
+        SpatialCSTIndex* _inner;
+        // C# holds the live IReadOnlyList<PendingEdit>; the port keeps a
+        // reference too - the list is not mutated while the view exists.
+        const std::vector<PendingEdit>& _pending;
+
+        bool IsInvalid(int start, int dependencyLimit) const
+        {
+            for (const auto& p : _pending)
+            {
+                if (start < p.BaseStart)
+                {
+                    if (dependencyLimit >= p.BaseStart) return true;
+                }
+                else if (start < p.BaseEnd)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+    public:
+        TranslatedCSTIndex(SpatialCSTIndex* inner, const std::vector<PendingEdit>& pending)
+            : _inner(inner), _pending(pending)
+        {
+        }
+
+        bool TryGet(int ruleId, int offset, ParseResultPtr& cached) const override
+        {
+            if (SpatialCSTIndex::TryGet(ruleId, offset, cached)) return true;
+
+            int baseOffset = MemoOffsetMap::ToBase(_pending, offset);
+            ParseResultPtr entry;
+            if (!_inner->TryGet(ruleId, baseOffset, entry))
+            {
+                cached = nullptr;
+                return false;
+            }
+            if (IsInvalid(baseOffset, entry->DependencyLimit))
+            {
+                cached = nullptr;
+                return false;
+            }
+
+            int shift = 0;
+            for (const auto& p : _pending)
+            {
+                if (p.BaseStart <= baseOffset) shift += p.getDelta();
+            }
+            // The mapping is ambiguous at edit boundaries: only serve the entry
+            // if it actually starts here in the current document.
+            if (baseOffset + shift != offset)
+            {
+                cached = nullptr;
+                return false;
+            }
+            if (shift == 0)
+            {
+                cached = entry;
+                return true;
+            }
+            ParseResultPtr shifted = std::make_shared<ParseResult>();
+            shifted->Success = entry->Success;
+            shifted->Node = entry->Node;
+            shifted->NewOffset = entry->NewOffset + shift;
+            shifted->Error = entry->Error;
+            shifted->RuleId = entry->RuleId;
+            shifted->DependencyLimit = entry->DependencyLimit + shift;
+            for (auto& err : entry->RecoveredErrors)
+            {
+                ParseError shiftedError;
+                shiftedError.Message = err.Message;
+                shiftedError.Offset = err.Offset + shift;
+                shiftedError.RecoveredOffset = err.RecoveredOffset.has_value() ? std::optional<int>(*err.RecoveredOffset + shift) : std::nullopt;
+                shifted->RecoveredErrors.push_back(shiftedError);
+            }
+            cached = shifted;
+            return true;
+        }
+    };
+
+    enum class IncrementalMode
+    {
+        None = 0,
+        PackratMemo = 1,
+        Convergence = 2,
+        Both = 3
+    };
+
+    class ParserOptions
+    {
+    public:
+        /// <summary>Shared default instance. Contexts and parsers point here
+        /// unless a caller assigns their own; mutate a private copy instead of
+        /// this instance to change one parse's behavior.</summary>
+        static ParserOptions Default; // defined after the class: C++ needs the complete type
+        /// <summary>Attempt to recover from syntax errors instead of failing the parse.</summary>
+        bool EnableRecovery = true;
+        /// <summary>Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).</summary>
+        bool PopulateExpectedRules = true;
+        /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
+        bool EnableDfaCache = true;
+    };
+    inline ParserOptions ParserOptions::Default;
+
+    // __PROFILER_START__
+    /// <summary>Timing node for ParserContext.Profile: one per element parse call.</summary>
+    class ProfilerNode
+    {
+    public:
+        std::string Name;
+        int Offset = 0;
+        int64_t StartTicks = 0;
+        int64_t DurationTicks = 0;
+        int64_t SelfTicks = 0;
+        bool CacheHit = false;
+        std::vector<std::shared_ptr<ProfilerNode>> Children;
+        double getDurationMs() const { return DurationTicks * 1000.0 / Stopwatch::Frequency; }
+        double getSelfMs() const { return SelfTicks * 1000.0 / Stopwatch::Frequency; }
+    };
+    // __PROFILER_END__
+
+    class ParserContext
+    {
+    public:
+        /// <summary>Points at the shared defaults unless the owning
+        /// IncrementalParser (or a direct caller) assigns its own.</summary>
+        ParserOptions Options = ParserOptions::Default;
+        // __PROFILER_START__
+        /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
+        bool Profile = false;
+        std::shared_ptr<ProfilerNode> ProfileRoot;
+        std::vector<std::shared_ptr<ProfilerNode>> ProfileStack;
+        std::shared_ptr<ProfilerNode> BeginProfile(const std::string& name, int offset)
+        {
+            auto node = std::make_shared<ProfilerNode>();
+            node->Name = name;
+            node->Offset = offset;
+            node->StartTicks = Stopwatch::GetTimestamp();
+            if (!ProfileStack.empty()) ProfileStack[ProfileStack.size() - 1]->Children.push_back(node);
+            else ProfileRoot = node;
+            ProfileStack.push_back(node);
+            return node;
+        }
+        void EndProfile(std::shared_ptr<ProfilerNode> node)
+        {
+            int64_t elapsed = Stopwatch::GetTimestamp() - node->StartTicks;
+            node->DurationTicks = elapsed;
+            int64_t childrenTicks = 0;
+            for (auto& child : node->Children) childrenTicks += child->DurationTicks;
+            node->SelfTicks = std::max<int64_t>(0, elapsed - childrenTicks);
+            ProfileStack.pop_back();
+        }
+        // __PROFILER_END__
+        std::vector<int> ActiveRuleStack;
+        int MaxOffset = -1;
+        std::vector<ParseError> RecoveredErrors;
+        bool IsRecoveringSkip = false;
+        // True once any ancestor rule committed: mirrors forceRecover in the TS
+        // engine so recovery can fire inside a child element too.
+        bool ForceRecover = false;
+        std::unordered_map<int64_t, std::optional<std::string>> DfaCache;
+        /// <summary>Cooperative cancellation: the parse throws
+        /// OperationCanceledException when this token is cancelled. Checked at
+        /// every element entry (see CheckCancellation).</summary>
+        CancellationToken CancellationToken;
+        /// <summary>Offset where cancellation was last observed (diagnostics).</summary>
+        int CancelledAtOffset = -1;
+        // [MethodImpl(AggressiveInlining)] dropped.
+        void CheckCancellation(int offset)
+        {
+            // A default token returns false without touching any state.
+            if (CancellationToken.IsCancellationRequested())
+            {
+                CancelledAtOffset = offset;
+                CancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    };
+
+    // Element rules are keyed in their own space in the ParseRule switch so
+    // element ids never collide with rule ids (they are independent counters).
+    class RuleIdSpace
+    {
+    public:
+        static constexpr int ElementCaseBase = 1000000;
+    };
+
+    /// <summary>One text change in sequence coordinates: each offset is relative
+    /// to the document as it was after the preceding edits of the same batch.</summary>
+    struct TextEdit
+    {
+        int EditOffset = 0;
+        int RemovedLength = 0;
+        int InsertedLength = 0;
+
+        TextEdit() = default;
+        TextEdit(int editOffset, int removedLength, int insertedLength)
+            : EditOffset(editOffset), RemovedLength(removedLength), InsertedLength(insertedLength)
+        {
+        }
+
+        // C#: public int Delta => InsertedLength - RemovedLength;
+        int getDelta() const { return InsertedLength - RemovedLength; }
+    };
+
+    class IParserRunner
+    {
+    public:
+        virtual ~IParserRunner() = default;
+
+        // C# interface properties { get; } -> pure virtual getters.
+        virtual const std::unordered_map<int, int>& getRuleIdMapping() const = 0;
+        virtual const std::unordered_map<int, std::vector<int>>& getRuleNextSiblings() const = 0;
+        virtual const std::unordered_set<int>& getRuleIsLoop() const = 0;
+        virtual const std::unordered_map<int, std::vector<ExpectedRule>>& getRuleExpectations() const = 0;
+        /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
+        /// element id it was produced by. GreenNode.RuleId is not identity -
+        /// the node cache omits it - so candidate selection must use the type.</summary>
+        virtual bool TryGetElementRuleId(const std::string& typeObject, int& elementId) = 0;
+
+        virtual ParseResultPtr Parse(ITextDocument* text, int offset, SpatialCSTIndex* memo, ParserContext* ctx) = 0;
+        virtual ParseResultPtr ParseRule(int ruleId, ITextDocument* text, int offset, SpatialCSTIndex* memo, ParserContext* ctx) = 0;
+    };
+
+    class ParserExtensions
+    {
+    public:
+        // C# delegates -> std::function.
+        using CreateTerminalFunc = std::function<GreenNodePtr(NodeStructure structure, const std::string& value, int ruleId, int width)>;
+        using DfaMatcher = std::function<bool(ITextDocument* text, int offset, std::string& matchValue)>;
+
+        /// <summary>Keyword dispatch: a bit mask of alternatives whose literal
+        /// prefix extends the text at the offset. ulong.MaxValue means "attempt
+        /// everything" (no trie, or nothing can be ruled out).</summary>
+        static uint64_t KeywordCandidates(KeywordTrieNode* root, ITextDocument* text, int offset, const std::function<bool(ITextDocument*, int)>& triviaCanMatch)
+        {
+            if (root == nullptr) return std::numeric_limits<uint64_t>::max();
+            int from = offset;
+            if (triviaCanMatch && triviaCanMatch(text, offset))
+            {
+                // Trivia sits between the offset and the token: probe after the
+                // whitespace run, unless a whitespace-led literal exists or
+                // trivia could start there too.
+                if (root->HasWhitespaceLiteral) return std::numeric_limits<uint64_t>::max();
+                int p = offset;
+                while (p < text->getLength() && std::isspace(static_cast<unsigned char>((*text)[p]))) p++;
+                if (p == offset || triviaCanMatch(text, p)) return std::numeric_limits<uint64_t>::max();
+                from = p;
+            }
+            uint64_t mask = root->AlwaysMask;
+            KeywordTrieNode* node = root;
+            for (int i = from; i < text->getLength() && node != nullptr; i++)
+            {
+                auto it = node->Children.find(std::tolower(static_cast<unsigned char>((*text)[i])));
+                node = it != node->Children.end() ? &it->second : nullptr;
+                if (node != nullptr)
+                {
+                    for (int alt : node->Alternatives)
+                    {
+                        if (alt < 64) mask |= 1ULL << alt;
+                    }
+                }
+            }
+            return mask;
+        }
+
+        // [MethodImpl(MethodImplOptions.AggressiveInlining)] dropped.
+        static bool MatchLiteral(ITextDocument* text, int offset, const std::string& literal, int literalLength, bool ignoreCase = false)
+        {
+            if (offset + literalLength > text->getLength()) return false;
+            std::string_view actual = text->GetText(offset, literalLength);
+            std::string_view expected = literal;
+            if (!ignoreCase) return actual == expected;
+            // C# StringComparison.OrdinalIgnoreCase: ASCII folding here.
+            if (actual.size() != expected.size()) return false;
+            for (size_t i = 0; i < actual.size(); i++)
+            {
+                if (std::tolower(static_cast<unsigned char>(actual[i])) != std::tolower(static_cast<unsigned char>(expected[i]))) return false;
+            }
+            return true;
+        }
+        // [MethodImpl(MethodImplOptions.AggressiveInlining)] dropped.
+        static bool MatchCharacter(ITextDocument* text, int offset, char literal, bool ignoreCase = false)
+        {
+            if (offset >= text->getLength()) return false;
+            std::string_view segment = text->GetText(offset, 1);
+            if (ignoreCase)
+            {
+                return std::tolower(static_cast<unsigned char>(segment[0])) == std::tolower(static_cast<unsigned char>(literal));
+            }
+            return segment[0] == literal;
+        }
+        // [MethodImpl(MethodImplOptions.AggressiveInlining)] dropped.
+        static bool MatchRegex(ITextDocument* text, int offset, const std::regex& regex, std::string& matchedValue)
+        {
+            matchedValue = std::string();
+            if (offset >= text->getLength()) return false;
+            int lineEndingLength = text->GetLineEnding(offset);
+            if (lineEndingLength <= 0) return false;
+            std::string_view lineText = text->GetText(offset, lineEndingLength);
+            if (lineText.length() <= 0) return false;
+            std::string slice(lineText);
+            std::smatch match;
+            if (std::regex_search(slice, match, regex) && match.position() == 0)
+            {
+                matchedValue = match.str();
+                return true;
+            }
+            return false;
+        }
+
+        static bool MatchAndAddCharacter(
+            ITextDocument* text,
+            IParserRunner* parser,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int uniqueId,
+            char lit,
+            const std::string& esc,
+            bool ignoreCase,
+            int& currentOffset,
+            bool& hasCommitted,
+            int& localMaxOffset,
+            std::vector<GreenNodePtr>& results,
+            int lastStructuralResultsCount,
+            bool& panicked,
+            bool isRoot,
+            ParserContext* ctx,
+            const std::string& expectedMsg,
+            ParseResultPtr& failRes)
+        {
+            failRes = nullptr;
+            if (panicked) return true;
+
+            localMaxOffset = std::max(localMaxOffset, currentOffset + 1);
+            if (MatchCharacter(text, currentOffset, lit, ignoreCase))
+            {
+                std::string matchedText = ignoreCase ? std::string(text->GetText(currentOffset, 1)) : esc;
+                results.push_back(createTerminal(NodeStructure::Literal, matchedText, ruleId, 1));
+                currentOffset += 1;
+                hasCommitted = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted || isRoot, ctx, failRes);
+        }
+
+        static bool MatchAndAddLiteral(
+            ITextDocument* text,
+            IParserRunner* parser,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int uniqueId,
+            const std::string& lit,
+            int litLen,
+            bool ignoreCase,
+            int& currentOffset,
+            bool& hasCommitted,
+            int& localMaxOffset,
+            std::vector<GreenNodePtr>& results,
+            int lastStructuralResultsCount,
+            bool& panicked,
+            bool isRoot,
+            ParserContext* ctx,
+            const std::string& expectedMsg,
+            ParseResultPtr& failRes)
+        {
+            failRes = nullptr;
+            if (panicked) return true;
+
+            localMaxOffset = std::max(localMaxOffset, currentOffset + litLen);
+            if (MatchLiteral(text, currentOffset, lit, litLen, ignoreCase))
+            {
+                std::string matchedText = ignoreCase ? std::string(text->GetText(currentOffset, litLen)) : lit;
+                results.push_back(createTerminal(NodeStructure::Literal, matchedText, ruleId, litLen));
+                currentOffset += litLen;
+                hasCommitted = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted || isRoot, ctx, failRes);
+        }
+
+        static bool MatchAndAddDfa(
+            ITextDocument* text,
+            IParserRunner* parser,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int uniqueId,
+            int dfaId,
+            NodeStructure structure,
+            const DfaMatcher& matcher,
+            int& currentOffset,
+            bool& hasCommitted,
+            int& localMaxOffset,
+            std::vector<GreenNodePtr>& results,
+            int lastStructuralResultsCount,
+            bool& panicked,
+            bool isRoot,
+            ParserContext* ctx,
+            const std::string& expectedMsg,
+            ParseResultPtr& failRes)
+        {
+            failRes = nullptr;
+            if (panicked) return true;
+
+            int64_t cacheKey = (static_cast<int64_t>(currentOffset) << 32) | static_cast<uint32_t>(dfaId);
+            bool useDfaCache = ctx->Options.EnableDfaCache;
+            // C# caches a null match value too; std::optional distinguishes a
+            // cached miss from an absent entry.
+            std::optional<std::string> mval;
+            if (useDfaCache)
+            {
+                auto it = ctx->DfaCache.find(cacheKey);
+                if (it != ctx->DfaCache.end())
+                {
+                    // cached
+                    mval = it->second;
+                }
+                else
+                {
+                    std::string matched;
+                    if (matcher(text, currentOffset, matched))
+                    {
+                        mval = matched;
+                        ctx->DfaCache[cacheKey] = matched;
+                    }
+                    else
+                    {
+                        ctx->DfaCache[cacheKey] = std::nullopt;
+                    }
+                }
+            }
+            else
+            {
+                std::string matched;
+                if (matcher(text, currentOffset, matched)) mval = matched;
+            }
+
+            if (mval.has_value())
+            {
+                int len = static_cast<int>(mval->size());
+                results.push_back(createTerminal(structure, *mval, ruleId, len));
+                currentOffset += len;
+                hasCommitted = true;
+                localMaxOffset = std::max(localMaxOffset, currentOffset);
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted || isRoot, ctx, failRes);
+        }
+
+        static bool MatchAndAddDfaStrict(
+            ITextDocument* text,
+            IParserRunner* parser,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int uniqueId,
+            int dfaId,
+            const DfaMatcher& matcher,
+            const std::string& targetLiteral,
+            bool ignoreCase,
+            int& currentOffset,
+            bool& hasCommitted,
+            int& localMaxOffset,
+            std::vector<GreenNodePtr>& results,
+            int lastStructuralResultsCount,
+            bool& panicked,
+            bool isRoot,
+            ParserContext* ctx,
+            const std::string& expectedMsg,
+            ParseResultPtr& failRes)
+        {
+            failRes = nullptr;
+            if (panicked) return true;
+
+            int64_t cacheKey = (static_cast<int64_t>(currentOffset) << 32) | static_cast<uint32_t>(dfaId);
+            bool useDfaCache = ctx->Options.EnableDfaCache;
+            std::optional<std::string> mval;
+            if (useDfaCache)
+            {
+                auto it = ctx->DfaCache.find(cacheKey);
+                if (it != ctx->DfaCache.end())
+                {
+                    // cached
+                    mval = it->second;
+                }
+                else
+                {
+                    std::string matched;
+                    if (matcher(text, currentOffset, matched))
+                    {
+                        mval = matched;
+                        ctx->DfaCache[cacheKey] = matched;
+                    }
+                    else
+                    {
+                        ctx->DfaCache[cacheKey] = std::nullopt;
+                    }
+                }
+            }
+            else
+            {
+                std::string matched;
+                if (matcher(text, currentOffset, matched)) mval = matched;
+            }
+
+            if (mval.has_value())
+            {
+                bool equalsTarget = ignoreCase ? detail::EqualsIgnoreCase(*mval, targetLiteral) : *mval == targetLiteral;
+                if (equalsTarget)
+                {
+                    int len = static_cast<int>(mval->size());
+                    results.push_back(createTerminal(NodeStructure::Literal, *mval, ruleId, len));
+                    currentOffset += len;
+                    hasCommitted = true;
+                    localMaxOffset = std::max(localMaxOffset, currentOffset);
+                    return true;
+                }
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted || isRoot, ctx, failRes);
+        }
+
+        static bool ParseAndAddElement(
+            ITextDocument* text,
+            IParserRunner* parser,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int uniqueId,
+            const std::function<ParseResultPtr(ITextDocument*, int, SpatialCSTIndex*, ParserContext*)>& parseFunc,
+            SpatialCSTIndex* memo,
+            int& currentOffset,
+            bool& hasCommitted,
+            int& localMaxOffset,
+            std::vector<GreenNodePtr>& results,
+            int lastStructuralResultsCount,
+            bool& panicked,
+            bool isRoot,
+            ParserContext* ctx,
+            const std::string& expectedMsg,
+            ParseResultPtr& failRes)
+        {
+            failRes = nullptr;
+            if (panicked) return true;
+
+            ParseResultPtr res = parseFunc(text, currentOffset, memo, ctx);
+            localMaxOffset = std::max(localMaxOffset, res->DependencyLimit);
+            if (res->Success)
+            {
+                if (res->Node != nullptr && (res->Node->Width > 0 || res->Node->Structure == NodeStructure::Eof))
+                {
+                    results.push_back(res->Node);
+                }
+                currentOffset = res->NewOffset;
+                hasCommitted = true;
+                return true;
+            }
+            return TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, res->Error.value_or(expectedMsg), localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted || isRoot, ctx, failRes);
+        }
+
+        static bool SpeculativeMatchCharacter(
+            ITextDocument* text,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            char lit,
+            const std::string& esc,
+            bool ignoreCase,
+            int currentOffset,
+            int& localMaxOffset,
+            [[maybe_unused]] ParserContext* ctx, // unused in the C# source as well
+            GreenNodePtr& parsedNode,
+            int& newOffset)
+        {
+            localMaxOffset = std::max(localMaxOffset, currentOffset + 1);
+            if (MatchCharacter(text, currentOffset, lit, ignoreCase))
+            {
+                std::string matchedText = ignoreCase ? std::string(text->GetText(currentOffset, 1)) : esc;
+                parsedNode = createTerminal(NodeStructure::Literal, matchedText, ruleId, 1);
+                newOffset = currentOffset + 1;
+                return true;
+            }
+            parsedNode = nullptr;
+            newOffset = currentOffset;
+            return false;
+        }
+
+        static bool SpeculativeMatchLiteral(
+            ITextDocument* text,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            const std::string& lit,
+            int litLen,
+            bool ignoreCase,
+            int currentOffset,
+            int& localMaxOffset,
+            [[maybe_unused]] ParserContext* ctx, // unused in the C# source as well
+            GreenNodePtr& parsedNode,
+            int& newOffset)
+        {
+            localMaxOffset = std::max(localMaxOffset, currentOffset + litLen);
+            if (MatchLiteral(text, currentOffset, lit, litLen, ignoreCase))
+            {
+                std::string matchedText = ignoreCase ? std::string(text->GetText(currentOffset, litLen)) : lit;
+                parsedNode = createTerminal(NodeStructure::Literal, matchedText, ruleId, litLen);
+                newOffset = currentOffset + litLen;
+                return true;
+            }
+            parsedNode = nullptr;
+            newOffset = currentOffset;
+            return false;
+        }
+
+        static bool SpeculativeMatchDfa(
+            ITextDocument* text,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int dfaId,
+            const DfaMatcher& matcher,
+            int currentOffset,
+            int& localMaxOffset,
+            ParserContext* ctx,
+            GreenNodePtr& parsedNode,
+            int& newOffset)
+        {
+            int64_t cacheKey = (static_cast<int64_t>(currentOffset) << 32) | static_cast<uint32_t>(dfaId);
+            bool useDfaCache = ctx->Options.EnableDfaCache;
+            std::optional<std::string> mval;
+            if (useDfaCache)
+            {
+                auto it = ctx->DfaCache.find(cacheKey);
+                if (it != ctx->DfaCache.end())
+                {
+                    // cached
+                    mval = it->second;
+                }
+                else
+                {
+                    std::string matched;
+                    if (matcher(text, currentOffset, matched))
+                    {
+                        mval = matched;
+                        ctx->DfaCache[cacheKey] = matched;
+                    }
+                    else
+                    {
+                        ctx->DfaCache[cacheKey] = std::nullopt;
+                    }
+                }
+            }
+            else
+            {
+                std::string matched;
+                if (matcher(text, currentOffset, matched)) mval = matched;
+            }
+
+            if (mval.has_value())
+            {
+                int len = static_cast<int>(mval->size());
+                parsedNode = createTerminal(NodeStructure::Token, *mval, ruleId, len);
+                newOffset = currentOffset + len;
+                localMaxOffset = std::max(localMaxOffset, newOffset);
+                return true;
+            }
+            parsedNode = nullptr;
+            newOffset = currentOffset;
+            localMaxOffset = std::max(localMaxOffset, currentOffset + 1);
+            return false;
+        }
+
+        static bool SpeculativeMatchDfaStrict(
+            ITextDocument* text,
+            const CreateTerminalFunc& createTerminal,
+            int ruleId,
+            int dfaId,
+            const DfaMatcher& matcher,
+            const std::string& targetLiteral,
+            bool ignoreCase,
+            int currentOffset,
+            int& localMaxOffset,
+            ParserContext* ctx,
+            GreenNodePtr& parsedNode,
+            int& newOffset)
+        {
+            int64_t cacheKey = (static_cast<int64_t>(currentOffset) << 32) | static_cast<uint32_t>(dfaId);
+            bool useDfaCache = ctx->Options.EnableDfaCache;
+            std::optional<std::string> mval;
+            if (useDfaCache)
+            {
+                auto it = ctx->DfaCache.find(cacheKey);
+                if (it != ctx->DfaCache.end())
+                {
+                    // cached
+                    mval = it->second;
+                }
+                else
+                {
+                    std::string matched;
+                    if (matcher(text, currentOffset, matched))
+                    {
+                        mval = matched;
+                        ctx->DfaCache[cacheKey] = matched;
+                    }
+                    else
+                    {
+                        ctx->DfaCache[cacheKey] = std::nullopt;
+                    }
+                }
+            }
+            else
+            {
+                std::string matched;
+                if (matcher(text, currentOffset, matched)) mval = matched;
+            }
+
+            if (mval.has_value())
+            {
+                bool equalsTarget = ignoreCase ? detail::EqualsIgnoreCase(*mval, targetLiteral) : *mval == targetLiteral;
+                if (equalsTarget)
+                {
+                    int len = static_cast<int>(mval->size());
+                    parsedNode = createTerminal(NodeStructure::Literal, *mval, ruleId, len);
+                    newOffset = currentOffset + len;
+                    localMaxOffset = std::max(localMaxOffset, newOffset);
+                    return true;
+                }
+            }
+            parsedNode = nullptr;
+            newOffset = currentOffset;
+            localMaxOffset = std::max(localMaxOffset, currentOffset + 1);
+            return false;
+        }
+
+        static bool SpeculativeParseElement(
+            ITextDocument* text,
+            [[maybe_unused]] const CreateTerminalFunc& createTerminal, // unused in the C# source as well
+            [[maybe_unused]] int ruleId, // unused in the C# source as well
+            const std::function<ParseResultPtr(ITextDocument*, int, SpatialCSTIndex*, ParserContext*)>& parseFunc,
+            SpatialCSTIndex* memo,
+            int currentOffset,
+            int& localMaxOffset,
+            ParserContext* ctx,
+            GreenNodePtr& parsedNode,
+            int& newOffset)
+        {
+            ParseResultPtr res = parseFunc(text, currentOffset, memo, ctx);
+            localMaxOffset = std::max(localMaxOffset, res->DependencyLimit);
+            if (res->Success)
+            {
+                parsedNode = res->Node;
+                newOffset = res->NewOffset;
+                return true;
+            }
+            parsedNode = nullptr;
+            newOffset = currentOffset;
+            return false;
+        }
+
+        static bool TryRecover(
+            ITextDocument* text,
+            IParserRunner* parser,
+            const CreateTerminalFunc& createTerminal,
+            int failStartOffset,
+            int ruleId,
+            int uniqueId,
+            const std::string& errorMsg,
+            int& localMaxOffset,
+            std::vector<GreenNodePtr>& results,
+            [[maybe_unused]] int truncateResultsCount, // unused in the C# source as well
+            int& currentOffsetRef,
+            bool& panicked,
+            bool hasCommitted,
+            ParserContext* ctx,
+            ParseResultPtr& failResult)
+        {
+            failResult = nullptr;
+            if (ctx != nullptr && (ctx->IsRecoveringSkip || !ctx->Options.EnableRecovery))
+            {
+                failResult = std::make_shared<ParseResult>();
+                failResult->Success = false;
+                failResult->Error = errorMsg;
+                failResult->NewOffset = failStartOffset;
+                failResult->DependencyLimit = localMaxOffset;
+                failResult->RuleId = ruleId;
+                return false;
+            }
+
+            bool shouldRecover = hasCommitted || (ctx != nullptr && ctx->ForceRecover);
+
+            int recoveredOffset = -1;
+            int recoveredRuleId = -1;
+            // Sibling arrays never contain the rule itself, so no dedupe is needed
+            // for the initial fill; later stack-derived additions do overlap.
+            const std::vector<int>* sibs = nullptr;
+            {
+                auto it = parser->getRuleNextSiblings().find(uniqueId);
+                if (it != parser->getRuleNextSiblings().end()) sibs = &it->second;
+            }
+            std::vector<int> candidateUniqueIds;
+            candidateUniqueIds.reserve((sibs != nullptr ? static_cast<int>(sibs->size()) : 0) + 1);
+            candidateUniqueIds.push_back(uniqueId);
+            if (sibs != nullptr)
+            {
+                for (int sibId : *sibs)
+                {
+                    candidateUniqueIds.push_back(sibId);
+                }
+            }
+            if (shouldRecover && ctx != nullptr && !ctx->ActiveRuleStack.empty())
+            {
+                for (int sIdx = static_cast<int>(ctx->ActiveRuleStack.size()) - 1; sIdx >= 0; sIdx--)
+                {
+                    int parentId = ctx->ActiveRuleStack[sIdx];
+                    if (parser->getRuleIsLoop().count(parentId) > 0 &&
+                        std::find(candidateUniqueIds.begin(), candidateUniqueIds.end(), parentId) == candidateUniqueIds.end())
+                    {
+                        candidateUniqueIds.push_back(parentId);
+                    }
+                    auto parentSibsIt = parser->getRuleNextSiblings().find(parentId);
+                    if (parentSibsIt != parser->getRuleNextSiblings().end())
+                    {
+                        for (int sibId : parentSibsIt->second)
+                        {
+                            if (std::find(candidateUniqueIds.begin(), candidateUniqueIds.end(), sibId) == candidateUniqueIds.end()) candidateUniqueIds.push_back(sibId);
+                        }
+                    }
+                }
+            }
+
+            // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+            std::vector<int> candidateRuleIds;
+            candidateRuleIds.reserve(candidateUniqueIds.size());
+            for (int uid : candidateUniqueIds)
+            {
+                auto mapped = parser->getRuleIdMapping().find(uid);
+                candidateRuleIds.push_back(mapped != parser->getRuleIdMapping().end() ? mapped->second : uid);
+            }
+
+            if (shouldRecover && !candidateRuleIds.empty())
+            {
+                SpatialCSTIndex recoveryMemo;
+                ParserContext candidateCtx;
+                candidateCtx.Options = ctx != nullptr ? ctx->Options : ParserOptions::Default;
+                candidateCtx.CancellationToken = ctx != nullptr ? ctx->CancellationToken : CancellationToken::None;
+                if (ctx != nullptr && !ctx->ActiveRuleStack.empty())
+                {
+                    candidateCtx.ActiveRuleStack = std::vector<int>(ctx->ActiveRuleStack);
+                }
+                candidateCtx.IsRecoveringSkip = true;
+
+                int maxScanDep = failStartOffset;
+                for (int i = failStartOffset; i <= text->getLength(); i++)
+                {
+                    for (int candId : candidateRuleIds)
+                    {
+                        ParseResultPtr res = parser->ParseRule(candId, text, i, &recoveryMemo, &candidateCtx);
+                        if (res != nullptr && res->DependencyLimit > maxScanDep) maxScanDep = res->DependencyLimit;
+                        if (res != nullptr && res->Success && !res->Error.has_value() && (res->NewOffset > i || i == text->getLength()))
+                        {
+                            recoveredOffset = i;
+                            recoveredRuleId = candId;
+                            break;
+                        }
+                    }
+                    if (recoveredOffset != -1) break;
+                }
+                localMaxOffset = std::max(localMaxOffset, recoveredOffset != -1 ? maxScanDep : text->getLength());
+            }
+
+            if (recoveredOffset != -1)
+            {
+                int len = recoveredOffset - failStartOffset;
+
+                // Refine only from the failed rule and its statically known next siblings.
+                // Accumulated expected-path state depends on exploration history, which
+                // would make the message differ between parses of the same text.
+                const std::vector<int>* msgSibs = nullptr;
+                {
+                    auto it = parser->getRuleNextSiblings().find(uniqueId);
+                    if (it != parser->getRuleNextSiblings().end()) msgSibs = &it->second;
+                }
+                std::vector<int> msgRuleIds;
+                msgRuleIds.reserve((msgSibs != nullptr ? static_cast<int>(msgSibs->size()) : 0) + 1);
+                msgRuleIds.push_back(uniqueId);
+                if (msgSibs != nullptr)
+                {
+                    msgRuleIds.insert(msgRuleIds.end(), msgSibs->begin(), msgSibs->end());
+                }
+                std::vector<std::string> msgDescriptions;
+                msgDescriptions.reserve(msgRuleIds.size());
+                for (int uid : msgRuleIds)
+                {
+                    auto templatesIt = parser->getRuleExpectations().find(uid);
+                    if (templatesIt != parser->getRuleExpectations().end())
+                    {
+                        for (const auto& t : templatesIt->second)
+                        {
+                            if (!t.Description.empty() && std::find(msgDescriptions.begin(), msgDescriptions.end(), t.Description) == msgDescriptions.end())
+                            {
+                                msgDescriptions.push_back(t.Description);
+                            }
+                        }
+                    }
+                }
+
+                std::string elementName = "parser";
+                {
+                    auto ownIt = parser->getRuleExpectations().find(uniqueId);
+                    if (ownIt != parser->getRuleExpectations().end() && !ownIt->second.empty() && !ownIt->second[0].ElementName.empty())
+                    {
+                        elementName = ownIt->second[0].ElementName;
+                    }
+                }
+
+                std::string unexpected;
+                int messageDependencyEnd;
+                if (recoveredOffset > failStartOffset)
+                {
+                    unexpected = detail::Trim(std::string(text->GetText(failStartOffset, len)));
+                    messageDependencyEnd = recoveredOffset;
+                }
+                else
+                {
+                    // Look ahead only as far as the next token instead of materializing
+                    // the whole remaining document.
+                    int scan = failStartOffset;
+                    while (scan < text->getLength() && std::isspace(static_cast<unsigned char>((*text)[scan]))) scan++;
+                    int tokenStart = scan;
+                    while (scan < text->getLength() && !std::isspace(static_cast<unsigned char>((*text)[scan]))) scan++;
+                    unexpected = scan > tokenStart ? std::string(text->GetText(tokenStart, scan - tokenStart)) : "EOF";
+                    messageDependencyEnd = scan;
+                }
+                // The message embeds this text, so the cached result must declare the
+                // dependency: an edit inside the quoted snippet would otherwise leave a
+                // stale message in a memoized error.
+                localMaxOffset = std::max(localMaxOffset, messageDependencyEnd);
+
+                std::string refinedErrorMsg = errorMsg;
+                if (msgDescriptions.size() > 1)
+                {
+                    refinedErrorMsg = "Expected one of: " + detail::Join(", ", msgDescriptions) + ", got '" + unexpected + "'";
+                }
+                else if (msgDescriptions.size() == 1)
+                {
+                    const std::string& expectedDesc = msgDescriptions[0];
+                    std::string prefix = detail::StartsWith(detail::ToLowerInvariant(expectedDesc), "expected") ? std::string() : std::string("Expected ");
+                    refinedErrorMsg = prefix + expectedDesc + ", got '" + unexpected + "'";
+                }
+
+                // No absolute offsets in the node text: shared nodes are shifted on later
+                // edits but their embedded message cannot be, so offsets would go stale.
+                // The error node's position/width and the ParseError fields encode them.
+                std::string msg = "Syntax Error in " + elementName + ": " + refinedErrorMsg;
+                if (ctx != nullptr)
+                {
+                    // Payload only: build it lazily so failed recovery scans pay nothing.
+                    std::vector<ExpectedRule> expectedRules;
+                    if (ctx->Options.PopulateExpectedRules)
+                    {
+                        std::vector<std::string> expectedSeen;
+                        for (int uid : candidateUniqueIds)
+                        {
+                            auto templatesIt = parser->getRuleExpectations().find(uid);
+                            if (templatesIt != parser->getRuleExpectations().end())
+                            {
+                                for (const auto& t : templatesIt->second)
+                                {
+                                    std::string key = std::to_string(t.RuleId) + "|" + t.Description + "|" + t.ElementName;
+                                    if (std::find(expectedSeen.begin(), expectedSeen.end(), key) == expectedSeen.end())
+                                    {
+                                        expectedSeen.push_back(key);
+                                        ExpectedRule expected;
+                                        expected.RuleId = t.RuleId;
+                                        expected.Description = t.Description;
+                                        expected.ElementName = t.ElementName;
+                                        expectedRules.push_back(expected);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ParseError error;
+                    error.Message = msg;
+                    error.Offset = failStartOffset;
+                    error.RecoveredOffset = recoveredOffset;
+                    error.ExpectedRules = expectedRules;
+                    ctx->RecoveredErrors.push_back(error);
+                }
+                GreenNodePtr errNode = createTerminal(NodeStructure::ErrorNode, msg, 0, recoveredOffset - failStartOffset);
+                results.push_back(errNode);
+
+                if (recoveredRuleId == ruleId)
+                {
+                    SpatialCSTIndex tempMemo;
+                    ParseResultPtr res = parser->ParseRule(ruleId, text, recoveredOffset, &tempMemo, ctx);
+                    if (res != nullptr && res->Node != nullptr)
+                    {
+                        results.push_back(res->Node);
+                    }
+                    currentOffsetRef = res != nullptr ? res->NewOffset : recoveredOffset;
+                    panicked = false;
+                    return true;
+                }
+
+                currentOffsetRef = recoveredOffset;
+                // Continue with the remaining rules of the element at the recovered
+                // offset instead of skipping them. The rule sequence is finite, so
+                // this always terminates.
+                panicked = false;
+                return true;
+            }
+
+            failResult = std::make_shared<ParseResult>();
+            failResult->Success = false;
+            failResult->Error = errorMsg;
+            failResult->NewOffset = failStartOffset;
+            failResult->DependencyLimit = localMaxOffset;
+            failResult->RuleId = ruleId;
+            return false;
+        }
+    };
+
+    class StringTextDocument : public ITextDocument
+    {
+    private:
+        std::string _text;
+        // C# caches ReadOnlyMemory<char> _memory over _text. In C++ GetText
+        // already returns a non-owning string_view into _text, so the cached
+        // memory field is unnecessary (and a stored view would dangle on copy).
+
+    public:
+        // C#: public int Length => _text.Length;
+        int getLength() const override { return static_cast<int>(_text.size()); }
+
+        explicit StringTextDocument(const std::string& text)
+        {
+            _text = text; // C#: text ?? string.Empty
+        }
+
+        static std::tuple<int, int, int> FindDiff(ITextDocument* oldText, ITextDocument* newText)
+        {
+            // C# fast-paths StringTextDocument to its cached memory; GetText is
+            // already allocation-free here, so both paths yield the same view.
+            return FindDiff(oldText->GetText(0, oldText->getLength()),
+                            newText->GetText(0, newText->getLength()));
+        }
+
+        // C#: (int editOffset, int removedLength, int insertedLength) tuple ->
+        // std::tuple<int, int, int> (call sites use structured bindings).
+        static std::tuple<int, int, int> FindDiff(std::string_view oldStr, std::string_view newStr)
+        {
+            std::string_view oldSpan = oldStr;
+            std::string_view newSpan = newStr;
+            int prefix = 0;
+            while (prefix < static_cast<int>(oldSpan.size()) && prefix < static_cast<int>(newSpan.size()) && oldSpan[prefix] == newSpan[prefix])
+            {
+                prefix++;
+            }
+            int oldLen = static_cast<int>(oldSpan.size()) - prefix;
+            int newLen = static_cast<int>(newSpan.size()) - prefix;
+            int suffix = 0;
+            while (suffix < oldLen && suffix < newLen && oldSpan[oldSpan.size() - 1 - suffix] == newSpan[newSpan.size() - 1 - suffix])
+            {
+                suffix++;
+            }
+            int removedLength = oldLen - suffix;
+            int insertedLength = newLen - suffix;
+            return std::make_tuple(prefix, removedLength, insertedLength);
+        }
+        std::string_view GetText(int start, int length) const override
+        {
+            return std::string_view(_text).substr(start, length);
+        }
+        char operator[](int index) const override { return _text[index]; }
+        int GetLineEnd(int offset) const override
+        {
+            if (offset < 0) return 0;
+            if (offset >= static_cast<int>(_text.size())) return static_cast<int>(_text.size());
+            for (int i = offset; i < static_cast<int>(_text.size()); i++)
+            {
+                char c = _text[i];
+                if (c == '\r' || c == '\n') return i;
+            }
+            return static_cast<int>(_text.size());
+        }
+        int GetLineEnding(int offset) const override
+        {
+            if (offset < 0 || offset >= static_cast<int>(_text.size())) return 0;
+            int end = GetLineEnd(offset);
+            return end - offset;
+        }
+
+        // C#: public override string ToString() => _text;
+        std::string ToString() const { return _text; }
+    };
+
+    class IncrementalParser
+    {
+    private:
+        // C# class references are GC-kept; std::shared_ptr keeps the documents
+        // alive as long as the parser remembers them.
+        std::shared_ptr<ITextDocument> _lastText;
+        SpatialCSTIndex _memo;
+        ParseResultPtr _lastResult;
+        // Offset where the last parse stopped failing, or -1 after a clean parse.
+        int _failedParseEnd = -1;
+        // Edits queued by ApplyEdit, consumed by the next Parse(parser). The
+        // text they lead to is kept separately so _lastText keeps describing
+        // the document _lastResult was produced from.
+        std::vector<TextEdit> _pendingEdits;
+        std::shared_ptr<ITextDocument> _pendingText;
+        // Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+        // Compaction applies them all at once, amortizing the O(memo) rebuild.
+        std::vector<PendingEdit> _pendingMemoEdits;
+        static constexpr int MaxPendingMemoEdits = 8;
+
+    public:
+        /// <summary>Memo strategy, mirroring the TS IncrementalMode.</summary>
+        IncrementalMode Mode = IncrementalMode::Both;
+        /// <summary>Options assigned to every ParserContext this parser creates.
+        /// Defaults to the shared instance; assign a private copy to customize.</summary>
+        ParserOptions Options = ParserOptions::Default;
+        bool LastParseConverged = false; // C#: { get; private set; }
+        /// <summary>Cooperative cancellation for in-flight parses. When
+        /// cancelled, Parse throws OperationCanceledException and leaves the
+        /// parser ready for the next parse (the memo keeps only valid entries).</summary>
+        CancellationToken CancellationToken;
+        // C#: public SpatialCSTIndex Memo => _memo;
+        SpatialCSTIndex& getMemo() { return _memo; }
+        // C#: public ITextDocument LastText => _lastText;
+        std::shared_ptr<ITextDocument> getLastText() const { return _lastText; }
+        void Clear()
+        {
+            _lastText = nullptr;
+            _memo.Clear();
+            _lastResult = nullptr;
+            _failedParseEnd = -1;
+            _pendingEdits.clear();
+            _pendingText = nullptr;
+            _pendingMemoEdits.clear();
+            LastParseConverged = false;
+        }
+        /// <summary>Queue an edit. It is applied to the memo (and the document
+        /// advances) on the next Parse(parser) call, which runs the convergence
+        /// check for the whole queued batch. Do not mix with the Parse overloads
+        /// that take explicit edits.</summary>
+        void ApplyEdit(int editOffset, int removedLength, int insertedLength, std::shared_ptr<ITextDocument> newText)
+        {
+            _pendingEdits.push_back(TextEdit(editOffset, removedLength, insertedLength));
+            _pendingText = newText;
+        }
+        /// <summary>Queue several edits at once; same pairing as ApplyEdit.</summary>
+        void ApplyEdits(const std::vector<TextEdit>& edits, std::shared_ptr<ITextDocument> newText)
+        {
+            _pendingEdits.insert(_pendingEdits.end(), edits.begin(), edits.end());
+            _pendingText = newText;
+        }
+
+    private:
+        void EnsureNoPendingEdits()
+        {
+            if (!_pendingEdits.empty())
+            {
+                throw std::logic_error("ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.");
+            }
+        }
+
+        /// <summary>Records an edit in sequence coordinates without touching the memo.</summary>
+        void QueueMemoEdit(int offset, int removedLength, int insertedLength)
+        {
+            int baseStart = MemoOffsetMap::ToBase(_pendingMemoEdits, offset);
+            _pendingMemoEdits.push_back(PendingEdit(offset, removedLength, insertedLength, baseStart));
+        }
+
+        /// <summary>Applies every queued edit to the memo in one pass (the O(memo) rebuild).</summary>
+        void CompactPendingMemoEdits()
+        {
+            if (_pendingMemoEdits.empty()) return;
+            for (const auto& p : _pendingMemoEdits)
+            {
+                if (p.RemovedLength > 0 || p.InsertedLength > 0)
+                {
+                    // Sequence offsets: each ApplyEdit leaves the index in the
+                    // coordinate space the next queued edit was expressed in.
+                    // BaseStart is only for TranslatedCSTIndex's validity checks.
+                    _memo.ApplyEdit(p.Offset, p.RemovedLength, p.getDelta());
+                }
+            }
+            _pendingMemoEdits.clear();
+        }
+
+        /// <summary>Drops the memo (non-persistent modes); queued edits describe it, so they go too.</summary>
+        void ResetMemo()
+        {
+            _memo.Clear();
+            _pendingMemoEdits.clear();
+        }
+
+    public:
+        ParseResultPtr Parse(IParserRunner* parser, const std::string& newText)
+        {
+            EnsureNoPendingEdits();
+            auto newTextStr = std::make_shared<StringTextDocument>(newText);
+            if (_lastText == nullptr)
+            {
+                return Parse(parser, newTextStr, 0, 0, 0);
+            }
+            auto [editOffset, removedLength, insertedLength] = StringTextDocument::FindDiff(_lastText.get(), newTextStr.get());
+            return Parse(parser, newTextStr, editOffset, removedLength, insertedLength);
+        }
+
+        ParseResultPtr Parse(IParserRunner* parser, std::shared_ptr<ITextDocument> newText, int editOffset, int removedLength, int insertedLength)
+        {
+            std::vector<TextEdit> edits{ TextEdit(editOffset, removedLength, insertedLength) };
+            return Parse(parser, newText, edits);
+        }
+
+        /// <summary>Parse a batch of edits applied since the previous parse. Edit
+        /// offsets are in sequence coordinates: each is relative to the document
+        /// after the preceding edits.</summary>
+        ParseResultPtr Parse(IParserRunner* parser, std::shared_ptr<ITextDocument> newText, const std::vector<TextEdit>& edits)
+        {
+            try
+            {
+                return ParseCore(parser, newText, edits);
+            }
+            catch (const OperationCanceledException&)
+            {
+                // The parse stopped mid-way. The memo is already in the new
+                // text's coordinates (queued edits are committed on fallback),
+                // but the tree is incomplete: treat it as a failed parse of the
+                // new text. A failedParseEnd of the text length makes the next
+                // edit evict tainted entries, keeping only valid ones.
+                _lastText = newText;
+                _lastResult = nullptr;
+                _failedParseEnd = newText->getLength();
+                LastParseConverged = false;
+                throw;
+            }
+        }
+
+    private:
+        ParseResultPtr ParseCore(IParserRunner* parser, std::shared_ptr<ITextDocument> newText, const std::vector<TextEdit>& edits)
+        {
+            EnsureNoPendingEdits();
+            LastParseConverged = false;
+
+            // Baseline: full parse without the persistent memo (the memo is left untouched).
+            if (Mode == IncrementalMode::None)
+            {
+                ParserContext noneCtx;
+                noneCtx.Options = Options;
+                noneCtx.CancellationToken = CancellationToken;
+                SpatialCSTIndex noneMemo;
+                ParseResultPtr noneRes = parser->Parse(newText.get(), 0, &noneMemo, &noneCtx);
+                _lastText = newText;
+                _lastResult = noneRes;
+                return _lastResult;
+            }
+
+            if (_lastText == nullptr)
+            {
+                ParserContext context;
+                context.Options = Options;
+                context.CancellationToken = CancellationToken;
+                ParseResultPtr res = parser->Parse(newText.get(), 0, &_memo, &context);
+                _lastText = newText;
+                _lastResult = res;
+                if (res == nullptr || !res->Success || res->Error.has_value() || res->Node == nullptr || res->NewOffset < newText->getLength() || !res->RecoveredErrors.empty())
+                {
+                    _failedParseEnd = res != nullptr ? res->NewOffset : 0;
+                }
+                else
+                {
+                    _failedParseEnd = -1;
+                }
+                if (Mode == IncrementalMode::Convergence) ResetMemo();
+                return _lastResult;
+            }
+
+            // Capture completeness before the edits update the memo state.
+            bool lastParseComplete = _lastResult != nullptr &&
+                _lastResult->Success &&
+                !_lastResult->Error.has_value() &&
+                _lastResult->RecoveredErrors.empty() &&
+                _lastResult->NewOffset == _lastText->getLength();
+
+            // Span of the changed text in the previous text's coordinates. Edit
+            // offsets are relative to the document after the preceding edits, so
+            // each one maps back by subtracting their accumulated delta. Taking
+            // the raw min/max instead mixes coordinate spaces and overshoots the
+            // changed region, which made batched keystrokes miss the node they
+            // could re-parse.
+            int editStart = 0;
+            int editEnd = 0;
+            int delta = 0;
+            if (!edits.empty())
+            {
+                int prefixDelta = 0;
+                editStart = std::numeric_limits<int>::max();
+                editEnd = -1;
+                for (const auto& edit : edits)
+                {
+                    int oldOffset = edit.EditOffset - prefixDelta;
+                    editStart = std::min(editStart, oldOffset);
+                    editEnd = std::max(editEnd, oldOffset + edit.RemovedLength);
+                    prefixDelta += edit.getDelta();
+                }
+                delta = prefixDelta;
+
+                // Record the edits instead of applying them: the whole-memo
+                // rebuild is deferred and amortized (see CompactPendingMemoEdits).
+                for (const auto& edit : edits)
+                {
+                    if (edit.RemovedLength > 0 || edit.InsertedLength > 0)
+                    {
+                        QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength);
+                    }
+                }
+            }
+
+            // Applying queued edits to the whole memo is the expensive part, so
+            // it is deferred: once enough edits accumulate they are compacted
+            // in one pass.
+            if (static_cast<int>(_pendingMemoEdits.size()) >= MaxPendingMemoEdits)
+            {
+                CompactPendingMemoEdits();
+            }
+
+            // Entries in the failed tail (or produced via recovery/failure) can under-report
+            // DependencyLimit or encode context-dependent truncation, and survive edits that
+            // do not overlap them. An edit at or before the failure point can repair that
+            // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+            // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+            if (_failedParseEnd >= 0 && editStart <= _failedParseEnd)
+            {
+                _memo.EvictTainted();
+            }
+
+            // --- CONVERGENCE CHECK START ---
+            bool performConvergenceCheck = Mode == IncrementalMode::Convergence || Mode == IncrementalMode::Both;
+            // Only converge from a complete previous parse: a partial/error tree
+            // has no trustworthy suffix to keep.
+            // The previous tree is the source of truth for what can be re-parsed:
+            // FindTreeCandidate picks the deepest node containing the whole changed
+            // span. The memo's LastDiscardedNodes describe the same region, but
+            // only the last edit's discards survive ApplyEdit, so a batch of edits
+            // would lose the candidate entirely.
+            int candidateElementId = 0;
+            int candidateStart = 0;
+            int candidateEnd = 0;
+            if (performConvergenceCheck && _lastResult != nullptr && _lastResult->Node != nullptr && lastParseComplete &&
+                FindTreeCandidate(parser, _lastResult->Node, editStart, editEnd, candidateElementId, candidateStart, candidateEnd))
+            {
+                ParserContext candidateCtx;
+                candidateCtx.Options = Options;
+                candidateCtx.CancellationToken = CancellationToken;
+                // Reads fall through to the persistent memo while writes stay
+                // local: a failed candidate must not poison the fallback full
+                // parse below (context-dependent truncation, mixed coordinates),
+                // so the buffer is committed only once the patch is accepted.
+                // With queued memo edits the view also translates offsets; its
+                // writes are discarded with it (they are in current coordinates).
+                std::shared_ptr<SpatialCSTIndex> candidateMemo;
+                bool commitCandidate;
+                if (!_pendingMemoEdits.empty())
+                {
+                    candidateMemo = std::make_shared<TranslatedCSTIndex>(&_memo, _pendingMemoEdits);
+                    commitCandidate = false;
+                }
+                else
+                {
+                    candidateMemo = std::make_shared<TransactionalCSTIndex>(&_memo);
+                    commitCandidate = true;
+                }
+                ParseResultPtr result = parser->ParseRule(RuleIdSpace::ElementCaseBase + candidateElementId, newText.get(), candidateStart, candidateMemo.get(), &candidateCtx);
+                // A zero-width result is rejected: it can shrink trivia to
+                // nothing without re-checking the token boundary it was
+                // attached to (removing the space in "ZWrite On" made
+                // "ZWriteOn" parse cleanly).
+                if (result != nullptr && result->Success && !result->Error.has_value() && result->RecoveredErrors.empty() && result->NewOffset > candidateStart &&
+                    result->NewOffset == candidateEnd + delta)
+                {
+                    GreenNodePtr oldRoot = _lastResult->Node;
+                    bool matched;
+                    int widthDelta;
+                    GreenNodePtr replacedRoot = ReplaceInGreenTree(
+                        oldRoot,
+                        0,
+                        candidateStart,
+                        candidateEnd - candidateStart,
+                        result->Node != nullptr ? result->Node->getTypeObject() : std::string(),
+                        result->Node,
+                        matched,
+                        widthDelta
+                    );
+
+                    if (matched && replacedRoot != nullptr)
+                    {
+                        if (commitCandidate) static_cast<TransactionalCSTIndex*>(candidateMemo.get())->Commit();
+                        ParseResultPtr finalResult = std::make_shared<ParseResult>();
+                        finalResult->Success = _lastResult->Success;
+                        finalResult->NewOffset = _lastResult->NewOffset + delta;
+                        finalResult->DependencyLimit = _lastResult->DependencyLimit + delta;
+                        finalResult->Error = _lastResult->Error;
+                        finalResult->RuleId = _lastResult->RuleId;
+                        finalResult->Node = replacedRoot;
+                        for (const auto& err : _lastResult->RecoveredErrors)
+                        {
+                            ParseError shifted;
+                            shifted.Message = err.Message;
+                            shifted.Offset = err.Offset + delta;
+                            finalResult->RecoveredErrors.push_back(shifted);
+                        }
+
+                        _lastText = newText;
+                        _lastResult = finalResult;
+                        _failedParseEnd = -1;
+                        LastParseConverged = true;
+                        if (Mode == IncrementalMode::Convergence) ResetMemo();
+                        return finalResult;
+                    }
+                }
+            }
+            // --- CONVERGENCE CHECK END ---
+
+            // Run regular incremental parsing, the nodes didn't converge.
+            // The memo must be in current coordinates before a full parse writes into it.
+            CompactPendingMemoEdits();
+            ParserContext ctx;
+            ctx.Options = Options;
+            ctx.CancellationToken = CancellationToken;
+            ParseResultPtr nextRes = parser->Parse(newText.get(), 0, &_memo, &ctx);
+            _lastText = newText;
+            _lastResult = nextRes;
+            // Remember where the parse stopped: an edit at or before this point
+            // drops the memo (see above), an edit after it keeps the prefix.
+            if (nextRes == nullptr || !nextRes->Success || nextRes->Error.has_value() || nextRes->Node == nullptr || nextRes->NewOffset < newText->getLength() || !nextRes->RecoveredErrors.empty())
+            {
+                _failedParseEnd = nextRes != nullptr ? nextRes->NewOffset : 0;
+            }
+            else
+            {
+                _failedParseEnd = -1;
+            }
+            if (Mode == IncrementalMode::Convergence) ResetMemo();
+            return _lastResult;
+        }
+
+    public:
+        /// <summary>Consumes edits queued with ApplyEdit through the convergence
+        /// path, or re-parses the current document when nothing is queued.</summary>
+        ParseResultPtr Parse(IParserRunner* parser)
+        {
+            if (!_pendingEdits.empty())
+            {
+                std::vector<TextEdit> edits = _pendingEdits;
+                std::shared_ptr<ITextDocument> text = _pendingText;
+                _pendingEdits = std::vector<TextEdit>();
+                _pendingText = nullptr;
+                return Parse(parser, text, edits);
+            }
+            if (_lastText == nullptr)
+            {
+                throw std::logic_error("No document has been parsed yet. Call Parse(parser, document) first.");
+            }
+            // A re-parse reads the memo from offset 0: it must be current.
+            CompactPendingMemoEdits();
+            ParserContext ctx;
+            ctx.Options = Options;
+            ctx.CancellationToken = CancellationToken;
+            ParseResultPtr nextRes = parser->Parse(_lastText.get(), 0, &_memo, &ctx);
+            _lastResult = nextRes;
+            return _lastResult;
+        }
+
+    private:
+        /// <summary>Deepest tree node that fully contains the changed span and maps
+        /// to an element. Mirrors the TS findTreeCandidate: walk down by the edit
+        /// start, then return the deepest non-zero-width ancestor containing the
+        /// whole span. GreenNode.RuleId is not identity (the node cache omits it),
+        /// so the element is resolved through the node type instead.</summary>
+        static bool FindTreeCandidate(IParserRunner* parser, GreenNodePtr root, int editStart, int editEnd, int& elementId, int& start, int& end)
+        {
+            elementId = -1;
+            start = 0;
+            end = 0;
+            std::vector<std::pair<GreenNodePtr, int>> path;
+            GreenNodePtr current = root;
+            int currentOffset = 0;
+
+            while (current != nullptr && editStart >= currentOffset && editStart <= currentOffset + current->Width)
+            {
+                path.push_back(std::make_pair(current, currentOffset));
+                GreenNodePtr next;
+                int nextOffset = currentOffset;
+                if (auto* children = std::get_if<std::vector<GreenNodePtr>>(&current->Value))
+                {
+                    int childOffset = currentOffset;
+                    for (auto& child : *children)
+                    {
+                        if (child == nullptr) continue;
+                        if (editStart >= childOffset && editStart <= childOffset + child->Width)
+                        {
+                            next = child;
+                            nextOffset = childOffset;
+                            break;
+                        }
+                        childOffset += child->Width;
+                    }
+                }
+                else if (auto* childNode = std::get_if<GreenNodePtr>(&current->Value))
+                {
+                    next = *childNode;
+                }
+                current = next;
+                currentOffset = nextOffset;
+            }
+
+            for (int i = static_cast<int>(path.size()) - 1; i >= 0; i--)
+            {
+                GreenNodePtr node = path[i].first;
+                int nodeStart = path[i].second;
+                // Zero-width nodes are ambiguous replacement targets.
+                if (node->Width <= 0) continue;
+                // The node must fully contain the changed span, or the untouched
+                // suffix would start inside changed text.
+                if (nodeStart > editStart || nodeStart + node->Width < editEnd) continue;
+                if (parser->TryGetElementRuleId(node->getTypeObject(), elementId))
+                {
+                    start = nodeStart;
+                    end = nodeStart + node->Width;
+                    return true;
+                }
+            }
+            return false;
+        }
+        static GreenNodePtr ReplaceInGreenTree(
+            GreenNodePtr node,
+            int currentOffset,
+            int targetStart,
+            int targetWidth,
+            const std::string& candidateType,
+            GreenNodePtr replacement,
+            bool& matched,
+            int& widthDelta)
+        {
+            if (node == nullptr)
+            {
+                matched = false;
+                widthDelta = 0;
+                return nullptr;
+            }
+            // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+            // structurally identical node created earlier; the node type is the stable identity.
+            bool isMatch = currentOffset == targetStart &&
+                           node->Width == targetWidth &&
+                           !candidateType.empty() &&
+                           !node->getTypeObject().empty() &&
+                           node->getTypeObject() == candidateType;
+
+            if (isMatch)
+            {
+                matched = true;
+                int replacementWidth = replacement != nullptr ? replacement->Width : 0;
+                widthDelta = replacementWidth - node->Width;
+                return replacement;
+            }
+
+            if (targetStart >= currentOffset + node->Width || targetStart < currentOffset)
+            {
+                matched = false;
+                widthDelta = 0;
+                return node;
+            }
+
+            if (auto* list = std::get_if<std::vector<GreenNodePtr>>(&node->Value))
+            {
+                int childOffset = currentOffset;
+                std::vector<GreenNodePtr> newChildren;
+                bool matchedAny = false;
+                int accumulatedDelta = 0;
+
+                for (auto& childNode : *list)
+                {
+                    if (childNode != nullptr)
+                    {
+                        bool m;
+                        int d;
+                        GreenNodePtr resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement, m, d);
+                        if (resNode != nullptr)
+                        {
+                            newChildren.push_back(resNode);
+                        }
+                        if (m)
+                        {
+                            matchedAny = true;
+                            accumulatedDelta += d;
+                        }
+                        childOffset += childNode->Width;
+                    }
+                    else
+                    {
+                        newChildren.push_back(nullptr);
+                    }
+                }
+
+                if (matchedAny)
+                {
+                    matched = true;
+                    widthDelta = accumulatedDelta;
+                    return node->CreateWith(node->Structure, newChildren, node->Width + accumulatedDelta);
+                }
+            }
+            else if (auto* childNode = std::get_if<GreenNodePtr>(&node->Value))
+            {
+                bool m;
+                int d;
+                GreenNodePtr resNode = ReplaceInGreenTree(*childNode, currentOffset, targetStart, targetWidth, candidateType, replacement, m, d);
+                if (m)
+                {
+                    matched = true;
+                    widthDelta = d;
+                    return resNode != nullptr ? node->CreateWith(node->Structure, resNode, node->Width + d) : nullptr;
+                }
+            }
+
+            matched = false;
+            widthDelta = 0;
+            return node;
+        }
+    };
+
+    class QueryCapture
+    {
+    public:
+        std::string Name;
+        RedNodePtr Node;
+    };
+    class QueryMatch
+    {
+    public:
+        int PatternIndex = 0;
+        std::vector<QueryCapture> Captures;
+        RedNodePtr Node;
+    };
+    enum class QueryPatternType
+    {
+        Node,
+        Literal,
+        Wildcard,
+        Alternation
+    };
+    enum class QueryPredicateOperator
+    {
+        /// <summary>Unrecognized operator: matches everything (legacy behavior).</summary>
+        Unknown = 0,
+        Eq,
+        NotEq,
+        Match
+    };
+    class QueryPredicate
+    {
+    public:
+        QueryPredicateOperator Operator = QueryPredicateOperator::Unknown;
+        std::string Capture;
+        std::string Value;
+
+    private:
+        /// <summary>Compiled pattern for Match, created on first use.</summary>
+        // C# Regex _compiled ??= new Regex(Value) -> std::regex built lazily.
+        mutable std::shared_ptr<std::regex> _compiled;
+
+    public:
+        // C#: public Regex CompiledPattern => _compiled ??= new Regex(Value);
+        std::shared_ptr<std::regex> getCompiledPattern() const
+        {
+            if (!_compiled) _compiled = std::make_shared<std::regex>(Value);
+            return _compiled;
+        }
+    };
+    class QueryPattern;
+    using QueryPatternPtr = std::shared_ptr<QueryPattern>;
+
+    class QueryPattern
+    {
+    public:
+        QueryPatternType Type = QueryPatternType::Node;
+        std::string NodeType;
+        std::string LiteralValue;
+        std::vector<QueryPatternPtr> Children;
+        std::vector<QueryPatternPtr> Alternatives;
+        std::string Capture;
+        std::string Field;
+        std::optional<char> Quantifier; // '*', '+', '?'
+        bool IsDescendant = false;
+        std::vector<QueryPredicate> Predicates;
+
+        // C#: PropertyInfo GetFieldProperty(Type nodeType), then prop?.GetValue(parent).
+        // C++ has no reflection, so the red node resolves the named field itself
+        // (RedNode::GetFieldNodes); the capitalized fallback stays here.
+        std::vector<RedNodePtr> GetFieldProperty(RedNode* parent) const
+        {
+            if (Field.empty()) return {};
+            auto nodes = parent->GetFieldNodes(Field);
+            if (!nodes.empty()) return nodes;
+            std::string capitalized = Field;
+            capitalized[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(capitalized[0])));
+            return parent->GetFieldNodes(capitalized);
+        }
+    };
+    class RelativeQueryCapture
+    {
+    public:
+        std::string Name;
+        std::vector<int> NodePath;
+    };
+    class RelativeQueryMatch
+    {
+    public:
+        int PatternIndex = 0;
+        std::vector<int> NodePath;
+        std::vector<RelativeQueryCapture> Captures;
+    };
+
+    class CSTQuery
+    {
+    public:
+        /// <summary>Query text; also the cache key (with the token names).</summary>
+        std::string Source;
+        std::unordered_map<int, std::string> RuleTokenNames;
+        // C# ConditionalWeakTable<GreenNode, ...> -> weak map: entries are keyed
+        // by green-node identity and hold a weak reference, so an entry dies
+        // with its node. Dead entries are purged on access. Like the C# inner
+        // dictionary, this map is not synchronized (single-threaded use).
+        inline static std::unordered_map<const GreenNode*, std::pair<std::weak_ptr<GreenNode>, std::unordered_map<std::string, std::vector<RelativeQueryMatch>>>> _greenQueryCache;
+        std::vector<QueryPatternPtr> Patterns;
+
+        CSTQuery(const std::string& queryStr, const std::unordered_map<int, std::string>& ruleTokenNames = {})
+        {
+            Source = queryStr;
+            Patterns = ParseQuery(queryStr);
+            RuleTokenNames = ruleTokenNames; // C#: ruleTokenNames ?? new Dictionary<int, string>()
+        }
+
+    private:
+        std::string _cacheKey;
+        /// <summary>Keyed by text (not instance) so a fresh CSTQuery per render
+        /// still hits the cache, and by token names since they affect matching.</summary>
+        std::string GetCacheKey()
+        {
+            if (!_cacheKey.empty()) return _cacheKey;
+            std::string sb(Source);
+            if (!RuleTokenNames.empty())
+            {
+                sb += '\0';
+                // C#: RuleTokenNames.OrderBy(k => k.Key) - the map is unordered.
+                std::vector<std::pair<int, std::string>> ordered(RuleTokenNames.begin(), RuleTokenNames.end());
+                std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (const auto& kv : ordered)
+                {
+                    sb += std::to_string(kv.first);
+                    sb += '=';
+                    sb += kv.second;
+                    sb += ';';
+                }
+            }
+            _cacheKey = sb;
+            return _cacheKey;
+        }
+
+        enum class TokenType
+        {
+            LPAREN, RPAREN, LBRACKET, RBRACKET, STRING, IDENTIFIER, CAPTURE, FIELD, QUANTIFIER, WILDCARD, PREDICATE
+        };
+        class QueryToken
+        {
+        public:
+            TokenType Type = TokenType::IDENTIFIER;
+            std::string Value;
+        };
+        static std::vector<QueryToken> TokenizeQuery(const std::string& queryStr)
+        {
+            std::vector<QueryToken> tokens;
+            int i = 0;
+            const int length = static_cast<int>(queryStr.size());
+            while (i < length)
+            {
+                if (std::isspace(static_cast<unsigned char>(queryStr[i])))
+                {
+                    i++;
+                    continue;
+                }
+                if (queryStr[i] == '(') { tokens.push_back(QueryToken{ TokenType::LPAREN, "(" }); i++; continue; }
+                if (queryStr[i] == ')') { tokens.push_back(QueryToken{ TokenType::RPAREN, ")" }); i++; continue; }
+                if (queryStr[i] == '[') { tokens.push_back(QueryToken{ TokenType::LBRACKET, "[" }); i++; continue; }
+                if (queryStr[i] == ']') { tokens.push_back(QueryToken{ TokenType::RBRACKET, "]" }); i++; continue; }
+                if (i + 1 < length && queryStr.compare(i, 2, "..") == 0)
+                {
+                    tokens.push_back(QueryToken{ TokenType::IDENTIFIER, ".." });
+                    i += 2;
+                    continue;
+                }
+                if (queryStr[i] == '+' || queryStr[i] == '?')
+                {
+                    tokens.push_back(QueryToken{ TokenType::QUANTIFIER, std::string(1, queryStr[i]) });
+                    i++;
+                    continue;
+                }
+                if (queryStr[i] == '*')
+                {
+                    tokens.push_back(QueryToken{ TokenType::WILDCARD, "*" });
+                    i++;
+                    continue;
+                }
+                if (queryStr[i] == '"' || queryStr[i] == '\'')
+                {
+                    char quote = queryStr[i];
+                    i++;
+                    std::string val;
+                    while (i < length && queryStr[i] != quote)
+                    {
+                        if (queryStr[i] == '\\' && i + 1 < length)
+                        {
+                            val += queryStr[i + 1];
+                            i += 2;
+                        }
+                        else
+                        {
+                            val += queryStr[i];
+                            i++;
+                        }
+                    }
+                    if (i < length) i++;
+                    tokens.push_back(QueryToken{ TokenType::STRING, val });
+                    continue;
+                }
+                if (queryStr[i] == '@')
+                {
+                    i++;
+                    std::string val;
+                    while (i < length && (std::isalnum(static_cast<unsigned char>(queryStr[i])) || queryStr[i] == '_' || queryStr[i] == '-'))
+                    {
+                        val += queryStr[i];
+                        i++;
+                    }
+                    tokens.push_back(QueryToken{ TokenType::CAPTURE, val });
+                    continue;
+                }
+                if (queryStr[i] == ';')
+                {
+                    while (i < length && queryStr[i] != '\n') i++;
+                    continue;
+                }
+                int start = i;
+                while (i < length && (std::isalnum(static_cast<unsigned char>(queryStr[i])) || queryStr[i] == '_' || queryStr[i] == '-' || queryStr[i] == '.' || queryStr[i] == '#'))
+                {
+                    i++;
+                }
+                if (i < length && queryStr[i] == '?')
+                {
+                    i++;
+                }
+                if (i < length && queryStr[i] == ':')
+                {
+                    tokens.push_back(QueryToken{ TokenType::FIELD, queryStr.substr(start, i - start) });
+                    i++;
+                    continue;
+                }
+                std::string chunk = queryStr.substr(start, i - start);
+                if (chunk.empty())
+                {
+                    i++;
+                    continue;
+                }
+                if (chunk == "_")
+                {
+                    tokens.push_back(QueryToken{ TokenType::WILDCARD, "_" });
+                }
+                else if (detail::StartsWith(chunk, "#"))
+                {
+                    tokens.push_back(QueryToken{ TokenType::PREDICATE, chunk });
+                }
+                else
+                {
+                    tokens.push_back(QueryToken{ TokenType::IDENTIFIER, chunk });
+                }
+            }
+            return tokens;
+        }
+        static QueryPatternPtr ParsePattern(const std::vector<QueryToken>& tokens, int& index)
+        {
+            if (index >= static_cast<int>(tokens.size())) return nullptr;
+            QueryPatternPtr pattern;
+            std::string field;
+            if (tokens[index].Type == TokenType::FIELD)
+            {
+                field = tokens[index].Value;
+                index++;
+            }
+            if (index >= static_cast<int>(tokens.size())) return nullptr;
+            const QueryToken& token = tokens[index];
+            if (token.Type == TokenType::WILDCARD)
+            {
+                pattern = std::make_shared<QueryPattern>();
+                pattern->Type = QueryPatternType::Wildcard;
+                index++;
+            }
+            else if (token.Type == TokenType::STRING)
+            {
+                pattern = std::make_shared<QueryPattern>();
+                pattern->Type = QueryPatternType::Literal;
+                pattern->LiteralValue = token.Value;
+                index++;
+            }
+            else if (token.Type == TokenType::IDENTIFIER)
+            {
+                pattern = std::make_shared<QueryPattern>();
+                pattern->Type = QueryPatternType::Node;
+                pattern->NodeType = token.Value;
+                index++;
+            }
+            else if (token.Type == TokenType::LBRACKET)
+            {
+                index++;
+                std::vector<QueryPatternPtr> alts;
+                while (index < static_cast<int>(tokens.size()) && tokens[index].Type != TokenType::RBRACKET)
+                {
+                    auto alt = ParsePattern(tokens, index);
+                    if (alt != nullptr) alts.push_back(alt);
+                    else index++;
+                }
+                if (index < static_cast<int>(tokens.size())) index++;
+                pattern = std::make_shared<QueryPattern>();
+                pattern->Type = QueryPatternType::Alternation;
+                pattern->Alternatives = alts;
+            }
+            else if (token.Type == TokenType::LPAREN)
+            {
+                index++;
+                if (index >= static_cast<int>(tokens.size())) return nullptr;
+                const QueryToken& nextToken = tokens[index];
+                if (nextToken.Type == TokenType::IDENTIFIER || nextToken.Type == TokenType::WILDCARD)
+                {
+                    std::string nodeType = (nextToken.Value == "_" || nextToken.Value == "*") ? std::string() : nextToken.Value;
+                    QueryPatternType type = (nextToken.Value == "_" || nextToken.Value == "*") ? QueryPatternType::Wildcard : QueryPatternType::Node;
+                    index++;
+                    std::vector<QueryPatternPtr> children;
+                    std::vector<QueryPredicate> predicates;
+                    std::string innerCapture;
+                    bool nextIsDescendant = false;
+                    while (index < static_cast<int>(tokens.size()) && tokens[index].Type != TokenType::RPAREN)
+                    {
+                        if (tokens[index].Type == TokenType::LPAREN && index + 1 < static_cast<int>(tokens.size()) && tokens[index + 1].Type == TokenType::PREDICATE)
+                        {
+                            index += 2;
+                            std::string op = tokens[index - 1].Value;
+                            std::string cap;
+                            std::string val;
+                            while (index < static_cast<int>(tokens.size()) && tokens[index].Type != TokenType::RPAREN)
+                            {
+                                if (tokens[index].Type == TokenType::CAPTURE)
+                                {
+                                    cap = tokens[index].Value;
+                                    index++;
+                                }
+                                else if (tokens[index].Type == TokenType::STRING)
+                                {
+                                    val = tokens[index].Value;
+                                    index++;
+                                }
+                                else
+                                {
+                                    index++;
+                                }
+                            }
+                            if (index < static_cast<int>(tokens.size())) index++;
+                            QueryPredicate predicate;
+                            predicate.Operator = ParsePredicateOperator(op);
+                            predicate.Capture = cap;
+                            predicate.Value = val;
+                            predicates.push_back(predicate);
+                        }
+                        else if (tokens[index].Type == TokenType::CAPTURE)
+                        {
+                            innerCapture = tokens[index].Value;
+                            index++;
+                        }
+                        else if (tokens[index].Type == TokenType::IDENTIFIER && tokens[index].Value == "..")
+                        {
+                            nextIsDescendant = true;
+                            index++;
+                        }
+                        else
+                        {
+                            auto child = ParsePattern(tokens, index);
+                            if (child != nullptr)
+                            {
+                                if (nextIsDescendant)
+                                {
+                                    child->IsDescendant = true;
+                                    nextIsDescendant = false;
+                                }
+                                children.push_back(child);
+                            }
+                            else
+                            {
+                                index++;
+                            }
+                        }
+                    }
+                    if (index < static_cast<int>(tokens.size())) index++;
+                    pattern = std::make_shared<QueryPattern>();
+                    pattern->Type = type;
+                    pattern->NodeType = nodeType;
+                    pattern->Children = children;
+                    pattern->Predicates = predicates;
+                    if (!innerCapture.empty()) pattern->Capture = innerCapture;
+                }
+                else
+                {
+                    pattern = ParsePattern(tokens, index);
+                    if (pattern != nullptr)
+                    {
+                        while (index < static_cast<int>(tokens.size()) && tokens[index].Type != TokenType::RPAREN)
+                        {
+                            if (tokens[index].Type == TokenType::LPAREN && index + 1 < static_cast<int>(tokens.size()) && tokens[index + 1].Type == TokenType::PREDICATE)
+                            {
+                                index += 2;
+                                std::string op = tokens[index - 1].Value;
+                                std::string cap;
+                                std::string val;
+                                while (index < static_cast<int>(tokens.size()) && tokens[index].Type != TokenType::RPAREN)
+                                {
+                                    if (tokens[index].Type == TokenType::CAPTURE)
+                                    {
+                                        cap = tokens[index].Value;
+                                        index++;
+                                    }
+                                    else if (tokens[index].Type == TokenType::STRING)
+                                    {
+                                        val = tokens[index].Value;
+                                        index++;
+                                    }
+                                    else
+                                    {
+                                        index++;
+                                    }
+                                }
+                                if (index < static_cast<int>(tokens.size())) index++;
+                                QueryPredicate predicate;
+                                predicate.Operator = ParsePredicateOperator(op);
+                                predicate.Capture = cap;
+                                predicate.Value = val;
+                                pattern->Predicates.push_back(predicate);
+                            }
+                            else
+                            {
+                                index++;
+                            }
+                        }
+                        if (index < static_cast<int>(tokens.size())) index++;
+                    }
+                }
+            }
+            else
+            {
+                index++;
+            }
+            if (pattern == nullptr) return nullptr;
+            if (!field.empty()) pattern->Field = field;
+            while (index < static_cast<int>(tokens.size()))
+            {
+                const QueryToken& postToken = tokens[index];
+                if (postToken.Type == TokenType::QUANTIFIER || (postToken.Type == TokenType::WILDCARD && postToken.Value == "*"))
+                {
+                    pattern->Quantifier = postToken.Value[0];
+                    index++;
+                }
+                else if (postToken.Type == TokenType::CAPTURE)
+                {
+                    pattern->Capture = postToken.Value;
+                    index++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return pattern;
+        }
+
+    public:
+        static std::vector<QueryPatternPtr> ParseQuery(const std::string& queryStr)
+        {
+            auto tokens = TokenizeQuery(queryStr);
+            std::vector<QueryPatternPtr> patterns;
+            int index = 0;
+            while (index < static_cast<int>(tokens.size()))
+            {
+                auto pat = ParsePattern(tokens, index);
+                if (pat != nullptr) patterns.push_back(pat);
+                else index++;
+            }
+            return patterns;
+        }
+
+    private:
+        static std::vector<int> GetPathFromRoot(RedNodePtr node, RedNodePtr root)
+        {
+            std::vector<int> path;
+            RedNodePtr curr = node;
+            while (curr != root && !curr->Parent.expired())
+            {
+                RedNodePtr parent = curr->Parent.lock();
+                const auto& children = parent->Children();
+                auto found = std::find(children.begin(), children.end(), curr);
+                if (found != children.end())
+                {
+                    path.push_back(static_cast<int>(std::distance(children.begin(), found)));
+                }
+                else
+                {
+                    break;
+                }
+                curr = parent;
+            }
+            std::reverse(path.begin(), path.end());
+            return path;
+        }
+        static RedNodePtr ResolveNodePath(RedNodePtr root, const std::vector<int>& path)
+        {
+            RedNodePtr current = root;
+            for (int idx : path)
+            {
+                const auto& children = current->Children();
+                if (idx < static_cast<int>(children.size()))
+                {
+                    current = children[idx];
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return current;
+        }
+
+        // ConditionalWeakTable replacement helper: purge entries whose node is
+        // gone, then return (creating if needed) the map for this node.
+        static std::unordered_map<std::string, std::vector<RelativeQueryMatch>>& GetGreenQueryCache(const GreenNodePtr& key)
+        {
+            for (auto it = _greenQueryCache.begin(); it != _greenQueryCache.end();)
+            {
+                if (it->second.first.expired()) it = _greenQueryCache.erase(it);
+                else ++it;
+            }
+            auto it = _greenQueryCache.find(key.get());
+            if (it == _greenQueryCache.end())
+            {
+                it = _greenQueryCache.emplace(key.get(), std::make_pair(std::weak_ptr<GreenNode>(key), std::unordered_map<std::string, std::vector<RelativeQueryMatch>>())).first;
+            }
+            return it->second.second;
+        }
+
+    public:
+        std::vector<RelativeQueryMatch> GetMatchesForNode(RedNodePtr node)
+        {
+            if (node == nullptr) return std::vector<RelativeQueryMatch>();
+            auto& cacheMap = GetGreenQueryCache(node->Green);
+            std::string cacheKey = GetCacheKey();
+            auto cached = cacheMap.find(cacheKey);
+            if (cached != cacheMap.end())
+            {
+                return cached->second;
+            }
+            std::vector<RelativeQueryMatch> localMatches;
+            for (int i = 0; i < static_cast<int>(Patterns.size()); i++)
+            {
+                const QueryPatternPtr& pat = Patterns[i];
+                std::vector<QueryCapture> captures;
+                if (ExecutePatternMatch(node, *pat, captures, &RuleTokenNames))
+                {
+                    std::vector<RelativeQueryCapture> caps;
+                    for (const auto& c : captures)
+                    {
+                        auto relPath = GetPathFromRoot(c.Node, node);
+                        RelativeQueryCapture relativeCapture;
+                        relativeCapture.Name = c.Name;
+                        relativeCapture.NodePath = relPath;
+                        caps.push_back(relativeCapture);
+                    }
+                    RelativeQueryMatch match;
+                    match.PatternIndex = i;
+                    match.NodePath = std::vector<int>();
+                    match.Captures = caps;
+                    localMatches.push_back(match);
+                }
+            }
+            const auto& children = node->Children();
+            for (int idx = 0; idx < static_cast<int>(children.size()); idx++)
+            {
+                RedNodePtr child = children[idx];
+                if (child != nullptr)
+                {
+                    auto childMatches = GetMatchesForNode(child);
+                    for (const auto& m : childMatches)
+                    {
+                        std::vector<int> shiftedPath{ idx };
+                        shiftedPath.insert(shiftedPath.end(), m.NodePath.begin(), m.NodePath.end());
+                        std::vector<RelativeQueryCapture> shiftedCaps;
+                        for (const auto& c : m.Captures)
+                        {
+                            std::vector<int> shiftedCapPath{ idx };
+                            shiftedCapPath.insert(shiftedCapPath.end(), c.NodePath.begin(), c.NodePath.end());
+                            RelativeQueryCapture shiftedCap;
+                            shiftedCap.Name = c.Name;
+                            shiftedCap.NodePath = shiftedCapPath;
+                            shiftedCaps.push_back(shiftedCap);
+                        }
+                        RelativeQueryMatch shiftedMatch;
+                        shiftedMatch.PatternIndex = m.PatternIndex;
+                        shiftedMatch.NodePath = shiftedPath;
+                        shiftedMatch.Captures = shiftedCaps;
+                        localMatches.push_back(shiftedMatch);
+                    }
+                }
+            }
+            cacheMap[cacheKey] = localMatches;
+            return localMatches;
+        }
+        std::vector<QueryMatch> Run(RedNodePtr ast)
+        {
+            if (ast == nullptr) return std::vector<QueryMatch>();
+            auto cached = GetMatchesForNode(ast);
+            std::vector<QueryMatch> results;
+            for (const auto& rel : cached)
+            {
+                RedNodePtr matchNode = ResolveNodePath(ast, rel.NodePath);
+                std::vector<QueryCapture> caps;
+                for (const auto& cap : rel.Captures)
+                {
+                    QueryCapture queryCapture;
+                    queryCapture.Name = cap.Name;
+                    queryCapture.Node = ResolveNodePath(ast, cap.NodePath);
+                    caps.push_back(queryCapture);
+                }
+                QueryMatch match;
+                match.PatternIndex = rel.PatternIndex;
+                match.Node = matchNode;
+                match.Captures = caps;
+                results.push_back(match);
+            }
+            return results;
+        }
+
+    private:
+        // C# switches on the string; C++ cannot switch on std::string.
+        static QueryPredicateOperator ParsePredicateOperator(const std::string& op)
+        {
+            if (op == "#eq?") return QueryPredicateOperator::Eq;
+            if (op == "#not-eq?") return QueryPredicateOperator::NotEq;
+            if (op == "#match?") return QueryPredicateOperator::Match;
+            return QueryPredicateOperator::Unknown;
+        }
+
+        static bool EvaluatePredicates(const QueryPattern& pat, const std::vector<QueryCapture>& captures, int startIndex = 0)
+        {
+            if (pat.Predicates.empty()) return true;
+            for (const auto& pred : pat.Predicates)
+            {
+                // Iterating instead of Where(...).ToList(): no allocation per
+                // predicate, and only the captures added since the pattern began.
+                for (int i = startIndex; i < static_cast<int>(captures.size()); i++)
+                {
+                    const QueryCapture& cap = captures[i];
+                    if (cap.Name != pred.Capture) continue;
+                    std::string val = GetNodeText(cap.Node);
+                    switch (pred.Operator)
+                    {
+                        case QueryPredicateOperator::Eq:
+                            if (val != pred.Value) return false;
+                            break;
+                        case QueryPredicateOperator::NotEq:
+                            if (val == pred.Value) return false;
+                            break;
+                        case QueryPredicateOperator::Match:
+                        {
+                            std::shared_ptr<std::regex> r;
+                            try { r = pred.getCompiledPattern(); } catch (...) { return false; }
+                            if (!std::regex_search(val, *r)) return false;
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                }
+            }
+            return true;
+        }
+        static std::string GetNodeText(RedNodePtr n)
+        {
+            if (n == nullptr) return std::string();
+            return n->getValue();
+        }
+
+    public:
+        class CandInfo
+        {
+        public:
+            RedNodePtr Node;
+            bool IsDirect = false;
+        };
+        /// <summary>
+        /// Pre-order walk over structural nodes, materialized on demand. Matching
+        /// only needs candidates up to the position it is testing, so a failed
+        /// pattern at a shallow node no longer walks its whole subtree (the eager
+        /// version was O(subtree) per node and O(n^2) overall on typical queries).
+        /// </summary>
+        class CandidateCursor
+        {
+        private:
+            struct Frame
+            {
+                std::vector<RedNodePtr> Nodes;
+                int Index = 0;
+                bool IsDirect = false;
+            };
+            std::vector<CandInfo> _items;
+            std::vector<Frame> _stack;
+            bool _exhausted = false;
+
+        public:
+            CandidateCursor(const std::vector<RedNodePtr>& nodes)
+            {
+                Frame frame;
+                frame.Nodes = nodes;
+                frame.Index = 0;
+                frame.IsDirect = true;
+                _stack.push_back(frame);
+            }
+
+            /// <summary>Materialize up to index; false when the stream is shorter.</summary>
+            bool Ensure(int index)
+            {
+                while (static_cast<int>(_items.size()) <= index && !_exhausted) Step();
+                return index < static_cast<int>(_items.size());
+            }
+
+            CandInfo& Get(int index) { return _items[index]; }
+
+        private:
+            static bool IsWrapper(RedNodePtr n)
+            {
+                return n->Green->Structure == NodeStructure::ZeroOrMore || n->Green->Structure == NodeStructure::OneOrMore;
+            }
+
+            void Step()
+            {
+                while (!_stack.empty())
+                {
+                    int top = static_cast<int>(_stack.size()) - 1;
+                    Frame frame = _stack[top];
+                    if (frame.Index >= static_cast<int>(frame.Nodes.size()))
+                    {
+                        _stack.erase(_stack.begin() + top);
+                        continue;
+                    }
+                    RedNodePtr node = frame.Nodes[frame.Index++];
+                    _stack[top] = frame;
+                    if (node == nullptr) continue;
+                    if (IsWrapper(node))
+                    {
+                        // Flatten wrappers in place instead of recursing into them.
+                        Frame wrapperFrame;
+                        wrapperFrame.Nodes = node->Children();
+                        wrapperFrame.Index = 0;
+                        wrapperFrame.IsDirect = frame.IsDirect;
+                        _stack.push_back(wrapperFrame);
+                        continue;
+                    }
+                    CandInfo info;
+                    info.Node = node;
+                    info.IsDirect = frame.IsDirect;
+                    _items.push_back(info);
+                    Frame childFrame;
+                    childFrame.Nodes = node->Children();
+                    childFrame.Index = 0;
+                    childFrame.IsDirect = false;
+                    _stack.push_back(childFrame);
+                    return;
+                }
+                _exhausted = true;
+            }
+        };
+        static std::vector<CandInfo> GetPreOrderCandidates(const std::vector<RedNodePtr>& nodes)
+        {
+            CandidateCursor cursor(nodes);
+            std::vector<CandInfo> result;
+            for (int i = 0; cursor.Ensure(i); i++)
+            {
+                result.push_back(cursor.Get(i));
+            }
+            return result;
+        }
+
+    private:
+        /// <summary>
+        /// Capture stack mutated in place: backtracking truncates it back to a
+        /// saved mark instead of copying the capture list for every candidate.
+        /// </summary>
+        class CaptureStack
+        {
+        private:
+            std::vector<QueryCapture> _items;
+
+        public:
+            int Mark() const { return static_cast<int>(_items.size()); }
+            void Push(const QueryCapture& capture) { _items.push_back(capture); }
+            void Rollback(int mark)
+            {
+                if (static_cast<int>(_items.size()) > mark) _items.erase(_items.begin() + mark, _items.end());
+            }
+            std::vector<QueryCapture> Since(int mark) const
+            {
+                return std::vector<QueryCapture>(_items.begin() + mark, _items.end());
+            }
+            std::vector<QueryCapture> Snapshot() const { return std::vector<QueryCapture>(_items); }
+        };
+
+        // Normalizing names allocates, and the same handful of names is checked
+        // against every node, so results are memoized.
+        // C# ConcurrentDictionary -> unordered_map (not synchronized here).
+        inline static std::unordered_map<std::string, std::string> _normalizedNameCache;
+    public:
+        static std::string NormalizeQueryName(const std::string& name)
+        {
+            // C# returns null for a null name; empty stands for null here.
+            auto it = _normalizedNameCache.find(name);
+            if (it != _normalizedNameCache.end()) return it->second;
+            std::string normalized = detail::ReplaceAll(detail::ToLowerInvariant(name), "_", std::string());
+            _normalizedNameCache[name] = normalized;
+            return normalized;
+        }
+
+    private:
+        static bool MatchChildren(
+            RedNodePtr parent,
+            CandidateCursor& candidates,
+            const std::vector<QueryPatternPtr>& childPatterns,
+            int childIdx,
+            int nodeIdx,
+            CaptureStack& captures,
+            const std::unordered_map<int, std::string>* ruleTokenNames = nullptr,
+            bool repeating = false)
+        {
+            if (childIdx >= static_cast<int>(childPatterns.size()))
+            {
+                return true;
+            }
+            const QueryPattern& pat = *childPatterns[childIdx];
+            // Inside a repeat the pattern behaves like '*': zero or more.
+            std::optional<char> q = repeating ? std::optional<char>('*') : pat.Quantifier;
+            bool isDescendantPat = pat.IsDescendant;
+            if (!pat.Field.empty())
+            {
+                // C#: prop?.GetValue(parent) then `is RedNode` / `is IEnumerable<RedNode>`.
+                auto targetNodes = pat.GetFieldProperty(parent.get());
+                for (const auto& tn : targetNodes)
+                {
+                    int mark = captures.Mark();
+                    if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                        MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames))
+                    {
+                        return true;
+                    }
+                    captures.Rollback(mark);
+                }
+                // A '*' or '?' quantifier implies the field is optional.
+                if (q == '*' || q == '?')
+                {
+                    return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
+                }
+                return false;
+            }
+            for (int i = nodeIdx; candidates.Ensure(i); i++)
+            {
+                CandInfo& cand = candidates.Get(i);
+                if (!isDescendantPat && !cand.IsDirect)
+                {
+                    continue;
+                }
+                int mark = captures.Mark();
+                if (MatchPattern(cand.Node, pat, captures, ruleTokenNames))
+                {
+                    if (q == '*' || q == '+')
+                    {
+                        // Greedily repeat, then fall through to the next
+                        // pattern once the repeat is exhausted.
+                        if (MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, true))
+                        {
+                            return true;
+                        }
+                    }
+                    else if (MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames))
+                    {
+                        return true;
+                    }
+                }
+                captures.Rollback(mark);
+            }
+            if (q == '*' || q == '?')
+            {
+                return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
+            }
+            return false;
+        }
+
+        /// <summary>Matches one pattern against one node. Atomic: on failure the
+        /// capture stack is rolled back to where it was before the call.</summary>
+        static bool MatchPattern(RedNodePtr node, const QueryPattern& pat, CaptureStack& stack, const std::unordered_map<int, std::string>* ruleTokenNames)
+        {
+            int start = stack.Mark();
+            if (MatchPatternInner(node, pat, stack, ruleTokenNames)) return true;
+            stack.Rollback(start);
+            return false;
+        }
+
+        static bool MatchPatternInner(RedNodePtr node, const QueryPattern& pat, CaptureStack& stack, const std::unordered_map<int, std::string>* ruleTokenNames)
+        {
+            if (node == nullptr && pat.Type != QueryPatternType::Wildcard) return false;
+            int start = stack.Mark();
+            if (pat.Type == QueryPatternType::Wildcard)
+            {
+                if (!pat.Capture.empty())
+                {
+                    QueryCapture capture;
+                    capture.Name = pat.Capture;
+                    capture.Node = node;
+                    stack.Push(capture);
+                }
+                return EvaluatePredicates(pat, stack.Since(start));
+            }
+            if (node == nullptr) return false;
+            if (pat.Type == QueryPatternType::Literal)
+            {
+                std::string textVal = node->getValue();
+                if (textVal == pat.LiteralValue)
+                {
+                    if (!pat.Capture.empty())
+                    {
+                        QueryCapture capture;
+                        capture.Name = pat.Capture;
+                        capture.Node = node;
+                        stack.Push(capture);
+                    }
+                    return EvaluatePredicates(pat, stack.Since(start));
+                }
+                return false;
+            }
+            if (pat.Type == QueryPatternType::Alternation)
+            {
+                for (const auto& alt : pat.Alternatives)
+                {
+                    if (MatchPattern(node, *alt, stack, ruleTokenNames))
+                    {
+                        if (!pat.Capture.empty())
+                        {
+                            QueryCapture capture;
+                            capture.Name = pat.Capture;
+                            capture.Node = node;
+                            stack.Push(capture);
+                        }
+                        return EvaluatePredicates(pat, stack.Since(start));
+                    }
+                }
+                return false;
+            }
+            if (pat.Type == QueryPatternType::Node)
+            {
+                if (!pat.NodeType.empty() && pat.NodeType != "_")
+                {
+                    std::string target = NormalizeQueryName(pat.NodeType);
+                    // C#: node.GetType().Name. MSVC demangles typeid names, so take
+                    // the unqualified class name after the last "::".
+                    std::string typeName = typeid(*node).name();
+                    auto lastSep = typeName.rfind("::");
+                    if (lastSep != std::string::npos) typeName = typeName.substr(lastSep + 2);
+                    if (detail::StartsWith(typeName, "class ")) typeName = typeName.substr(6);
+                    std::string currentType = detail::ReplaceAll(NormalizeQueryName(typeName), "node", std::string());
+                    std::string nodeTypeName = NormalizeQueryName(node->getTypeObject());
+                    std::string ruleTokenName;
+                    if (ruleTokenNames != nullptr)
+                    {
+                        auto it = ruleTokenNames->find(node->getRuleId());
+                        if (it != ruleTokenNames->end())
+                        {
+                            ruleTokenName = NormalizeQueryName(it->second);
+                        }
+                    }
+                    if (currentType != target && nodeTypeName != target && ruleTokenName != target)
+                    {
+                        return false;
+                    }
+                }
+                if (!pat.Children.empty())
+                {
+                    CandidateCursor candidates(node->Children());
+                    if (!MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames))
+                    {
+                        return false;
+                    }
+                }
+                if (!pat.Capture.empty())
+                {
+                    QueryCapture capture;
+                    capture.Name = pat.Capture;
+                    capture.Node = node;
+                    stack.Push(capture);
+                }
+                return EvaluatePredicates(pat, stack.Since(start));
+            }
+            return false;
+        }
+
+    public:
+        static bool ExecutePatternMatch(RedNodePtr node, const QueryPattern& pat, std::vector<QueryCapture>& captures, const std::unordered_map<int, std::string>* ruleTokenNames = nullptr)
+        {
+            CaptureStack stack;
+            if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
+            auto snapshot = stack.Snapshot();
+            captures.insert(captures.end(), snapshot.begin(), snapshot.end());
+            return true;
+        }
+    };
+}
