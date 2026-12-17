@@ -2508,7 +2508,7 @@ export class CppCodeGenerator extends BaseCodeGenerator {
   }
 
   public generate(): string {
-    const coreCode = generateCoreCppCode("SyntaxEngine::Core", this.includeProfiler);
+    const coreCode = generateCoreCppCode(this.includeProfiler);
     const parserCode = generateParserAndNodeCppCode(this.rootElement, this.namespaceName, this.includeProfiler);
     const astCode = generateStronglyTypedNodeClasses(this.rootElement, this.namespaceName);
 
@@ -2579,7 +2579,7 @@ export function generateModularCpp(
   // 1. Core classes file
   files.push({
     name: "SyntaxEngine.Core.h",
-    content: generateCoreCppCode("SyntaxEngine::Core", includeProfiler)
+    content: generateCoreCppCode(includeProfiler)
   });
   // 2. Parser specific file combined with strongly-typed AST nodes
   const parserCode = generateParserAndNodeCppCode(rootElement, ns, includeProfiler);
@@ -2608,10 +2608,12 @@ ${suffix}`;
 }
 /**
  * Generates core classes independently definitions for modular use.
+ * The core always lives in SyntaxEngine::Core so one core library can be
+ * shared by parsers generated from different grammars.
  * The profiler members are omitted unless includeProfiler is set: they are a
  * debugging aid with a per-element-parse cost in the hot path.
  */
-export function generateCoreCppCode(namespaceName: string = "SyntaxEngine::Core", includeProfiler: boolean = false): string {
+export function generateCoreCppCode(includeProfiler: boolean = false): string {
   let template = cppCoreTemplate;
   if (!includeProfiler) {
     template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
@@ -2619,5 +2621,5 @@ export function generateCoreCppCode(namespaceName: string = "SyntaxEngine::Core"
     // The markers are generation-only; never emit them.
     template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
   }
-  return template.replace('__NAMESPACE_NAME__', namespaceName);
+  return template;
 }

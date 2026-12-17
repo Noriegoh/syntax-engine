@@ -52,7 +52,7 @@
 #include <variant>
 #include <vector>
 
-namespace __NAMESPACE_NAME__
+namespace SyntaxEngine::Core
 {
     // ------------------------------------------------------------------
     // C++ stand-ins for the .NET framework types used by the C# source.
