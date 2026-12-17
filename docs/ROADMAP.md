@@ -140,9 +140,13 @@ Python 3, Swift, TypeScript and Rust.**
       emitter in `src/lib/codegen-cs.ts`, harness in `conformance/csharp/`).
 - [ ] Extract shared codegen layers (grammar model -> target emitters);
       avoid duplicating structure between targets.
-- [ ] Recreate the TypeScript codegen from scratch on the shared layers.
-- [ ] Add further targets from the list above (decide per demand).
-- [ ] Each target ships with a compile check and the conformance harness
+- [x] Recreate the TypeScript codegen from scratch on the shared layers
+      (`ts-core.txt` + `codegen-ts.ts`, harness in `conformance/ts/`).
+- [x] Add further targets from the list above: Java, C++, Go, Python 3, Dart
+      and Rust are generated and verified against C# by
+      `tests/gen_all_targets.ts --compile`. Remaining: JavaScript (planned as a
+      transpile of the TypeScript output), PHP, Swift.
+- [x] Each target ships with a compile check and the conformance harness
       (`conformance/<target>/`, inputs shared in `conformance/inputs/`).
 
 ## Phase 5 - DSL / SyntaxElement exploration

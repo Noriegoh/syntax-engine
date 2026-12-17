@@ -146,6 +146,14 @@ editors and AI agents.
   `syntax-element.ts` (convergence loop, `ReplaceInGreenTree`, node caching,
   recovery propagation) must be synced there too. `CODEGEN-GUIDE.md` records
   the codegen architecture, invariants, bug log and performance history.
+- Every other target (`java-core.txt`, `cpp-core.txt`, `go-core.txt`,
+  `ts-core.txt`, `python-core.txt`, `dart-core.txt`, `rust-core.txt` and their
+  emitters) is a 1:1 port of the C# pair. A semantic change to the C# runtime
+  or emitter must be ported to all of them, and
+  `npx tsx tests/gen_all_targets.ts --compile` (needs `JDK_HOME`, `DART_HOME`
+  and the MSVC toolchain) is the gate: it compiles every target and compares
+  each `--dump` output against C#.
+
 - `ParserContext.ForceRecover` (C#) mirrors TS `forceRecover`: it propagates
   into child elements once an ancestor committed, and is reset by
   choice/optional/trivia/loops (oneOrMore keeps it for the first iteration).

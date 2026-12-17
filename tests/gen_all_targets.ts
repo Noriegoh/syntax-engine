@@ -18,6 +18,7 @@ import {
 
 const compile = process.argv.includes('--compile');
 const jdk = process.env.JDK_HOME;
+const dartSdk = process.env.DART_HOME;
 const vc = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 
 function nodeVariant(emitter: string, template: string): string {
@@ -90,6 +91,50 @@ async function main() {
     for (const f of goFiles) fs.writeFileSync('conformance/go/src/' + f.name, f.content);
     const goHash = createHash('md5').update(goFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Go    ${goHash} (${goFiles.length} files)`);
+
+    // TypeScript
+    const tsNode = nodeVariant('codegen-ts.ts', 'ts-core.txt');
+    variants.push(tsNode);
+    const ts = await import(`../src/lib/${tsNode.split('/').pop()!.replace('.ts', '')}.js`);
+    const tsFiles = ts.generateModularTS(buildRoot(), { namespace: 'SyntaxEngine' });
+    fs.rmSync('conformance/ts/generated', { recursive: true, force: true });
+    fs.mkdirSync('conformance/ts/generated', { recursive: true });
+    for (const f of tsFiles) fs.writeFileSync('conformance/ts/generated/' + f.name, f.content);
+    const tsHash = createHash('md5').update(tsFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
+    console.log(`TS    ${tsHash} (${tsFiles.length} files)`);
+
+    // Python
+    const pyNode = nodeVariant('codegen-python.ts', 'python-core.txt');
+    variants.push(pyNode);
+    const py = await import(`../src/lib/${pyNode.split('/').pop()!.replace('.ts', '')}.js`);
+    const pyFiles = py.generateModularPython(buildRoot(), { package: 'syntaxengine' });
+    fs.rmSync('conformance/python/generated', { recursive: true, force: true });
+    fs.mkdirSync('conformance/python/generated', { recursive: true });
+    for (const f of pyFiles) fs.writeFileSync('conformance/python/generated/' + f.name, f.content);
+    const pyHash = createHash('md5').update(pyFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
+    console.log(`Py    ${pyHash} (${pyFiles.length} files)`);
+
+    // Dart
+    const dartNode = nodeVariant('codegen-dart.ts', 'dart-core.txt');
+    variants.push(dartNode);
+    const dart = await import(`../src/lib/${dartNode.split('/').pop()!.replace('.ts', '')}.js`);
+    const dartFiles = dart.generateModularDart(buildRoot(), { package: 'syntaxengine' });
+    fs.rmSync('conformance/dart/generated', { recursive: true, force: true });
+    fs.mkdirSync('conformance/dart/generated', { recursive: true });
+    for (const f of dartFiles) fs.writeFileSync('conformance/dart/generated/' + f.name, f.content);
+    const dartHash = createHash('md5').update(dartFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
+    console.log(`Dart  ${dartHash} (${dartFiles.length} files)`);
+
+    // Rust
+    const rustNode = nodeVariant('codegen-rust.ts', 'rust-core.txt');
+    variants.push(rustNode);
+    const rust = await import(`../src/lib/${rustNode.split('/').pop()!.replace('.ts', '')}.js`);
+    const rustFiles = rust.generateModularRust(buildRoot(), {});
+    fs.rmSync('conformance/rust/src/generated', { recursive: true, force: true });
+    fs.mkdirSync('conformance/rust/src/generated', { recursive: true });
+    for (const f of rustFiles) fs.writeFileSync('conformance/rust/src/generated/' + f.name, f.content);
+    const rustHash = createHash('md5').update(rustFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
+    console.log(`Rust  ${rustHash} (${rustFiles.length} files)`);
   } finally {
     for (const v of variants) if (fs.existsSync(v)) fs.unlinkSync(v);
   }
@@ -107,6 +152,24 @@ async function main() {
     fs.writeFileSync('conformance/go/src/go.mod', 'module syntaxengine\n\ngo 1.23\n');
     execSync('go build -o driver/conformance.exe ./driver', { cwd: 'conformance/go/src', stdio: 'inherit' });
     console.log('go build ok');
+    execSync('npx tsc -p conformance/ts/tsconfig.json', { stdio: 'inherit' });
+    console.log('tsc ok');
+    execSync('python -m compileall -q conformance/python/generated conformance/python/driver', { stdio: 'inherit' });
+    console.log('python compile ok');
+    if (!dartSdk) throw new Error('DART_HOME is required for --compile');
+    // `dart analyze` exits nonzero for warnings too, so capture its output and
+    // fail only on actual errors.
+    let dartOut = '';
+    try {
+      dartOut = execSync(`"${dartSdk}\\bin\\dart.exe" analyze conformance/dart 2>&1`, { encoding: 'utf8' }) as string;
+    } catch (e: any) {
+      dartOut = String(e.stdout ?? '');
+    }
+    const dartErrors = dartOut.split('\n').filter(l => /^\s*error/.test(l));
+    if (dartErrors.length > 0) throw new Error(`dart analyze reported ${dartErrors.length} error(s):\n${dartErrors.slice(0, 10).join('\n')}`);
+    console.log('dart analyze ok');
+    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\conformance\\rust && cargo build 2>&1"`, { stdio: 'inherit' });
+    console.log('cargo ok');
 
     // Cross-target dump comparison: every target must produce the same tree,
     // offsets and recovered offsets as the C# engine (the TS-verified reference).
@@ -120,6 +183,10 @@ async function main() {
         ['Java', execSync(`"${jdk}\\bin\\java.exe" -cp conformance/java/out syntaxengine.Conformance --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
         ['C++', execSync(`conformance\\cpp\\build\\cpp_check.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
         ['Go', execSync(`conformance\\go\\src\\driver\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['TS', execSync(`npx tsx conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Python', execSync(`python conformance/python/driver/main.py --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Dart', execSync(`"${dartSdk}\\bin\\dart.exe" run conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Rust', execSync(`conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
       ];
       for (const [target, raw] of runners) {
         const other = JSON.parse(raw);

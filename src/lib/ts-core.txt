@@ -1,0 +1,2803 @@
+// TypeScript port of the hand-written C# parser runtime template
+// (csharp-core.txt). The port keeps the C# types, members, order, comments and
+// control flow; this header lists the mechanical mappings.
+//
+// Porting conventions:
+//   - namespace __NAMESPACE_NAME__ disappears: a TS file is a module. The
+//     generated files import each other with explicit .js extensions.
+//   - Every class stays a class (generic classes keep their type parameters),
+//     structs become classes or interfaces, enums stay enums, delegates become
+//     function types, attributes such as MethodImpl are dropped.
+//   - Properties become fields (plain data) or get accessors (computed values
+//     and interface members).
+//   - ref/out parameters become a mutable state object (MatchState) or a
+//     returned result: the MatchAndAdd* family and TryRecover return the
+//     failure ParseResult (null on success), the SpeculativeMatch* family
+//     returns a SpeculativeResult { Matched, ParsedNode, NewOffset }.
+//   - int/long become number, ulong becomes bigint (64-bit masks), char
+//     becomes a one-character string, ReadOnlyMemory<char> becomes string,
+//     List<T> becomes T[], Dictionary<K,V> becomes Map<K,V>, HashSet<T>
+//     becomes Set<T>, ConditionalWeakTable becomes WeakMap.
+//   - null strings stay null; `T x = null` defaults become `T | null` fields.
+//   - char.IsX helpers become the Char class below; string.Equals with an
+//     ordinal comparison becomes === (ASCII inputs make the case-insensitive
+//     compare identical for shader text).
+//   - C# exceptions become Error subclasses; cancellation throws
+//     OperationCanceledError exactly where the C# throws
+//     OperationCanceledException.
+//   - Nested types move to module scope (CSTQuery.QueryToken becomes
+//     QueryToken, CSTQuery.TokenType becomes TokenType, ...).
+//   - Overloads get distinct names (Accept for visitors, AcceptRewriter for
+//     rewriters).
+
+/**
+ * Stand-in for the C# static `char` helpers used by the runtime.
+ */
+export class Char {
+    static IsWhiteSpace(c: string): boolean {
+        return c.length > 0 && /\s/.test(c);
+    }
+    static ToLowerInvariant(c: string): string {
+        return c.toLowerCase();
+    }
+    static ToUpperInvariant(c: string): string {
+        return c.toUpperCase();
+    }
+    static IsLetterOrDigit(c: string): boolean {
+        return /[0-9A-Za-z]/.test(c);
+    }
+    static IsLetter(c: string): boolean {
+        return /[A-Za-z]/.test(c);
+    }
+    static IsDigit(c: string): boolean {
+        return /[0-9]/.test(c);
+    }
+}
+
+/**
+ * Cooperative cancellation token: the TS equivalent of
+ * System.Threading.CancellationToken.
+ */
+export interface CancellationToken {
+    readonly IsCancellationRequested: boolean;
+    ThrowIfCancellationRequested(): void;
+}
+
+export const CancellationTokenNone: CancellationToken = {
+    IsCancellationRequested: false,
+    ThrowIfCancellationRequested(): void { }
+};
+
+/**
+ * Thrown where the C# throws OperationCanceledException.
+ */
+export class OperationCanceledError extends Error {
+    constructor(message: string = "The operation was canceled.") {
+        super(message);
+        this.name = "OperationCanceledError";
+    }
+}
+
+export interface ITextDocument {
+    readonly Length: number;
+    GetText(start: number, length: number): string;
+    // C# indexer this[int index]: TS classes cannot implement an index
+    // signature, so it becomes a method.
+    At(index: number): string;
+    GetLineEnd(offset: number): number;
+    GetLineEnding(offset: number): number;
+}
+
+/**
+ * Trie of lowercased literal prefixes for keyword dispatch; leaves carry the
+ * alternative indices whose required prefix ends there.
+ */
+export class KeywordTrieNode {
+    public Children: Map<number, KeywordTrieNode> = new Map();
+    public Alternatives: number[] = [];
+    /**
+     * Alternatives that must always be attempted (no literal start,
+     * regex-led, or nullable), as a bit mask.
+     */
+    public AlwaysMask: bigint = 0n;
+    /**
+     * Any literal starts with whitespace: the post-whitespace probe is then
+     * unsafe (the token could start inside the run).
+     */
+    public HasWhitespaceLiteral: boolean = false;
+
+    public static Build(literals: [string, number][], alwaysMask: bigint, hasWhitespaceLiteral: boolean): KeywordTrieNode {
+        const root = new KeywordTrieNode();
+        root.AlwaysMask = alwaysMask;
+        root.HasWhitespaceLiteral = hasWhitespaceLiteral;
+        for (const kv of literals) {
+            if (kv[0] == null || kv[0].length === 0) continue;
+            let node: KeywordTrieNode = root;
+            for (const ch of kv[0]) {
+                const code = Char.ToLowerInvariant(ch).charCodeAt(0);
+                let child = node.Children.get(code);
+                if (child == null) {
+                    child = new KeywordTrieNode();
+                    node.Children.set(code, child);
+                }
+                node = child;
+            }
+            if (!node.Alternatives.includes(kv[1])) node.Alternatives.push(kv[1]);
+        }
+        return root;
+    }
+}
+
+/** ulong.MaxValue: every alternative bit set. */
+export const ULongMax: bigint = (1n << 64n) - 1n;
+
+export type CreateTerminalFunc = (structure: NodeStructure, value: string | null, ruleId: number, width: number) => GreenNode;
+export type DfaMatcher = (text: ITextDocument, offset: number) => string | null;
+export type TriviaCanMatchFunc = (text: ITextDocument, offset: number) => boolean;
+
+/**
+ * Mutable locals shared with the helpers that took them by ref in C#:
+ * currentOffset, hasCommitted, localMaxOffset and panicked.
+ */
+export class MatchState {
+    public currentOffset: number;
+    public hasCommitted: boolean = false;
+    public localMaxOffset: number;
+    public panicked: boolean = false;
+    constructor(offset: number) {
+        this.currentOffset = offset;
+        this.localMaxOffset = offset;
+    }
+}
+
+/**
+ * out parameters of the SpeculativeMatch* helpers.
+ */
+export class SpeculativeResult {
+    public Matched: boolean = false;
+    public ParsedNode: GreenNode | null = null;
+    public NewOffset: number = 0;
+    constructor(matched: boolean, parsedNode: GreenNode | null, newOffset: number) {
+        this.Matched = matched;
+        this.ParsedNode = parsedNode;
+        this.NewOffset = newOffset;
+    }
+}
+
+export class ParserExtensions {
+    /**
+     * Keyword dispatch: a bit mask of alternatives whose literal prefix
+     * extends the text at the offset. ULongMax means "attempt everything"
+     * (no trie, or nothing can be ruled out).
+     */
+    public static KeywordCandidates(root: KeywordTrieNode | null, text: ITextDocument, offset: number, triviaCanMatch: TriviaCanMatchFunc | null): bigint {
+        if (root == null) return ULongMax;
+        let from = offset;
+        if (triviaCanMatch != null && triviaCanMatch(text, offset)) {
+            // Trivia sits between the offset and the token: probe after the
+            // whitespace run, unless a whitespace-led literal exists or
+            // trivia could start there too.
+            if (root.HasWhitespaceLiteral) return ULongMax;
+            let p = offset;
+            while (p < text.Length && Char.IsWhiteSpace(text.At(p))) p++;
+            if (p === offset || triviaCanMatch(text, p)) return ULongMax;
+            from = p;
+        }
+        let mask = root.AlwaysMask;
+        let node: KeywordTrieNode | null = root;
+        for (let i = from; i < text.Length && node != null; i++) {
+            node = node.Children.get(Char.ToLowerInvariant(text.At(i)).charCodeAt(0)) ?? null;
+            if (node != null) {
+                for (const alt of node.Alternatives) {
+                    if (alt < 64) mask |= 1n << BigInt(alt);
+                }
+            }
+        }
+        return mask;
+    }
+
+    public static MatchLiteral(text: ITextDocument, offset: number, literal: string, literalLength: number, ignoreCase: boolean = false): boolean {
+        if (offset + literalLength > text.Length) return false;
+        const slice = text.GetText(offset, literalLength);
+        return ignoreCase
+            ? slice.toLowerCase() === literal.toLowerCase()
+            : slice === literal;
+    }
+
+    public static MatchCharacter(text: ITextDocument, offset: number, literal: string, ignoreCase: boolean = false): boolean {
+        if (offset >= text.Length) return false;
+        const segment = text.GetText(offset, 1);
+        if (ignoreCase) {
+            return Char.ToLowerInvariant(segment[0]) === Char.ToLowerInvariant(literal);
+        }
+        return segment[0] === literal;
+    }
+
+    public static MatchRegex(text: ITextDocument, offset: number, regex: RegExp): string | null {
+        if (offset >= text.Length) return null;
+        const lineEndingLength = text.GetLineEnding(offset);
+        if (lineEndingLength <= 0) return null;
+        const lineText = text.GetText(offset, lineEndingLength);
+        if (lineText.length <= 0) return null;
+        const match = regex.exec(lineText);
+        if (match != null && match.index === 0) {
+            return match[0];
+        }
+        return null;
+    }
+
+    public static MatchAndAddCharacter(
+        text: ITextDocument,
+        parser: IParserRunner,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        uniqueId: number,
+        lit: string,
+        esc: string,
+        ignoreCase: boolean,
+        state: MatchState,
+        results: (GreenNode | null)[],
+        lastStructuralResultsCount: number,
+        isRoot: boolean,
+        ctx: ParserContext,
+        expectedMsg: string
+    ): ParseResult | null {
+        if (state.panicked) return null;
+
+        state.localMaxOffset = Math.max(state.localMaxOffset, state.currentOffset + 1);
+        if (ParserExtensions.MatchCharacter(text, state.currentOffset, lit, ignoreCase)) {
+            const matchedText = ignoreCase ? text.GetText(state.currentOffset, 1) : esc;
+            results.push(createTerminal(NodeStructure.Literal, matchedText, ruleId, 1));
+            state.currentOffset += 1;
+            state.hasCommitted = true;
+            return null;
+        }
+        return ParserExtensions.TryRecover(text, parser, createTerminal, state.currentOffset, ruleId, uniqueId, expectedMsg, state, results, lastStructuralResultsCount, state.hasCommitted || isRoot, ctx);
+    }
+
+    public static MatchAndAddLiteral(
+        text: ITextDocument,
+        parser: IParserRunner,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        uniqueId: number,
+        lit: string,
+        litLen: number,
+        ignoreCase: boolean,
+        state: MatchState,
+        results: (GreenNode | null)[],
+        lastStructuralResultsCount: number,
+        isRoot: boolean,
+        ctx: ParserContext,
+        expectedMsg: string
+    ): ParseResult | null {
+        if (state.panicked) return null;
+
+        state.localMaxOffset = Math.max(state.localMaxOffset, state.currentOffset + litLen);
+        if (ParserExtensions.MatchLiteral(text, state.currentOffset, lit, litLen, ignoreCase)) {
+            const matchedText = ignoreCase ? text.GetText(state.currentOffset, litLen) : lit;
+            results.push(createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen));
+            state.currentOffset += litLen;
+            state.hasCommitted = true;
+            return null;
+        }
+        return ParserExtensions.TryRecover(text, parser, createTerminal, state.currentOffset, ruleId, uniqueId, expectedMsg, state, results, lastStructuralResultsCount, state.hasCommitted || isRoot, ctx);
+    }
+
+    public static MatchAndAddDfa(
+        text: ITextDocument,
+        parser: IParserRunner,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        uniqueId: number,
+        dfaId: number,
+        structure: NodeStructure,
+        matcher: DfaMatcher,
+        state: MatchState,
+        results: (GreenNode | null)[],
+        lastStructuralResultsCount: number,
+        isRoot: boolean,
+        ctx: ParserContext,
+        expectedMsg: string
+    ): ParseResult | null {
+        if (state.panicked) return null;
+
+        const cacheKey = `${state.currentOffset}:${dfaId}`;
+        const useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: string | null;
+        if (useDfaCache && ctx.DfaCache.has(cacheKey)) {
+            mval = ctx.DfaCache.get(cacheKey) ?? null;
+        } else if ((mval = matcher(text, state.currentOffset)) != null) {
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, mval);
+        } else {
+            mval = null;
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, null);
+        }
+
+        if (mval != null) {
+            const len = mval.length;
+            results.push(createTerminal(structure, mval, ruleId, len));
+            state.currentOffset += len;
+            state.hasCommitted = true;
+            state.localMaxOffset = Math.max(state.localMaxOffset, state.currentOffset);
+            return null;
+        }
+        return ParserExtensions.TryRecover(text, parser, createTerminal, state.currentOffset, ruleId, uniqueId, expectedMsg, state, results, lastStructuralResultsCount, state.hasCommitted || isRoot, ctx);
+    }
+
+    public static MatchAndAddDfaStrict(
+        text: ITextDocument,
+        parser: IParserRunner,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        uniqueId: number,
+        dfaId: number,
+        matcher: DfaMatcher,
+        targetLiteral: string,
+        ignoreCase: boolean,
+        state: MatchState,
+        results: (GreenNode | null)[],
+        lastStructuralResultsCount: number,
+        isRoot: boolean,
+        ctx: ParserContext,
+        expectedMsg: string
+    ): ParseResult | null {
+        if (state.panicked) return null;
+
+        const cacheKey = `${state.currentOffset}:${dfaId}`;
+        const useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: string | null;
+        if (useDfaCache && ctx.DfaCache.has(cacheKey)) {
+            mval = ctx.DfaCache.get(cacheKey) ?? null;
+        } else if ((mval = matcher(text, state.currentOffset)) != null) {
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, mval);
+        } else {
+            mval = null;
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, null);
+        }
+
+        if (mval != null) {
+            if (ignoreCase ? mval.toLowerCase() === targetLiteral.toLowerCase() : mval === targetLiteral) {
+                const len = mval.length;
+                results.push(createTerminal(NodeStructure.Literal, mval, ruleId, len));
+                state.currentOffset += len;
+                state.hasCommitted = true;
+                state.localMaxOffset = Math.max(state.localMaxOffset, state.currentOffset);
+                return null;
+            }
+        }
+        return ParserExtensions.TryRecover(text, parser, createTerminal, state.currentOffset, ruleId, uniqueId, expectedMsg, state, results, lastStructuralResultsCount, state.hasCommitted || isRoot, ctx);
+    }
+
+    public static ParseAndAddElement(
+        text: ITextDocument,
+        parser: IParserRunner,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        uniqueId: number,
+        parseFunc: (text: ITextDocument, offset: number, memo: SpatialCSTIndex, ctx: ParserContext) => ParseResult,
+        memo: SpatialCSTIndex,
+        state: MatchState,
+        results: (GreenNode | null)[],
+        lastStructuralResultsCount: number,
+        isRoot: boolean,
+        ctx: ParserContext,
+        expectedMsg: string
+    ): ParseResult | null {
+        if (state.panicked) return null;
+
+        const res = parseFunc(text, state.currentOffset, memo, ctx);
+        state.localMaxOffset = Math.max(state.localMaxOffset, res.DependencyLimit);
+        if (res.Success) {
+            if (res.Node != null && (res.Node.Width > 0 || res.Node.Structure === NodeStructure.Eof)) {
+                results.push(res.Node);
+            }
+            state.currentOffset = res.NewOffset;
+            state.hasCommitted = true;
+            return null;
+        }
+        return ParserExtensions.TryRecover(text, parser, createTerminal, state.currentOffset, ruleId, uniqueId, res.Error ?? expectedMsg, state, results, lastStructuralResultsCount, state.hasCommitted || isRoot, ctx);
+    }
+
+    public static SpeculativeMatchCharacter(
+        text: ITextDocument,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        lit: string,
+        esc: string,
+        ignoreCase: boolean,
+        currentOffset: number,
+        state: MatchState,
+        ctx: ParserContext
+    ): SpeculativeResult {
+        state.localMaxOffset = Math.max(state.localMaxOffset, currentOffset + 1);
+        if (ParserExtensions.MatchCharacter(text, currentOffset, lit, ignoreCase)) {
+            const matchedText = ignoreCase ? text.GetText(currentOffset, 1) : esc;
+            return new SpeculativeResult(true, createTerminal(NodeStructure.Literal, matchedText, ruleId, 1), currentOffset + 1);
+        }
+        return new SpeculativeResult(false, null, currentOffset);
+    }
+
+    public static SpeculativeMatchLiteral(
+        text: ITextDocument,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        lit: string,
+        litLen: number,
+        ignoreCase: boolean,
+        currentOffset: number,
+        state: MatchState,
+        ctx: ParserContext
+    ): SpeculativeResult {
+        state.localMaxOffset = Math.max(state.localMaxOffset, currentOffset + litLen);
+        if (ParserExtensions.MatchLiteral(text, currentOffset, lit, litLen, ignoreCase)) {
+            const matchedText = ignoreCase ? text.GetText(currentOffset, litLen) : lit;
+            return new SpeculativeResult(true, createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen), currentOffset + litLen);
+        }
+        return new SpeculativeResult(false, null, currentOffset);
+    }
+
+    public static SpeculativeMatchDfa(
+        text: ITextDocument,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        dfaId: number,
+        matcher: DfaMatcher,
+        currentOffset: number,
+        state: MatchState,
+        ctx: ParserContext
+    ): SpeculativeResult {
+        const cacheKey = `${currentOffset}:${dfaId}`;
+        const useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: string | null;
+        if (useDfaCache && ctx.DfaCache.has(cacheKey)) {
+            mval = ctx.DfaCache.get(cacheKey) ?? null;
+        } else if ((mval = matcher(text, currentOffset)) != null) {
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, mval);
+        } else {
+            mval = null;
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, null);
+        }
+
+        if (mval != null) {
+            const len = mval.length;
+            state.localMaxOffset = Math.max(state.localMaxOffset, currentOffset + len);
+            return new SpeculativeResult(true, createTerminal(NodeStructure.Token, mval, ruleId, len), currentOffset + len);
+        }
+        state.localMaxOffset = Math.max(state.localMaxOffset, currentOffset + 1);
+        return new SpeculativeResult(false, null, currentOffset);
+    }
+
+    public static SpeculativeMatchDfaStrict(
+        text: ITextDocument,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        dfaId: number,
+        matcher: DfaMatcher,
+        targetLiteral: string,
+        ignoreCase: boolean,
+        currentOffset: number,
+        state: MatchState,
+        ctx: ParserContext
+    ): SpeculativeResult {
+        const cacheKey = `${currentOffset}:${dfaId}`;
+        const useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: string | null;
+        if (useDfaCache && ctx.DfaCache.has(cacheKey)) {
+            mval = ctx.DfaCache.get(cacheKey) ?? null;
+        } else if ((mval = matcher(text, currentOffset)) != null) {
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, mval);
+        } else {
+            mval = null;
+            if (useDfaCache) ctx.DfaCache.set(cacheKey, null);
+        }
+
+        if (mval != null) {
+            if (ignoreCase ? mval.toLowerCase() === targetLiteral.toLowerCase() : mval === targetLiteral) {
+                const len = mval.length;
+                state.localMaxOffset = Math.max(state.localMaxOffset, currentOffset + len);
+                return new SpeculativeResult(true, createTerminal(NodeStructure.Literal, mval, ruleId, len), currentOffset + len);
+            }
+        }
+        state.localMaxOffset = Math.max(state.localMaxOffset, currentOffset + 1);
+        return new SpeculativeResult(false, null, currentOffset);
+    }
+
+    public static SpeculativeParseElement(
+        text: ITextDocument,
+        createTerminal: CreateTerminalFunc,
+        ruleId: number,
+        parseFunc: (text: ITextDocument, offset: number, memo: SpatialCSTIndex, ctx: ParserContext) => ParseResult,
+        memo: SpatialCSTIndex,
+        currentOffset: number,
+        state: MatchState,
+        ctx: ParserContext
+    ): SpeculativeResult {
+        const res = parseFunc(text, currentOffset, memo, ctx);
+        state.localMaxOffset = Math.max(state.localMaxOffset, res.DependencyLimit);
+        if (res.Success) {
+            return new SpeculativeResult(true, res.Node, res.NewOffset);
+        }
+        return new SpeculativeResult(false, null, currentOffset);
+    }
+
+    public static TryRecover(
+        text: ITextDocument,
+        parser: IParserRunner,
+        createTerminal: CreateTerminalFunc,
+        failStartOffset: number,
+        ruleId: number,
+        uniqueId: number,
+        errorMsg: string,
+        state: MatchState,
+        results: (GreenNode | null)[],
+        truncateResultsCount: number,
+        hasCommitted: boolean,
+        ctx: ParserContext | null
+    ): ParseResult | null {
+        if (ctx != null && (ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery)) {
+            const failResult = new ParseResult();
+            failResult.Success = false;
+            failResult.Error = errorMsg;
+            failResult.NewOffset = failStartOffset;
+            failResult.DependencyLimit = state.localMaxOffset;
+            failResult.RuleId = ruleId;
+            return failResult;
+        }
+
+        const shouldRecover = hasCommitted || (ctx != null && ctx.ForceRecover);
+
+        let recoveredOffset = -1;
+        let recoveredRuleId = -1;
+        // Sibling arrays never contain the rule itself, so no dedupe is needed
+        // for the initial fill; later stack-derived additions do overlap.
+        const sibs = parser.RuleNextSiblings.get(uniqueId);
+        const candidateUniqueIds: number[] = [uniqueId];
+        if (sibs != null) {
+            for (const sibId of sibs) {
+                candidateUniqueIds.push(sibId);
+            }
+        }
+        if (shouldRecover && ctx != null && ctx.ActiveRuleStack != null) {
+            for (let sIdx = ctx.ActiveRuleStack.length - 1; sIdx >= 0; sIdx--) {
+                const parentId = ctx.ActiveRuleStack[sIdx];
+                if (parser.RuleIsLoop.has(parentId) && !candidateUniqueIds.includes(parentId)) {
+                    candidateUniqueIds.push(parentId);
+                }
+                const parentSibs = parser.RuleNextSiblings.get(parentId);
+                if (parentSibs != null) {
+                    for (const sibId of parentSibs) {
+                        if (!candidateUniqueIds.includes(sibId)) candidateUniqueIds.push(sibId);
+                    }
+                }
+            }
+        }
+
+        // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+        const candidateRuleIds: number[] = [];
+        for (const uid of candidateUniqueIds) {
+            candidateRuleIds.push(parser.RuleIdMapping.get(uid) ?? uid);
+        }
+
+        if (shouldRecover && candidateRuleIds.length > 0) {
+            const recoveryMemo = new SpatialCSTIndex();
+            const candidateCtx = new ParserContext();
+            candidateCtx.Options = ctx?.Options ?? ParserOptions.Default;
+            candidateCtx.CancellationToken = ctx?.CancellationToken ?? CancellationTokenNone;
+            if (ctx != null && ctx.ActiveRuleStack != null) {
+                candidateCtx.ActiveRuleStack = [...ctx.ActiveRuleStack];
+            }
+            candidateCtx.IsRecoveringSkip = true;
+
+            let maxScanDep = failStartOffset;
+            for (let i = failStartOffset; i <= text.Length; i++) {
+                for (const candId of candidateRuleIds) {
+                    const res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
+                    if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
+                    if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i === text.Length)) {
+                        recoveredOffset = i;
+                        recoveredRuleId = candId;
+                        break;
+                    }
+                }
+                if (recoveredOffset !== -1) break;
+            }
+            state.localMaxOffset = Math.max(state.localMaxOffset, recoveredOffset !== -1 ? maxScanDep : text.Length);
+        }
+
+        if (recoveredOffset !== -1) {
+            const len = recoveredOffset - failStartOffset;
+
+            // Refine only from the failed rule and its statically known next siblings.
+            // Accumulated expected-path state depends on exploration history, which
+            // would make the message differ between parses of the same text.
+            const msgSibs = parser.RuleNextSiblings.get(uniqueId);
+            const msgRuleIds: number[] = [uniqueId];
+            if (msgSibs != null) {
+                msgRuleIds.push(...msgSibs);
+            }
+            const msgDescriptions: string[] = [];
+            for (const uid of msgRuleIds) {
+                const templates = parser.RuleExpectations.get(uid);
+                if (templates != null) {
+                    for (const t of templates) {
+                        if (t.Description != null && t.Description.length > 0 && !msgDescriptions.includes(t.Description)) {
+                            msgDescriptions.push(t.Description);
+                        }
+                    }
+                }
+            }
+
+            let elementName = "parser";
+            const ownTemplates = parser.RuleExpectations.get(uniqueId);
+            if (ownTemplates != null && ownTemplates.length > 0 && ownTemplates[0].ElementName != null && ownTemplates[0].ElementName.length > 0) {
+                elementName = ownTemplates[0].ElementName;
+            }
+
+            let unexpected: string;
+            let messageDependencyEnd: number;
+            if (recoveredOffset > failStartOffset) {
+                unexpected = text.GetText(failStartOffset, len).trim();
+                messageDependencyEnd = recoveredOffset;
+            } else {
+                // Look ahead only as far as the next token instead of materializing
+                // the whole remaining document.
+                let scan = failStartOffset;
+                while (scan < text.Length && Char.IsWhiteSpace(text.At(scan))) scan++;
+                const tokenStart = scan;
+                while (scan < text.Length && !Char.IsWhiteSpace(text.At(scan))) scan++;
+                unexpected = scan > tokenStart ? text.GetText(tokenStart, scan - tokenStart) : "EOF";
+                messageDependencyEnd = scan;
+            }
+            // The message embeds this text, so the cached result must declare the
+            // dependency: an edit inside the quoted snippet would otherwise leave a
+            // stale message in a memoized error.
+            state.localMaxOffset = Math.max(state.localMaxOffset, messageDependencyEnd);
+
+            let refinedErrorMsg = errorMsg;
+            if (msgDescriptions.length > 1) {
+                refinedErrorMsg = `Expected one of: ${msgDescriptions.join(", ")}, got '${unexpected}'`;
+            } else if (msgDescriptions.length === 1) {
+                const expectedDesc = msgDescriptions[0];
+                const prefix = expectedDesc.toLowerCase().startsWith("expected") ? "" : "Expected ";
+                refinedErrorMsg = `${prefix}${expectedDesc}, got '${unexpected}'`;
+            }
+
+            // No absolute offsets in the node text: shared nodes are shifted on later
+            // edits but their embedded message cannot be, so offsets would go stale.
+            // The error node's position/width and the ParseError fields encode them.
+            const msg = `Syntax Error in ${elementName}: ${refinedErrorMsg}`;
+            if (ctx != null) {
+                // Payload only: build it lazily so failed recovery scans pay nothing.
+                let expectedRules: ExpectedRule[] | null = null;
+                if (ctx.Options.PopulateExpectedRules) {
+                    expectedRules = [];
+                    const expectedSeen: string[] = [];
+                    for (const uid of candidateUniqueIds) {
+                        const templates = parser.RuleExpectations.get(uid);
+                        if (templates != null) {
+                            for (const t of templates) {
+                                const key = `${t.RuleId}|${t.Description}|${t.ElementName}`;
+                                if (!expectedSeen.includes(key)) {
+                                    expectedSeen.push(key);
+                                    expectedRules.push({ RuleId: t.RuleId, Description: t.Description, ElementName: t.ElementName });
+                                }
+                            }
+                        }
+                    }
+                }
+                const parseError = new ParseError();
+                parseError.Message = msg;
+                parseError.Offset = failStartOffset;
+                parseError.RecoveredOffset = recoveredOffset;
+                parseError.ExpectedRules = expectedRules;
+                ctx.RecoveredErrors.push(parseError);
+            }
+            const errNode = createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset);
+            results.push(errNode);
+
+            if (recoveredRuleId === ruleId) {
+                const res = parser.ParseRule(ruleId, text, recoveredOffset, new SpatialCSTIndex(), ctx!);
+                if (res != null && res.Node != null) {
+                    results.push(res.Node);
+                }
+                state.currentOffset = res != null ? res.NewOffset : recoveredOffset;
+                state.panicked = false;
+                return null;
+            }
+
+            state.currentOffset = recoveredOffset;
+            // Continue with the remaining rules of the element at the recovered
+            // offset instead of skipping them. The rule sequence is finite, so
+            // this always terminates.
+            state.panicked = false;
+            return null;
+        }
+
+        const failResult = new ParseResult();
+        failResult.Success = false;
+        failResult.Error = errorMsg;
+        failResult.NewOffset = failStartOffset;
+        failResult.DependencyLimit = state.localMaxOffset;
+        failResult.RuleId = ruleId;
+        return failResult;
+    }
+}
+
+/**
+ * Stable string hash used where C# relied on string.GetHashCode.
+ */
+export function hashString(s: string): number {
+    let hash = 0;
+    for (let i = 0; i < s.length; i++) {
+        hash = (hash << 5) - hash + s.charCodeAt(i);
+        hash |= 0;
+    }
+    return hash;
+}
+
+export class StringTextDocument implements ITextDocument {
+    private readonly _text: string;
+    public get Length(): number { return this._text.length; }
+
+    constructor(text: string | null) {
+        this._text = text ?? "";
+    }
+
+    public static FindDiff(oldText: ITextDocument, newText: ITextDocument): [number, number, number];
+    public static FindDiff(oldStr: string, newStr: string): [number, number, number];
+    public static FindDiff(oldText: ITextDocument | string, newText: ITextDocument | string): [number, number, number] {
+        const oldStr = typeof oldText === 'string' ? oldText : oldText.GetText(0, oldText.Length);
+        const newStr = typeof newText === 'string' ? newText : newText.GetText(0, newText.Length);
+        let prefix = 0;
+        while (prefix < oldStr.length && prefix < newStr.length && oldStr[prefix] === newStr[prefix]) {
+            prefix++;
+        }
+        const oldLen = oldStr.length - prefix;
+        const newLen = newStr.length - prefix;
+        let suffix = 0;
+        while (suffix < oldLen && suffix < newLen && oldStr[oldStr.length - 1 - suffix] === newStr[newStr.length - 1 - suffix]) {
+            suffix++;
+        }
+        const removedLength = oldLen - suffix;
+        const insertedLength = newLen - suffix;
+        return [prefix, removedLength, insertedLength];
+    }
+    public GetText(start: number, length: number): string {
+        return this._text.substring(start, start + length);
+    }
+    public At(index: number): string {
+        return this._text[index];
+    }
+    public GetLineEnd(offset: number): number {
+        if (offset < 0) return 0;
+        if (offset >= this._text.length) return this._text.length;
+        for (let i = offset; i < this._text.length; i++) {
+            const c = this._text[i];
+            if (c === '\r' || c === '\n') return i;
+        }
+        return this._text.length;
+    }
+    public GetLineEnding(offset: number): number {
+        if (offset < 0 || offset >= this._text.length) return 0;
+        const end = this.GetLineEnd(offset);
+        return end - offset;
+    }
+
+    public toString(): string { return this._text; }
+}
+
+/**
+ * One expected-rule entry: both the static table data and the per-error
+ * payload.
+ */
+export interface ExpectedRule {
+    RuleId: number;
+    Description: string | null;
+    ElementName: string | null;
+}
+
+export class ParseError {
+    public Message: string | null = null;
+    public Offset: number = 0;
+    public RecoveredOffset: number | null = null;
+    public ExpectedRules: ExpectedRule[] | null = null;
+    constructor(init: Partial<ParseError> = {}) {
+        Object.assign(this, init);
+    }
+}
+
+export class ParseResult {
+    public Success: boolean = false;
+    public Node: GreenNode | null = null;
+    public NewOffset: number = 0;
+    public Error: string | null = null;
+    public RuleId: number = 0;
+    // Null when the element parse produced no recovered errors: this is
+    // created for every element parse, so an eager empty list is pure garbage.
+    public RecoveredErrors: ParseError[] | null = null;
+    public DependencyLimit: number = 0;
+    private _redNodeCache: RedNode | null = null;
+    constructor(init: Partial<ParseResult> = {}) {
+        Object.assign(this, init);
+    }
+    public get Root(): RedNode | null {
+        if (this._redNodeCache != null) return this._redNodeCache;
+        if (this.Node == null) return null;
+        this._redNodeCache = RedNode.CreateRedNode(this.Node, null, 0);
+        return this._redNodeCache;
+    }
+}
+
+export enum NodeStructure {
+    Literal,
+    Token,
+    Eof,
+    ErrorNode,
+    ZeroOrMore,
+    OneOrMore,
+    Node
+}
+
+export abstract class GreenNode {
+    public Id: number;
+    public Structure: NodeStructure;
+    public Value: unknown; // string or (GreenNode | null)[] or GreenNode
+    public RuleId: number;
+    public Width: number;
+
+    public abstract readonly TypeObject: unknown;
+
+    protected constructor(value: unknown, ruleId: number, width: number, structure: NodeStructure) {
+        GreenNode._nextGreenNodeId++;
+        this.Id = GreenNode._nextGreenNodeId;
+        this.Value = value;
+        this.RuleId = ruleId;
+        this.Width = width;
+        this.Structure = structure;
+    }
+
+    private static _nextGreenNodeId: number = 0;
+
+    public abstract CreateWith(structure: NodeStructure, value: unknown, width: number): GreenNode;
+    public abstract CreateRedNode(parent: RedNode | null, offset: number): RedNode;
+
+    public ReplaceChild(oldChild: GreenNode | null, newChild: GreenNode | null): GreenNode {
+        if (Array.isArray(this.Value)) {
+            const list = this.Value as (GreenNode | null)[];
+            const newList: (GreenNode | null)[] = [];
+            let wDiff = 0;
+            let found = false;
+            for (const child of list) {
+                if (!found && child === oldChild) {
+                    wDiff = (newChild?.Width ?? 0) - (oldChild?.Width ?? 0);
+                    found = true;
+                } else {
+                    newList.push(child);
+                }
+            }
+            if (found) {
+                return this.CreateWith(this.Structure, newList, this.Width + wDiff);
+            }
+        }
+        return this;
+    }
+
+    public ReplaceChildAt(index: number, newChild: GreenNode | null): GreenNode {
+        if (Array.isArray(this.Value)) {
+            const list = this.Value as (GreenNode | null)[];
+            if (index < 0 || index >= list.length) return this;
+            const newList = [...list];
+            const oldChild = newList[index];
+            newList[index] = newChild;
+            const wDiff = (newChild?.Width ?? 0) - (oldChild?.Width ?? 0);
+            return this.CreateWith(this.Structure, newList, this.Width + wDiff);
+        }
+        return this;
+    }
+
+    protected EnsureTerminal(): string {
+        if (typeof this.Value === 'string') return this.Value;
+        throw new Error("This operation is only valid on a terminal token.");
+    }
+
+    public AsText(): string { return this.EnsureTerminal(); }
+    public AsLiteral(): string { return this.EnsureTerminal(); }
+    public AsInteger(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsFloat(): number { return parseFloat(this.EnsureTerminal()); }
+    public AsByte(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsSByte(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsInt16(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsUInt16(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsInt32(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsUInt32(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsInt64(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsUInt64(): number { return parseInt(this.EnsureTerminal(), 10); }
+    public AsSingle(): number { return parseFloat(this.EnsureTerminal()); }
+    public AsDouble(): number { return parseFloat(this.EnsureTerminal()); }
+    public AsBoolean(): boolean {
+        const s = this.EnsureTerminal();
+        if (s === 'true' || s === 'True') return true;
+        if (s === 'false' || s === 'False') return false;
+        throw new Error(`String '${s}' was not recognized as a valid Boolean.`);
+    }
+}
+
+export abstract class GreenNodeGeneric<TNodeType extends string | number> extends GreenNode {
+    public readonly Type: TNodeType;
+    public get TypeObject(): unknown { return this.Type; }
+
+    protected constructor(value: unknown, ruleId: number, width: number, type: TNodeType, structure: NodeStructure) {
+        super(value, ruleId, width, structure);
+        this.Type = type;
+    }
+}
+
+export class GreenNodeKey<TNodeType extends string | number> {
+    public readonly Type: TNodeType;
+    public readonly Structure: NodeStructure;
+    public readonly Width: number;
+    public readonly Value: unknown;
+
+    constructor(type: TNodeType, structure: NodeStructure, width: number, value: unknown) {
+        this.Type = type;
+        this.Structure = structure;
+        this.Width = width;
+        this.Value = value;
+    }
+
+    public Equals(other: GreenNodeKey<TNodeType>): boolean {
+        if (this.Type !== other.Type || this.Structure !== other.Structure || this.Width !== other.Width) {
+            return false;
+        }
+        if (this.Value == null && other.Value == null) return true;
+        if (this.Value == null || other.Value == null) return false;
+        if (typeof this.Value === 'string' && typeof other.Value === 'string') {
+            return this.Value === other.Value;
+        }
+        if (Array.isArray(this.Value) && Array.isArray(other.Value)) {
+            const l1 = this.Value as (GreenNode | null)[];
+            const l2 = other.Value as (GreenNode | null)[];
+            if (l1.length !== l2.length) return false;
+            for (let i = 0; i < l1.length; i++) {
+                const e1 = l1[i];
+                const e2 = l2[i];
+                if (e1 == null && e2 == null) continue;
+                if (e1 == null || e2 == null || e1.Id !== e2.Id) return false;
+            }
+            return true;
+        }
+        return this.Value === other.Value;
+    }
+
+    public GetHashCode(): number {
+        let hash = 17;
+        hash = hash * 23 + hashString(String(this.Type));
+        hash = hash * 23 + (this.Structure as number);
+        hash = hash * 23 + this.Width;
+        if (typeof this.Value === 'string') {
+            hash = hash * 23 + hashString(this.Value);
+        } else if (Array.isArray(this.Value)) {
+            for (const child of this.Value as (GreenNode | null)[]) {
+                hash = hash * 23 + (child != null ? child.Id : 0);
+            }
+        } else if (this.Value != null) {
+            hash = hash * 23 + hashString(String(this.Value));
+        }
+        return hash | 0;
+    }
+}
+
+export class CSTNode {
+    public RuleId: number = 0;
+    public Start: number = 0;
+    public End: number = 0;
+    public DependencyLimit: number = 0;
+    public Result: ParseResult | null = null;
+}
+
+export class SpatialCSTIndex {
+    public NodesByOffset: Map<number, Map<number, CSTNode>> = new Map();
+    public TotalNodes: number = 0;
+    public LastDiscardedNodes: CSTNode[] = [];
+    public Has(ruleId: number, offset: number): boolean {
+        const ruleMap = this.NodesByOffset.get(offset);
+        if (ruleMap != null) {
+            return ruleMap.has(ruleId);
+        }
+        return false;
+    }
+    public Get(ruleId: number, offset: number): ParseResult | null {
+        const ruleMap = this.NodesByOffset.get(offset);
+        if (ruleMap != null) {
+            const node = ruleMap.get(ruleId);
+            if (node !== undefined) {
+                return node.Result;
+            }
+        }
+        return null;
+    }
+    // undefined: no entry; null: an entry whose cached result is null.
+    public TryGet(ruleId: number, offset: number): ParseResult | null | undefined {
+        const ruleMap = this.NodesByOffset.get(offset);
+        if (ruleMap != null) {
+            const node = ruleMap.get(ruleId);
+            if (node !== undefined) {
+                return node.Result;
+            }
+        }
+        return undefined;
+    }
+    public Set(ruleId: number, offset: number, result: ParseResult): void {
+        const dependencyLimit = result.DependencyLimit;
+        const node = new CSTNode();
+        node.RuleId = ruleId;
+        node.Start = offset;
+        node.End = result.NewOffset;
+        node.DependencyLimit = dependencyLimit;
+        node.Result = result;
+        let ruleMap = this.NodesByOffset.get(offset);
+        if (ruleMap == null) {
+            ruleMap = new Map();
+            this.NodesByOffset.set(offset, ruleMap);
+        }
+        if (!ruleMap.has(ruleId)) {
+            this.TotalNodes++;
+        }
+        ruleMap.set(ruleId, node);
+    }
+    public Clear(): void {
+        this.NodesByOffset.clear();
+        this.TotalNodes = 0;
+        this.LastDiscardedNodes = [];
+    }
+    public EvictTainted(): void {
+        const nextNodesByOffset = new Map<number, Map<number, CSTNode>>();
+        let nextTotalNodes = 0;
+        for (const [startOffset, ruleMap] of this.NodesByOffset) {
+            for (const [ruleId, node] of ruleMap) {
+                const res = node.Result;
+                if (res == null || !res.Success || res.Error != null || (res.RecoveredErrors != null && res.RecoveredErrors.length > 0)) {
+                    continue;
+                }
+                let rMap = nextNodesByOffset.get(startOffset);
+                if (rMap == null) {
+                    rMap = new Map();
+                    nextNodesByOffset.set(startOffset, rMap);
+                }
+                rMap.set(ruleId, node);
+                nextTotalNodes++;
+            }
+        }
+        this.NodesByOffset = nextNodesByOffset;
+        this.TotalNodes = nextTotalNodes;
+    }
+    public ApplyEdit(editOffset: number, removedLength: number, delta: number): void {
+        // Pre-sized like the source index: without capacities the maps
+        // rehash repeatedly per edit.
+        const nextNodesByOffset = new Map<number, Map<number, CSTNode>>();
+        let nextTotalNodes = 0;
+        const discarded: CSTNode[] = [];
+        for (const [startOffset, ruleMap] of this.NodesByOffset) {
+            for (const [ruleId, node] of ruleMap) {
+                const dependencyLimit = node.DependencyLimit;
+                // Case 1: Parse started before the edit point
+                if (node.Start < editOffset) {
+                    if (dependencyLimit >= editOffset) {
+                        discarded.push(node);
+                        continue; // Overlaps with edit, discard
+                    }
+                    let rMap = nextNodesByOffset.get(node.Start);
+                    if (rMap == null) {
+                        rMap = new Map();
+                        nextNodesByOffset.set(node.Start, rMap);
+                    }
+                    rMap.set(ruleId, node);
+                    nextTotalNodes++;
+                }
+                // Case 2: Parse started inside edited/deleted range
+                else if (node.Start >= editOffset && node.Start < editOffset + removedLength) {
+                    discarded.push(node);
+                    continue; // Discard completely
+                }
+                // Case 3: Parse started after the edited/deleted range
+                else {
+                    const newStart = node.Start + delta;
+                    const newEnd = node.End + delta;
+                    const newDependencyLimit = node.DependencyLimit + delta;
+                    const shiftedResult = new ParseResult();
+                    shiftedResult.Success = node.Result!.Success;
+                    shiftedResult.NewOffset = node.Result!.NewOffset + delta;
+                    shiftedResult.DependencyLimit = newDependencyLimit;
+                    shiftedResult.Error = node.Result!.Error;
+                    shiftedResult.RuleId = node.Result!.RuleId;
+                    shiftedResult.Node = node.Result!.Node; // Identity copy! O(1) shifting under Red-Green design!
+                    shiftedResult.RecoveredErrors = node.Result!.RecoveredErrors != null
+                        ? node.Result!.RecoveredErrors.map(err => new ParseError({ Message: err.Message, Offset: err.Offset + delta }))
+                        : [];
+                    const shiftedNode = new CSTNode();
+                    shiftedNode.RuleId = ruleId;
+                    shiftedNode.Start = newStart;
+                    shiftedNode.End = newEnd;
+                    shiftedNode.DependencyLimit = newDependencyLimit;
+                    shiftedNode.Result = shiftedResult;
+                    let rMap = nextNodesByOffset.get(newStart);
+                    if (rMap == null) {
+                        rMap = new Map();
+                        nextNodesByOffset.set(newStart, rMap);
+                    }
+                    rMap.set(ruleId, shiftedNode);
+                    nextTotalNodes++;
+                }
+            }
+        }
+        this.NodesByOffset = nextNodesByOffset;
+        this.TotalNodes = nextTotalNodes;
+        this.LastDiscardedNodes = discarded;
+    }
+}
+
+/**
+ * Write-buffering view over a SpatialCSTIndex: reads fall through to the
+ * parent, writes stay local until Commit. Mirrors the TS TransactionalMemo so a
+ * failed convergence candidate cannot poison the memo shared with the fallback
+ * parse.
+ */
+export class TransactionalCSTIndex extends SpatialCSTIndex {
+    private readonly _parent: SpatialCSTIndex;
+
+    constructor(parent: SpatialCSTIndex) {
+        super();
+        this._parent = parent;
+    }
+
+    public override Has(ruleId: number, offset: number): boolean {
+        return super.Has(ruleId, offset) || this._parent.Has(ruleId, offset);
+    }
+
+    public override Get(ruleId: number, offset: number): ParseResult | null {
+        return super.Get(ruleId, offset) ?? this._parent.Get(ruleId, offset);
+    }
+
+    public override TryGet(ruleId: number, offset: number): ParseResult | null | undefined {
+        const cached = super.TryGet(ruleId, offset);
+        if (cached !== undefined) return cached;
+        return this._parent.TryGet(ruleId, offset);
+    }
+
+    public Commit(): void {
+        for (const [offset, ruleMap] of this.NodesByOffset) {
+            for (const [ruleId, node] of ruleMap) {
+                this._parent.Set(ruleId, offset, node.Result!);
+            }
+        }
+    }
+}
+
+/**
+ * One queued edit kept by IncrementalParser: Offset is in sequence coordinates
+ * (relative to the document after the preceding queued edits), BaseStart/BaseEnd
+ * are the same span in the memo's coordinates.
+ */
+export class PendingEdit {
+    public readonly Offset: number;
+    public readonly RemovedLength: number;
+    public readonly InsertedLength: number;
+    public get Delta(): number { return this.InsertedLength - this.RemovedLength; }
+    public readonly BaseStart: number;
+    public readonly BaseEnd: number;
+
+    constructor(offset: number, removedLength: number, insertedLength: number, baseStart: number) {
+        this.Offset = offset;
+        this.RemovedLength = removedLength;
+        this.InsertedLength = insertedLength;
+        this.BaseStart = baseStart;
+        this.BaseEnd = baseStart + removedLength;
+    }
+}
+
+export class MemoOffsetMap {
+    /** Inverse-maps an offset through queued edits (newest first). */
+    public static ToBase(pending: readonly PendingEdit[], offset: number): number {
+        let o = offset;
+        for (let i = pending.length - 1; i >= 0; i--) {
+            const p = pending[i];
+            if (o >= p.Offset + p.InsertedLength) o -= p.Delta;
+            else if (o > p.Offset) o = p.Offset; // inside inserted text: clamp
+        }
+        return o;
+    }
+}
+
+/**
+ * Memo view used while edits are queued instead of applied: lookups translate
+ * current offsets back into the memo's coordinate space and are rejected when
+ * the entry could have observed edited text. Writes stay in this view and are
+ * discarded with it, so the shared memo is never poisoned by a candidate parse.
+ * Mirrors the TS TranslatedMemo.
+ */
+export class TranslatedCSTIndex extends SpatialCSTIndex {
+    private readonly _inner: SpatialCSTIndex;
+    private readonly _pending: readonly PendingEdit[];
+
+    constructor(inner: SpatialCSTIndex, pending: readonly PendingEdit[]) {
+        super();
+        this._inner = inner;
+        this._pending = pending;
+    }
+
+    private IsInvalid(start: number, dependencyLimit: number): boolean {
+        for (const p of this._pending) {
+            if (start < p.BaseStart) {
+                if (dependencyLimit >= p.BaseStart) return true;
+            } else if (start < p.BaseEnd) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public override TryGet(ruleId: number, offset: number): ParseResult | null | undefined {
+        const local = super.TryGet(ruleId, offset);
+        if (local !== undefined) return local;
+
+        const baseOffset = MemoOffsetMap.ToBase(this._pending, offset);
+        const entry = this._inner.TryGet(ruleId, baseOffset);
+        if (entry === undefined) {
+            return undefined;
+        }
+        if (entry == null) {
+            return null;
+        }
+        if (this.IsInvalid(baseOffset, entry.DependencyLimit)) {
+            return undefined;
+        }
+
+        let shift = 0;
+        for (const p of this._pending) {
+            if (p.BaseStart <= baseOffset) shift += p.Delta;
+        }
+        // The mapping is ambiguous at edit boundaries: only serve the entry
+        // if it actually starts here in the current document.
+        if (baseOffset + shift !== offset) {
+            return undefined;
+        }
+        if (shift === 0) {
+            return entry;
+        }
+        const shifted = new ParseResult();
+        shifted.Success = entry.Success;
+        shifted.Node = entry.Node;
+        shifted.NewOffset = entry.NewOffset + shift;
+        shifted.Error = entry.Error;
+        shifted.RuleId = entry.RuleId;
+        shifted.DependencyLimit = entry.DependencyLimit + shift;
+        shifted.RecoveredErrors = entry.RecoveredErrors != null
+            ? entry.RecoveredErrors.map(err => new ParseError({
+                Message: err.Message,
+                Offset: err.Offset + shift,
+                RecoveredOffset: err.RecoveredOffset != null ? err.RecoveredOffset + shift : null
+            }))
+            : null;
+        return shifted;
+    }
+}
+
+export enum IncrementalMode {
+    None = 0,
+    PackratMemo = 1,
+    Convergence = 2,
+    Both = 3
+}
+
+export class ParserOptions {
+    /**
+     * Shared default instance. Contexts and parsers point here unless a caller
+     * assigns their own; mutate a private copy instead of this instance to
+     * change one parse's behavior.
+     */
+    public static readonly Default: ParserOptions = new ParserOptions();
+    /** Attempt to recover from syntax errors instead of failing the parse. */
+    public EnableRecovery: boolean = true;
+    /** Populate ExpectedRules on recovered ParseErrors (diagnostic payload only). */
+    public PopulateExpectedRules: boolean = true;
+    /** Cache DFA matches by (offset, dfa) for the duration of a parse. */
+    public EnableDfaCache: boolean = true;
+}
+
+// __PROFILER_START__
+/**
+ * Timing node for ParserContext.Profile: one per element parse call.
+ */
+export class ProfilerNode {
+    public Name: string | null = null;
+    public Offset: number = 0;
+    public StartTicks: number = 0;
+    public DurationTicks: number = 0;
+    public SelfTicks: number = 0;
+    public CacheHit: boolean = false;
+    public Children: ProfilerNode[] = [];
+    public get DurationMs(): number { return this.DurationTicks * 1000.0 / StopwatchFrequency; }
+    public get SelfMs(): number { return this.SelfTicks * 1000.0 / StopwatchFrequency; }
+}
+// Highest-resolution clock available in a portable TS runtime.
+const StopwatchFrequency: number = 1e6;
+function StopwatchGetTimestamp(): number {
+    return Math.round(performance.now() * (StopwatchFrequency / 1000));
+}
+// __PROFILER_END__
+
+export class ParserContext {
+    /**
+     * Points at the shared defaults unless the owning IncrementalParser (or a
+     * direct caller) assigns its own.
+     */
+    public Options: ParserOptions = ParserOptions.Default;
+    // __PROFILER_START__
+    /** Collect per-element timing into ProfileRoot (see ProfilerNode). */
+    public Profile: boolean = false;
+    public ProfileRoot: ProfilerNode | null = null;
+    public ProfileStack: ProfilerNode[] = [];
+    public BeginProfile(name: string, offset: number): ProfilerNode {
+        const node = new ProfilerNode();
+        node.Name = name;
+        node.Offset = offset;
+        node.StartTicks = StopwatchGetTimestamp();
+        if (this.ProfileStack.length > 0) this.ProfileStack[this.ProfileStack.length - 1].Children.push(node);
+        else this.ProfileRoot = node;
+        this.ProfileStack.push(node);
+        return node;
+    }
+    public EndProfile(node: ProfilerNode): void {
+        const elapsed = StopwatchGetTimestamp() - node.StartTicks;
+        node.DurationTicks = elapsed;
+        let childrenTicks = 0;
+        for (const child of node.Children) childrenTicks += child.DurationTicks;
+        node.SelfTicks = Math.max(0, elapsed - childrenTicks);
+        this.ProfileStack.pop();
+    }
+    // __PROFILER_END__
+    public ActiveRuleStack: number[] = [];
+    public MaxOffset: number = -1;
+    public RecoveredErrors: ParseError[] = [];
+    public IsRecoveringSkip: boolean = false;
+    // True once any ancestor rule committed: mirrors forceRecover in the TS
+    // engine so recovery can fire inside a child element too.
+    public ForceRecover: boolean = false;
+    public readonly DfaCache: Map<string, string | null> = new Map();
+    /**
+     * Cooperative cancellation: the parse throws OperationCanceledError when
+     * this token is cancelled. Checked at every element entry (see
+     * CheckCancellation).
+     */
+    public CancellationToken: CancellationToken = CancellationTokenNone;
+    /** Offset where cancellation was last observed (diagnostics). */
+    public CancelledAtOffset: number = -1;
+    public CheckCancellation(offset: number): void {
+        // A default token returns false without touching any state.
+        if (this.CancellationToken.IsCancellationRequested) {
+            this.CancelledAtOffset = offset;
+            this.CancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+}
+
+/**
+ * One text change in sequence coordinates: each offset is relative to the
+ * document as it was after the preceding edits of the same batch.
+ */
+export class TextEdit {
+    public readonly EditOffset: number;
+    public readonly RemovedLength: number;
+    public readonly InsertedLength: number;
+    public get Delta(): number { return this.InsertedLength - this.RemovedLength; }
+
+    constructor(editOffset: number, removedLength: number, insertedLength: number) {
+        this.EditOffset = editOffset;
+        this.RemovedLength = removedLength;
+        this.InsertedLength = insertedLength;
+    }
+}
+
+export interface IParserRunner {
+    readonly RuleIdMapping: Map<number, number>;
+    readonly RuleNextSiblings: Map<number, number[]>;
+    readonly RuleIsLoop: Set<number>;
+    readonly RuleExpectations: Map<number, ExpectedRule[]>;
+    /**
+     * Maps a GreenNode type (the generated NodeType enum) to the element id it
+     * was produced by. GreenNode.RuleId is not identity - the node cache omits
+     * it - so candidate selection must use the type. Returns null where the C#
+     * returned false.
+     */
+    TryGetElementRuleId(typeObject: unknown): number | null;
+
+    Parse(text: ITextDocument, offset: number, memo: SpatialCSTIndex, ctx: ParserContext): ParseResult | null;
+    ParseRule(ruleId: number, text: ITextDocument, offset: number, memo: SpatialCSTIndex, ctx: ParserContext): ParseResult | null;
+}
+
+export class IncrementalParser {
+    private _lastText: ITextDocument | null = null;
+    private _memo: SpatialCSTIndex = new SpatialCSTIndex();
+    private _lastResult: ParseResult | null = null;
+    // Offset where the last parse stopped failing, or -1 after a clean parse.
+    private _failedParseEnd: number = -1;
+    // Edits queued by ApplyEdit, consumed by the next Parse(parser). The
+    // text they lead to is kept separately so _lastText keeps describing
+    // the document _lastResult was produced from.
+    private _pendingEdits: TextEdit[] = [];
+    private _pendingText: ITextDocument | null = null;
+    // Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+    // Compaction applies them all at once, amortizing the O(memo) rebuild.
+    private _pendingMemoEdits: PendingEdit[] = [];
+    private static readonly MaxPendingMemoEdits: number = 8;
+    /** Memo strategy, mirroring the TS IncrementalMode. */
+    public Mode: IncrementalMode = IncrementalMode.Both;
+    /**
+     * Options assigned to every ParserContext this parser creates. Defaults to
+     * the shared instance; assign a private copy to customize.
+     */
+    public Options: ParserOptions = ParserOptions.Default;
+    public LastParseConverged: boolean = false;
+    /**
+     * Cooperative cancellation for in-flight parses. When cancelled, Parse
+     * throws OperationCanceledError and leaves the parser ready for the next
+     * parse (the memo keeps only valid entries).
+     */
+    public CancellationToken: CancellationToken = CancellationTokenNone;
+    public get Memo(): SpatialCSTIndex { return this._memo; }
+    public get LastText(): ITextDocument | null { return this._lastText; }
+    public Clear(): void {
+        this._lastText = null;
+        this._memo.Clear();
+        this._lastResult = null;
+        this._failedParseEnd = -1;
+        this._pendingEdits = [];
+        this._pendingText = null;
+        this._pendingMemoEdits = [];
+        this.LastParseConverged = false;
+    }
+    /**
+     * Queue an edit. It is applied to the memo (and the document advances) on
+     * the next Parse(parser) call, which runs the convergence check for the
+     * whole queued batch. Do not mix with the Parse overloads that take
+     * explicit edits.
+     */
+    public ApplyEdit(editOffset: number, removedLength: number, insertedLength: number, newText: ITextDocument): void {
+        this._pendingEdits.push(new TextEdit(editOffset, removedLength, insertedLength));
+        this._pendingText = newText;
+    }
+    /** Queue several edits at once; same pairing as ApplyEdit. */
+    public ApplyEdits(edits: Iterable<TextEdit>, newText: ITextDocument): void {
+        for (const edit of edits) this._pendingEdits.push(edit);
+        this._pendingText = newText;
+    }
+    private EnsureNoPendingEdits(): void {
+        if (this._pendingEdits.length > 0) {
+            throw new Error(
+                "ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.");
+        }
+    }
+
+    /** Records an edit in sequence coordinates without touching the memo. */
+    private QueueMemoEdit(offset: number, removedLength: number, insertedLength: number): void {
+        const baseStart = MemoOffsetMap.ToBase(this._pendingMemoEdits, offset);
+        this._pendingMemoEdits.push(new PendingEdit(offset, removedLength, insertedLength, baseStart));
+    }
+
+    /** Applies every queued edit to the memo in one pass (the O(memo) rebuild). */
+    private CompactPendingMemoEdits(): void {
+        if (this._pendingMemoEdits.length === 0) return;
+        for (const p of this._pendingMemoEdits) {
+            if (p.RemovedLength > 0 || p.InsertedLength > 0) {
+                // Sequence offsets: each ApplyEdit leaves the index in the
+                // coordinate space the next queued edit was expressed in.
+                // BaseStart is only for TranslatedCSTIndex's validity checks.
+                this._memo.ApplyEdit(p.Offset, p.RemovedLength, p.Delta);
+            }
+        }
+        this._pendingMemoEdits = [];
+    }
+
+    /** Drops the memo (non-persistent modes); queued edits describe it, so they go too. */
+    private ResetMemo(): void {
+        this._memo.Clear();
+        this._pendingMemoEdits = [];
+    }
+    public Parse(parser: IParserRunner, newText: string): ParseResult | null;
+    public Parse(parser: IParserRunner, newText: ITextDocument, editOffset: number, removedLength: number, insertedLength: number): ParseResult | null;
+    public Parse(parser: IParserRunner, newText: ITextDocument, edits: readonly TextEdit[]): ParseResult | null;
+    public Parse(parser: IParserRunner): ParseResult | null;
+    public Parse(parser: IParserRunner, newText?: string | ITextDocument, arg2?: readonly TextEdit[] | number, removedLength?: number, insertedLength?: number): ParseResult | null {
+        if (newText === undefined) {
+            if (this._pendingEdits.length > 0) {
+                const edits = this._pendingEdits;
+                const text = this._pendingText!;
+                this._pendingEdits = [];
+                this._pendingText = null;
+                return this.Parse(parser, text, edits);
+            }
+            if (this._lastText == null) {
+                throw new Error("No document has been parsed yet. Call Parse(parser, document) first.");
+            }
+            // A re-parse reads the memo from offset 0: it must be current.
+            this.CompactPendingMemoEdits();
+            const ctx = new ParserContext();
+            ctx.Options = this.Options;
+            ctx.CancellationToken = this.CancellationToken;
+            const nextRes = parser.Parse(this._lastText, 0, this._memo, ctx);
+            this._lastResult = nextRes;
+            return this._lastResult;
+        }
+        if (typeof newText === 'string') {
+            this.EnsureNoPendingEdits();
+            const newTextStr = new StringTextDocument(newText);
+            if (this._lastText == null) {
+                return this.Parse(parser, newTextStr, 0, 0, 0);
+            }
+            const diff = StringTextDocument.FindDiff(this._lastText, newTextStr);
+            return this.Parse(parser, newTextStr, diff[0], diff[1], diff[2]);
+        }
+        if (typeof arg2 === 'number') {
+            return this.Parse(parser, newText, [new TextEdit(arg2, removedLength!, insertedLength!)]);
+        }
+        return this.ParseWithEdits(parser, newText, arg2 ?? []);
+    }
+
+    /**
+     * Parse a batch of edits applied since the previous parse. Edit offsets are
+     * in sequence coordinates: each is relative to the document after the
+     * preceding edits.
+     */
+    private ParseWithEdits(parser: IParserRunner, newText: ITextDocument, edits: readonly TextEdit[]): ParseResult | null {
+        try {
+            return this.ParseCore(parser, newText, edits);
+        } catch (e) {
+            if (e instanceof OperationCanceledError) {
+                // The parse stopped mid-way. The memo is already in the new
+                // text's coordinates (queued edits are committed on fallback),
+                // but the tree is incomplete: treat it as a failed parse of the
+                // new text. A failedParseEnd of the text length makes the next
+                // edit evict tainted entries, keeping only valid ones.
+                this._lastText = newText;
+                this._lastResult = null;
+                this._failedParseEnd = newText.Length;
+                this.LastParseConverged = false;
+            }
+            throw e;
+        }
+    }
+
+    private ParseCore(parser: IParserRunner, newText: ITextDocument, edits: readonly TextEdit[] | null): ParseResult | null {
+        this.EnsureNoPendingEdits();
+        this.LastParseConverged = false;
+
+        // Baseline: full parse without the persistent memo (the memo is left untouched).
+        if (this.Mode === IncrementalMode.None) {
+            const noneCtx = new ParserContext();
+            noneCtx.Options = this.Options;
+            noneCtx.CancellationToken = this.CancellationToken;
+            const noneRes = parser.Parse(newText, 0, new SpatialCSTIndex(), noneCtx);
+            this._lastText = newText;
+            this._lastResult = noneRes;
+            return this._lastResult;
+        }
+
+        if (this._lastText == null) {
+            const context = new ParserContext();
+            context.Options = this.Options;
+            context.CancellationToken = this.CancellationToken;
+            const res = parser.Parse(newText, 0, this._memo, context);
+            this._lastText = newText;
+            this._lastResult = res;
+            if (res == null || !res.Success || res.Error != null || res.Node == null || res.NewOffset < newText.Length || (res.RecoveredErrors != null && res.RecoveredErrors.length > 0)) {
+                this._failedParseEnd = res?.NewOffset ?? 0;
+            } else {
+                this._failedParseEnd = -1;
+            }
+            if (this.Mode === IncrementalMode.Convergence) this.ResetMemo();
+            return this._lastResult;
+        }
+
+        // Capture completeness before the edits update the memo state.
+        const lastResult = this._lastResult;
+        const lastParseComplete = lastResult != null &&
+            lastResult.Success &&
+            lastResult.Error == null &&
+            (lastResult.RecoveredErrors == null || lastResult.RecoveredErrors.length === 0) &&
+            lastResult.NewOffset === this._lastText.Length;
+
+        // Span of the changed text in the previous text's coordinates. Edit
+        // offsets are relative to the document after the preceding edits, so
+        // each one maps back by subtracting their accumulated delta. Taking
+        // the raw min/max instead mixes coordinate spaces and overshoots the
+        // changed region, which made batched keystrokes miss the node they
+        // could re-parse.
+        let editStart = 0;
+        let editEnd = 0;
+        let delta = 0;
+        if (edits != null && edits.length > 0) {
+            let prefixDelta = 0;
+            editStart = 2147483647; // int.MaxValue
+            editEnd = -1;
+            for (const edit of edits) {
+                const oldOffset = edit.EditOffset - prefixDelta;
+                editStart = Math.min(editStart, oldOffset);
+                editEnd = Math.max(editEnd, oldOffset + edit.RemovedLength);
+                prefixDelta += edit.Delta;
+            }
+            delta = prefixDelta;
+
+            // Record the edits instead of applying them: the whole-memo
+            // rebuild is deferred and amortized (see CompactPendingMemoEdits).
+            for (const edit of edits) {
+                if (edit.RemovedLength > 0 || edit.InsertedLength > 0) {
+                    this.QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength);
+                }
+            }
+        }
+
+        // Applying queued edits to the whole memo is the expensive part, so
+        // it is deferred: once enough edits accumulate they are compacted
+        // in one pass.
+        if (this._pendingMemoEdits.length >= IncrementalParser.MaxPendingMemoEdits) {
+            this.CompactPendingMemoEdits();
+        }
+
+        // Entries in the failed tail (or produced via recovery/failure) can under-report
+        // DependencyLimit or encode context-dependent truncation, and survive edits that
+        // do not overlap them. An edit at or before the failure point can repair that
+        // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+        // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+        if (this._failedParseEnd >= 0 && editStart <= this._failedParseEnd) {
+            this._memo.EvictTainted();
+        }
+
+        // --- CONVERGENCE CHECK START ---
+        const performConvergenceCheck = this.Mode === IncrementalMode.Convergence || this.Mode === IncrementalMode.Both;
+        // Only converge from a complete previous parse: a partial/error tree
+        // has no trustworthy suffix to keep.
+        // The previous tree is the source of truth for what can be re-parsed:
+        // FindTreeCandidate picks the deepest node containing the whole changed
+        // span. The memo's LastDiscardedNodes describe the same region, but
+        // only the last edit's discards survive ApplyEdit, so a batch of edits
+        // would lose the candidate entirely.
+        const candidate = performConvergenceCheck && lastResult != null && lastResult.Node != null && lastParseComplete
+            ? IncrementalParser.FindTreeCandidate(parser, lastResult.Node, editStart, editEnd)
+            : null;
+        if (candidate != null && lastResult != null) {
+            const candidateCtx = new ParserContext();
+            candidateCtx.Options = this.Options;
+            candidateCtx.CancellationToken = this.CancellationToken;
+            // Reads fall through to the persistent memo while writes stay
+            // local: a failed candidate must not poison the fallback full
+            // parse below (context-dependent truncation, mixed coordinates),
+            // so the buffer is committed only once the patch is accepted.
+            // With queued memo edits the view also translates offsets; its
+            // writes are discarded with it (they are in current coordinates).
+            let candidateMemo: SpatialCSTIndex;
+            let commitCandidate: boolean;
+            if (this._pendingMemoEdits.length > 0) {
+                candidateMemo = new TranslatedCSTIndex(this._memo, this._pendingMemoEdits);
+                commitCandidate = false;
+            } else {
+                candidateMemo = new TransactionalCSTIndex(this._memo);
+                commitCandidate = true;
+            }
+            const result = parser.ParseRule(candidate.elementId, newText, candidate.start, candidateMemo, candidateCtx);
+            // A zero-width result is rejected: it can shrink trivia to
+            // nothing without re-checking the token boundary it was
+            // attached to (removing the space in "ZWrite On" made
+            // "ZWriteOn" parse cleanly).
+            if (result != null && result.Success && result.Error == null && (result.RecoveredErrors == null || result.RecoveredErrors.length === 0) && result.NewOffset > candidate.start &&
+                result.NewOffset === candidate.end + delta) {
+                const oldRoot = lastResult.Node;
+                const replaced = IncrementalParser.ReplaceInGreenTree(
+                    oldRoot,
+                    0,
+                    candidate.start,
+                    candidate.end - candidate.start,
+                    result.Node?.TypeObject ?? null,
+                    result.Node
+                );
+                if (replaced.matched && replaced.node != null) {
+                    if (commitCandidate) (candidateMemo as TransactionalCSTIndex).Commit();
+                    const finalResult = new ParseResult();
+                    finalResult.Success = lastResult.Success;
+                    finalResult.NewOffset = lastResult.NewOffset + delta;
+                    finalResult.DependencyLimit = lastResult.DependencyLimit + delta;
+                    finalResult.Error = lastResult.Error;
+                    finalResult.RuleId = lastResult.RuleId;
+                    finalResult.Node = replaced.node;
+                    finalResult.RecoveredErrors = lastResult.RecoveredErrors != null
+                        ? lastResult.RecoveredErrors.map(err => new ParseError({ Message: err.Message, Offset: err.Offset + delta }))
+                        : [];
+
+                    this._lastText = newText;
+                    this._lastResult = finalResult;
+                    this._failedParseEnd = -1;
+                    this.LastParseConverged = true;
+                    if (this.Mode === IncrementalMode.Convergence) this.ResetMemo();
+                    return finalResult;
+                }
+            }
+        }
+        // --- CONVERGENCE CHECK END ---
+
+        // Run regular incremental parsing, the nodes didn't converge.
+        // The memo must be in current coordinates before a full parse writes into it.
+        this.CompactPendingMemoEdits();
+        const ctx = new ParserContext();
+        ctx.Options = this.Options;
+        ctx.CancellationToken = this.CancellationToken;
+        const nextRes = parser.Parse(newText, 0, this._memo, ctx);
+        this._lastText = newText;
+        this._lastResult = nextRes;
+        // Remember where the parse stopped: an edit at or before this point
+        // drops the memo (see above), an edit after it keeps the prefix.
+        if (nextRes == null || !nextRes.Success || nextRes.Error != null || nextRes.Node == null || nextRes.NewOffset < newText.Length || (nextRes.RecoveredErrors != null && nextRes.RecoveredErrors.length > 0)) {
+            this._failedParseEnd = nextRes?.NewOffset ?? 0;
+        } else {
+            this._failedParseEnd = -1;
+        }
+        if (this.Mode === IncrementalMode.Convergence) this.ResetMemo();
+        return this._lastResult;
+    }
+
+    /**
+     * Deepest tree node that fully contains the changed span and maps to an
+     * element. Mirrors the TS findTreeCandidate: walk down by the edit start,
+     * then return the deepest non-zero-width ancestor containing the whole
+     * span. GreenNode.RuleId is not identity (the node cache omits it), so the
+     * element is resolved through the node type instead.
+     */
+    private static FindTreeCandidate(parser: IParserRunner, root: GreenNode, editStart: number, editEnd: number): { elementId: number; start: number; end: number } | null {
+        const path: [GreenNode, number][] = [];
+        let current: GreenNode | null = root;
+        let currentOffset = 0;
+
+        while (current != null && editStart >= currentOffset && editStart <= currentOffset + current.Width) {
+            path.push([current, currentOffset]);
+            let next: GreenNode | null = null;
+            let nextOffset = currentOffset;
+            if (Array.isArray(current.Value)) {
+                const children = current.Value as (GreenNode | null)[];
+                let childOffset = currentOffset;
+                for (const child of children) {
+                    if (child == null) continue;
+                    if (editStart >= childOffset && editStart <= childOffset + child.Width) {
+                        next = child;
+                        nextOffset = childOffset;
+                        break;
+                    }
+                    childOffset += child.Width;
+                }
+            } else if (current.Value instanceof GreenNode) {
+                next = current.Value;
+            }
+            current = next;
+            currentOffset = nextOffset;
+        }
+
+        for (let i = path.length - 1; i >= 0; i--) {
+            const node = path[i][0];
+            const nodeStart = path[i][1];
+            // Zero-width nodes are ambiguous replacement targets.
+            if (node.Width <= 0) continue;
+            // The node must fully contain the changed span, or the untouched
+            // suffix would start inside changed text.
+            if (nodeStart > editStart || nodeStart + node.Width < editEnd) continue;
+            const elementId = parser.TryGetElementRuleId(node.TypeObject);
+            if (elementId != null) {
+                return { elementId, start: nodeStart, end: nodeStart + node.Width };
+            }
+        }
+        return null;
+    }
+    private static ReplaceInGreenTree(
+        node: GreenNode | null,
+        currentOffset: number,
+        targetStart: number,
+        targetWidth: number,
+        candidateType: unknown,
+        replacement: GreenNode | null
+    ): { node: GreenNode | null; matched: boolean; widthDelta: number } {
+        if (node == null) {
+            return { node: null, matched: false, widthDelta: 0 };
+        }
+        // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+        // structurally identical node created earlier; the node type is the stable identity.
+        const isMatch = currentOffset === targetStart &&
+            node.Width === targetWidth &&
+            candidateType != null &&
+            node.TypeObject != null &&
+            node.TypeObject === candidateType;
+
+        if (isMatch) {
+            const replacementWidth = replacement != null ? replacement.Width : 0;
+            return { node: replacement, matched: true, widthDelta: replacementWidth - node.Width };
+        }
+
+        if (targetStart >= currentOffset + node.Width || targetStart < currentOffset) {
+            return { node, matched: false, widthDelta: 0 };
+        }
+
+        const value = node.Value;
+        if (Array.isArray(value)) {
+            let childOffset = currentOffset;
+            const newChildren: (GreenNode | null)[] = [];
+            let matchedAny = false;
+            let accumulatedDelta = 0;
+
+            for (const childNode of value as (GreenNode | null)[]) {
+                if (childNode != null) {
+                    const res = IncrementalParser.ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement);
+                    if (res.node != null) {
+                        newChildren.push(res.node);
+                    }
+                    if (res.matched) {
+                        matchedAny = true;
+                        accumulatedDelta += res.widthDelta;
+                    }
+                    childOffset += childNode.Width;
+                } else {
+                    newChildren.push(null);
+                }
+            }
+
+            if (matchedAny) {
+                return { node: node.CreateWith(node.Structure, newChildren, node.Width + accumulatedDelta), matched: true, widthDelta: accumulatedDelta };
+            }
+        } else if (value instanceof GreenNode) {
+            const res = IncrementalParser.ReplaceInGreenTree(value, currentOffset, targetStart, targetWidth, candidateType, replacement);
+            if (res.matched) {
+                return { node: res.node != null ? node.CreateWith(node.Structure, res.node, node.Width + res.widthDelta) : null, matched: true, widthDelta: res.widthDelta };
+            }
+        }
+
+        return { node, matched: false, widthDelta: 0 };
+    }
+}
+
+export class QueryCapture {
+    public Name: string | null = null;
+    public Node: RedNode | null = null;
+}
+export class QueryMatch {
+    public PatternIndex: number = 0;
+    public Captures: QueryCapture[] = [];
+    public Node: RedNode | null = null;
+}
+export enum QueryPatternType {
+    Node,
+    Literal,
+    Wildcard,
+    Alternation
+}
+export class QueryPattern {
+    public Type: QueryPatternType = QueryPatternType.Node;
+    public NodeType: string | null = null;
+    public LiteralValue: string | null = null;
+    public Children: QueryPattern[] = [];
+    public Alternatives: QueryPattern[] = [];
+    public Capture: string | null = null;
+    public Field: string | null = null;
+    public Quantifier: string | null = null; // '*', '+', '?'
+    public IsDescendant: boolean = false;
+    public Predicates: QueryPredicate[] = [];
+    private _fieldProperty: ((node: RedNode) => unknown) | null = null;
+    private _fieldPropertyType: unknown = null;
+    /** Field lookup for the field pattern, cached per node type. */
+    public GetFieldProperty(nodeType: unknown): ((node: RedNode) => unknown) | null {
+        if (this._fieldPropertyType === nodeType) return this._fieldProperty;
+        const name = this.Field ?? '';
+        const capitalized = name.length > 0 ? name.charAt(0).toUpperCase() + name.substring(1) : name;
+        // C# resolved a PropertyInfo by reflection; TS looks the value up
+        // dynamically on the node (getField / _fields / property name).
+        this._fieldProperty = (node: RedNode): unknown => {
+            const target = node as any;
+            // RedNode exposes fields through getField (which also forces lazy resolution).
+            if (typeof target.getField === 'function') return target.getField(name);
+            if (target._fields && target._fields[name] !== undefined) return target._fields[name];
+            if (target[name] !== undefined) return target[name];
+            return target[capitalized];
+        };
+        this._fieldPropertyType = nodeType;
+        return this._fieldProperty;
+    }
+}
+export enum QueryPredicateOperator {
+    /** Unrecognized operator: matches everything (legacy behavior). */
+    Unknown = 0,
+    Eq,
+    NotEq,
+    Match
+}
+export class QueryPredicate {
+    public Operator: QueryPredicateOperator = QueryPredicateOperator.Unknown;
+    public Capture: string | null = null;
+    public Value: string | null = null;
+    /** Compiled pattern for Match, created on first use. */
+    private _compiled: RegExp | null = null;
+    public get CompiledPattern(): RegExp {
+        return this._compiled ??= new RegExp(this.Value ?? '');
+    }
+}
+export class RelativeQueryCapture {
+    public Name: string | null = null;
+    public NodePath: number[] | null = null;
+}
+export class RelativeQueryMatch {
+    public PatternIndex: number = 0;
+    public NodePath: number[] = [];
+    public Captures: RelativeQueryCapture[] = [];
+}
+
+/** int ref parameter holder (C# `ref int index`). */
+class IntRef {
+    public value: number = 0;
+}
+
+/** Nested in the C# CSTQuery as the private enum TokenType. */
+enum TokenType {
+    LPAREN, RPAREN, LBRACKET, RBRACKET, STRING, IDENTIFIER, CAPTURE, FIELD, QUANTIFIER, WILDCARD, PREDICATE
+}
+/** Nested in the C# CSTQuery as the private class QueryToken. */
+class QueryToken {
+    public Type: TokenType = TokenType.IDENTIFIER;
+    public Value: string = '';
+}
+/** Nested in the C# CSTQuery as the public class CandInfo. */
+export class CandInfo {
+    public Node: RedNode | null = null;
+    public IsDirect: boolean = false;
+}
+/** Nested in the C# CSTQuery.CandidateCursor as the private struct Frame. */
+interface CandidateFrame {
+    Nodes: RedNode[];
+    Index: number;
+    IsDirect: boolean;
+}
+
+export class CSTQuery {
+    /** Query text; also the cache key (with the token names). */
+    public readonly Source: string;
+    public RuleTokenNames: Map<number, string>;
+    private static readonly _greenQueryCache: WeakMap<GreenNode, Map<string, RelativeQueryMatch[]>> =
+        new WeakMap();
+    public Patterns: QueryPattern[];
+    constructor(queryStr: string, ruleTokenNames: Map<number, string> | null = null) {
+        this.Source = queryStr;
+        this.Patterns = CSTQuery.ParseQuery(queryStr);
+        this.RuleTokenNames = ruleTokenNames ?? new Map();
+    }
+    private _cacheKey: string | null = null;
+    /**
+     * Keyed by text (not instance) so a fresh CSTQuery per render still hits
+     * the cache, and by token names since they affect matching.
+     */
+    private GetCacheKey(): string {
+        if (this._cacheKey != null) return this._cacheKey;
+        let sb = this.Source;
+        if (this.RuleTokenNames.size > 0) {
+            sb += '\0';
+            for (const kv of [...this.RuleTokenNames.entries()].sort((a, b) => a[0] - b[0])) {
+                sb += `${kv[0]}=${kv[1]};`;
+            }
+        }
+        this._cacheKey = sb;
+        return this._cacheKey;
+    }
+    private static TokenizeQuery(queryStr: string): QueryToken[] {
+        const tokens: QueryToken[] = [];
+        let i = 0;
+        while (i < queryStr.length) {
+            if (Char.IsWhiteSpace(queryStr[i])) {
+                i++;
+                continue;
+            }
+            if (queryStr[i] === '(') { tokens.push({ Type: TokenType.LPAREN, Value: "(" }); i++; continue; }
+            if (queryStr[i] === ')') { tokens.push({ Type: TokenType.RPAREN, Value: ")" }); i++; continue; }
+            if (queryStr[i] === '[') { tokens.push({ Type: TokenType.LBRACKET, Value: "[" }); i++; continue; }
+            if (queryStr[i] === ']') { tokens.push({ Type: TokenType.RBRACKET, Value: "]" }); i++; continue; }
+            if (i + 1 < queryStr.length && queryStr.substring(i, i + 2) === "..") {
+                tokens.push({ Type: TokenType.IDENTIFIER, Value: ".." });
+                i += 2;
+                continue;
+            }
+            if (queryStr[i] === '+' || queryStr[i] === '?') {
+                tokens.push({ Type: TokenType.QUANTIFIER, Value: queryStr[i] });
+                i++;
+                continue;
+            }
+            if (queryStr[i] === '*') {
+                tokens.push({ Type: TokenType.WILDCARD, Value: "*" });
+                i++;
+                continue;
+            }
+            if (queryStr[i] === '"' || queryStr[i] === '\'') {
+                const quote = queryStr[i];
+                i++;
+                let val = "";
+                while (i < queryStr.length && queryStr[i] !== quote) {
+                    if (queryStr[i] === '\\' && i + 1 < queryStr.length) {
+                        val += queryStr[i + 1];
+                        i += 2;
+                    } else {
+                        val += queryStr[i];
+                        i++;
+                    }
+                }
+                if (i < queryStr.length) i++;
+                tokens.push({ Type: TokenType.STRING, Value: val });
+                continue;
+            }
+            if (queryStr[i] === '@') {
+                i++;
+                let val = "";
+                while (i < queryStr.length && (Char.IsLetterOrDigit(queryStr[i]) || queryStr[i] === '_' || queryStr[i] === '-')) {
+                    val += queryStr[i];
+                    i++;
+                }
+                tokens.push({ Type: TokenType.CAPTURE, Value: val });
+                continue;
+            }
+            if (queryStr[i] === ';') {
+                while (i < queryStr.length && queryStr[i] !== '\n') i++;
+                continue;
+            }
+            const start = i;
+            while (i < queryStr.length && (Char.IsLetterOrDigit(queryStr[i]) || queryStr[i] === '_' || queryStr[i] === '-' || queryStr[i] === '.' || queryStr[i] === '#')) {
+                i++;
+            }
+            if (i < queryStr.length && queryStr[i] === '?') {
+                i++;
+            }
+            if (i < queryStr.length && queryStr[i] === ':') {
+                tokens.push({ Type: TokenType.FIELD, Value: queryStr.substring(start, i) });
+                i++;
+                continue;
+            }
+            const chunk = queryStr.substring(start, i);
+            if (chunk == null || chunk.length === 0) {
+                i++;
+                continue;
+            }
+            if (chunk === "_") {
+                tokens.push({ Type: TokenType.WILDCARD, Value: "_" });
+            } else if (chunk.startsWith("#")) {
+                tokens.push({ Type: TokenType.PREDICATE, Value: chunk });
+            } else {
+                tokens.push({ Type: TokenType.IDENTIFIER, Value: chunk });
+            }
+        }
+        return tokens;
+    }
+    private static ParsePattern(tokens: QueryToken[], index: IntRef): QueryPattern | null {
+        if (index.value >= tokens.length) return null;
+        let pattern: QueryPattern | null = null;
+        let field: string | null = null;
+        if (tokens[index.value].Type === TokenType.FIELD) {
+            field = tokens[index.value].Value;
+            index.value++;
+        }
+        if (index.value >= tokens.length) return null;
+        const token = tokens[index.value];
+        if (token.Type === TokenType.WILDCARD) {
+            pattern = new QueryPattern();
+            pattern.Type = QueryPatternType.Wildcard;
+            index.value++;
+        } else if (token.Type === TokenType.STRING) {
+            pattern = new QueryPattern();
+            pattern.Type = QueryPatternType.Literal;
+            pattern.LiteralValue = token.Value;
+            index.value++;
+        } else if (token.Type === TokenType.IDENTIFIER) {
+            pattern = new QueryPattern();
+            pattern.Type = QueryPatternType.Node;
+            pattern.NodeType = token.Value;
+            index.value++;
+        } else if (token.Type === TokenType.LBRACKET) {
+            index.value++;
+            const alts: QueryPattern[] = [];
+            while (index.value < tokens.length && tokens[index.value].Type !== TokenType.RBRACKET) {
+                const alt = CSTQuery.ParsePattern(tokens, index);
+                if (alt != null) alts.push(alt);
+                else index.value++;
+            }
+            if (index.value < tokens.length) index.value++;
+            pattern = new QueryPattern();
+            pattern.Type = QueryPatternType.Alternation;
+            pattern.Alternatives = alts;
+        } else if (token.Type === TokenType.LPAREN) {
+            index.value++;
+            if (index.value >= tokens.length) return null;
+            const nextToken = tokens[index.value];
+            if (nextToken.Type === TokenType.IDENTIFIER || nextToken.Type === TokenType.WILDCARD) {
+                const nodeType = (nextToken.Value === "_" || nextToken.Value === "*") ? null : nextToken.Value;
+                const type = (nextToken.Value === "_" || nextToken.Value === "*") ? QueryPatternType.Wildcard : QueryPatternType.Node;
+                index.value++;
+                const children: QueryPattern[] = [];
+                const predicates: QueryPredicate[] = [];
+                let innerCapture: string | null = null;
+                let nextIsDescendant = false;
+                while (index.value < tokens.length && tokens[index.value].Type !== TokenType.RPAREN) {
+                    if (tokens[index.value].Type === TokenType.LPAREN && index.value + 1 < tokens.length && tokens[index.value + 1].Type === TokenType.PREDICATE) {
+                        index.value += 2;
+                        const op = tokens[index.value - 1].Value;
+                        let cap = "";
+                        let val = "";
+                        while (index.value < tokens.length && tokens[index.value].Type !== TokenType.RPAREN) {
+                            if (tokens[index.value].Type === TokenType.CAPTURE) {
+                                cap = tokens[index.value].Value;
+                                index.value++;
+                            } else if (tokens[index.value].Type === TokenType.STRING) {
+                                val = tokens[index.value].Value;
+                                index.value++;
+                            } else {
+                                index.value++;
+                            }
+                        }
+                        if (index.value < tokens.length) index.value++;
+                        const pred = new QueryPredicate();
+                        pred.Operator = CSTQuery.ParsePredicateOperator(op);
+                        pred.Capture = cap;
+                        pred.Value = val;
+                        predicates.push(pred);
+                    } else if (tokens[index.value].Type === TokenType.CAPTURE) {
+                        innerCapture = tokens[index.value].Value;
+                        index.value++;
+                    } else if (tokens[index.value].Type === TokenType.IDENTIFIER && tokens[index.value].Value === "..") {
+                        nextIsDescendant = true;
+                        index.value++;
+                    } else {
+                        const child = CSTQuery.ParsePattern(tokens, index);
+                        if (child != null) {
+                            if (nextIsDescendant) {
+                                child.IsDescendant = true;
+                                nextIsDescendant = false;
+                            }
+                            children.push(child);
+                        } else {
+                            index.value++;
+                        }
+                    }
+                }
+                if (index.value < tokens.length) index.value++;
+                pattern = new QueryPattern();
+                pattern.Type = type;
+                pattern.NodeType = nodeType;
+                pattern.Children = children;
+                pattern.Predicates = predicates;
+                if (innerCapture != null && innerCapture.length > 0) pattern.Capture = innerCapture;
+            } else {
+                pattern = CSTQuery.ParsePattern(tokens, index);
+                if (pattern != null) {
+                    while (index.value < tokens.length && tokens[index.value].Type !== TokenType.RPAREN) {
+                        if (tokens[index.value].Type === TokenType.LPAREN && index.value + 1 < tokens.length && tokens[index.value + 1].Type === TokenType.PREDICATE) {
+                            index.value += 2;
+                            const op = tokens[index.value - 1].Value;
+                            let cap = "";
+                            let val = "";
+                            while (index.value < tokens.length && tokens[index.value].Type !== TokenType.RPAREN) {
+                                if (tokens[index.value].Type === TokenType.CAPTURE) {
+                                    cap = tokens[index.value].Value;
+                                    index.value++;
+                                } else if (tokens[index.value].Type === TokenType.STRING) {
+                                    val = tokens[index.value].Value;
+                                    index.value++;
+                                } else {
+                                    index.value++;
+                                }
+                            }
+                            if (index.value < tokens.length) index.value++;
+                            if (pattern.Predicates == null) pattern.Predicates = [];
+                            const pred = new QueryPredicate();
+                            pred.Operator = CSTQuery.ParsePredicateOperator(op);
+                            pred.Capture = cap;
+                            pred.Value = val;
+                            pattern.Predicates.push(pred);
+                        } else {
+                            index.value++;
+                        }
+                    }
+                    if (index.value < tokens.length) index.value++;
+                }
+            }
+        } else {
+            index.value++;
+        }
+        if (pattern == null) return null;
+        if (field != null && field.length > 0) pattern.Field = field;
+        while (index.value < tokens.length) {
+            const postToken = tokens[index.value];
+            if (postToken.Type === TokenType.QUANTIFIER || (postToken.Type === TokenType.WILDCARD && postToken.Value === "*")) {
+                pattern.Quantifier = postToken.Value[0];
+                index.value++;
+            } else if (postToken.Type === TokenType.CAPTURE) {
+                pattern.Capture = postToken.Value;
+                index.value++;
+            } else {
+                break;
+            }
+        }
+        return pattern;
+    }
+    public static ParseQuery(queryStr: string): QueryPattern[] {
+        const tokens = CSTQuery.TokenizeQuery(queryStr);
+        const patterns: QueryPattern[] = [];
+        const index = new IntRef();
+        while (index.value < tokens.length) {
+            const pat = CSTQuery.ParsePattern(tokens, index);
+            if (pat != null) patterns.push(pat);
+            else index.value++;
+        }
+        return patterns;
+    }
+    private static GetPathFromRoot(node: RedNode, root: RedNode): number[] {
+        const path: number[] = [];
+        let curr: RedNode | null = node;
+        while (curr !== root && curr.Parent != null) {
+            const index = curr.Parent.Children.indexOf(curr);
+            if (index !== -1) {
+                path.push(index);
+            } else {
+                break;
+            }
+            curr = curr.Parent;
+        }
+        path.reverse();
+        return path;
+    }
+    private static ResolveNodePath(root: RedNode, path: number[]): RedNode {
+        let current = root;
+        for (const idx of path) {
+            const children = current.Children;
+            if (idx < children.length) {
+                current = children[idx];
+            } else {
+                break;
+            }
+        }
+        return current;
+    }
+    public GetMatchesForNode(node: RedNode | null): RelativeQueryMatch[] {
+        if (node == null) return [];
+        let cacheMap = CSTQuery._greenQueryCache.get(node.Green);
+        if (cacheMap == null) {
+            cacheMap = new Map();
+            CSTQuery._greenQueryCache.set(node.Green, cacheMap);
+        }
+        const cacheKey = this.GetCacheKey();
+        const cached = cacheMap.get(cacheKey);
+        if (cached !== undefined) {
+            return cached;
+        }
+        const localMatches: RelativeQueryMatch[] = [];
+        // One captures buffer reused across patterns: the captures are
+        // consumed immediately after each successful match.
+        const captures: QueryCapture[] = [];
+        for (let i = 0; i < this.Patterns.length; i++) {
+            const pat = this.Patterns[i];
+            captures.length = 0;
+            if (CSTQuery.ExecutePatternMatch(node, pat, captures, this.RuleTokenNames)) {
+                const caps: RelativeQueryCapture[] = [];
+                for (const c of captures) {
+                    const relPath = CSTQuery.GetPathFromRoot(c.Node!, node);
+                    const rel = new RelativeQueryCapture();
+                    rel.Name = c.Name;
+                    rel.NodePath = relPath;
+                    caps.push(rel);
+                }
+                const match = new RelativeQueryMatch();
+                match.PatternIndex = i;
+                match.NodePath = [];
+                match.Captures = caps;
+                localMatches.push(match);
+            }
+        }
+        const children = node.Children;
+        for (let idx = 0; idx < children.length; idx++) {
+            const child = children[idx];
+            if (child != null) {
+                const childMatches = this.GetMatchesForNode(child);
+                for (const m of childMatches) {
+                    const shiftedPath: number[] = [idx];
+                    shiftedPath.push(...m.NodePath);
+                    const shiftedCaps: RelativeQueryCapture[] = [];
+                    for (const c of m.Captures) {
+                        const shiftedCapPath: number[] = [idx];
+                        shiftedCapPath.push(...(c.NodePath ?? []));
+                        const shifted = new RelativeQueryCapture();
+                        shifted.Name = c.Name;
+                        shifted.NodePath = shiftedCapPath;
+                        shiftedCaps.push(shifted);
+                    }
+                    const shiftedMatch = new RelativeQueryMatch();
+                    shiftedMatch.PatternIndex = m.PatternIndex;
+                    shiftedMatch.NodePath = shiftedPath;
+                    shiftedMatch.Captures = shiftedCaps;
+                    localMatches.push(shiftedMatch);
+                }
+            }
+        }
+        cacheMap.set(cacheKey, localMatches);
+        return localMatches;
+    }
+    /**
+     * Appends matches to `into` when given (merging several queries into one
+     * list costs no extra lists), otherwise to a new list.
+     */
+    public Run(ast: RedNode | null, into: QueryMatch[] | null = null): QueryMatch[] {
+        const results = into ?? [];
+        if (ast == null) return results;
+        const cached = this.GetMatchesForNode(ast);
+        for (const rel of cached) {
+            const matchNode = CSTQuery.ResolveNodePath(ast, rel.NodePath);
+            const caps: QueryCapture[] = [];
+            for (const cap of rel.Captures) {
+                const capture = new QueryCapture();
+                capture.Name = cap.Name;
+                capture.Node = CSTQuery.ResolveNodePath(ast, cap.NodePath!);
+                caps.push(capture);
+            }
+            const match = new QueryMatch();
+            match.PatternIndex = rel.PatternIndex;
+            match.Node = matchNode;
+            match.Captures = caps;
+            results.push(match);
+        }
+        return results;
+    }
+    private static ParsePredicateOperator(op: string): QueryPredicateOperator {
+        switch (op) {
+            case "#eq?": return QueryPredicateOperator.Eq;
+            case "#not-eq?": return QueryPredicateOperator.NotEq;
+            case "#match?": return QueryPredicateOperator.Match;
+            default: return QueryPredicateOperator.Unknown;
+        }
+    }
+
+    private static EvaluatePredicates(pat: QueryPattern, captures: CaptureStack, startIndex: number = 0): boolean {
+        if (pat.Predicates == null || pat.Predicates.length === 0) return true;
+        for (const pred of pat.Predicates) {
+            // Iterating instead of filtering: no allocation per predicate, and
+            // only the captures added since the pattern began.
+            for (let i = startIndex; i < captures.Count; i++) {
+                const cap = captures.At(i);
+                if (cap.Name !== pred.Capture) continue;
+                const val = CSTQuery.GetNodeText(cap.Node);
+                switch (pred.Operator) {
+                    case QueryPredicateOperator.Eq:
+                        if (val !== pred.Value) return false;
+                        break;
+                    case QueryPredicateOperator.NotEq:
+                        if (val === pred.Value) return false;
+                        break;
+                    case QueryPredicateOperator.Match: {
+                        let r: RegExp;
+                        try { r = pred.CompiledPattern; } catch { return false; }
+                        if (!r.test(val)) return false;
+                        break;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    private static GetNodeText(n: RedNode | null): string {
+        if (n == null) return "";
+        return n.Value;
+    }
+
+    // Normalizing names allocates, and the same handful of names is checked
+    // against every node, so results are memoized.
+    private static readonly _normalizedNameCache: Map<string, string> = new Map();
+    public static NormalizeQueryName(name: string | null): string | null {
+        if (name == null) return null;
+        let normalized = CSTQuery._normalizedNameCache.get(name);
+        if (normalized === undefined) {
+            normalized = name.toLowerCase().replace(/_/g, '');
+            CSTQuery._normalizedNameCache.set(name, normalized);
+        }
+        return normalized;
+    }
+    public static GetPreOrderCandidates(nodes: RedNode[]): CandInfo[] {
+        const cursor = new CandidateCursor(nodes);
+        const result: CandInfo[] = [];
+        for (let i = 0; cursor.Ensure(i); i++) {
+            result.push(cursor.Get(i));
+        }
+        return result;
+    }
+
+    private static MatchChildren(
+        parent: RedNode,
+        candidates: CandidateCursor,
+        childPatterns: QueryPattern[],
+        childIdx: number,
+        nodeIdx: number,
+        captures: CaptureStack,
+        ruleTokenNames: Map<number, string> | null = null,
+        repeating: boolean = false
+    ): boolean {
+        if (childIdx >= childPatterns.length) {
+            return true;
+        }
+        const pat = childPatterns[childIdx];
+        // Inside a repeat the pattern behaves like '*': zero or more.
+        const q = repeating ? '*' : pat.Quantifier;
+        const isDescendantPat = pat.IsDescendant;
+        if (pat.Field != null && pat.Field.length > 0) {
+            const prop = pat.GetFieldProperty(parent.constructor);
+            const targetVal = prop != null ? prop(parent) : null;
+            if (targetVal != null) {
+                // A local function keeps the single-node case (the common one)
+                // free of the one-element list an enumeration needs.
+                const MatchTarget = (tn: RedNode): boolean => {
+                    const mark = captures.Mark();
+                    if (CSTQuery.MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                        CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames)) {
+                        return true;
+                    }
+                    captures.Rollback(mark);
+                    return false;
+                };
+                if (targetVal instanceof RedNode) {
+                    if (MatchTarget(targetVal)) return true;
+                } else if (Array.isArray(targetVal)) {
+                    for (const tn of targetVal as RedNode[]) {
+                        if (MatchTarget(tn)) return true;
+                    }
+                }
+            }
+            // A '*' or '?' quantifier implies the field is optional.
+            if (q === '*' || q === '?') {
+                return CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
+            }
+            return false;
+        }
+        for (let i = nodeIdx; candidates.Ensure(i); i++) {
+            const cand = candidates.Get(i);
+            if (!isDescendantPat && !cand.IsDirect) {
+                continue;
+            }
+            const mark = captures.Mark();
+            if (CSTQuery.MatchPattern(cand.Node!, pat, captures, ruleTokenNames)) {
+                if (q === '*' || q === '+') {
+                    // Greedily repeat, then fall through to the next
+                    // pattern once the repeat is exhausted.
+                    if (CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, true)) {
+                        return true;
+                    }
+                } else if (CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames)) {
+                    return true;
+                }
+            }
+            captures.Rollback(mark);
+        }
+        if (q === '*' || q === '?') {
+            return CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames);
+        }
+        return false;
+    }
+
+    /**
+     * Matches one pattern against one node. Atomic: on failure the capture
+     * stack is rolled back to where it was before the call.
+     */
+    private static MatchPattern(node: RedNode | null, pat: QueryPattern, stack: CaptureStack, ruleTokenNames: Map<number, string> | null): boolean {
+        const start = stack.Mark();
+        if (CSTQuery.MatchPatternInner(node, pat, stack, ruleTokenNames)) return true;
+        stack.Rollback(start);
+        return false;
+    }
+
+    private static MatchPatternInner(node: RedNode | null, pat: QueryPattern, stack: CaptureStack, ruleTokenNames: Map<number, string> | null): boolean {
+        if (node == null && pat.Type !== QueryPatternType.Wildcard) return false;
+        const start = stack.Mark();
+        if (pat.Type === QueryPatternType.Wildcard) {
+            if (pat.Capture != null && pat.Capture.length > 0) {
+                const capture = new QueryCapture();
+                capture.Name = pat.Capture;
+                capture.Node = node;
+                stack.Push(capture);
+            }
+            return CSTQuery.EvaluatePredicates(pat, stack, start);
+        }
+        if (node == null) return false;
+        if (pat.Type === QueryPatternType.Literal) {
+            const textVal = node.Value;
+            if (textVal === pat.LiteralValue) {
+                if (pat.Capture != null && pat.Capture.length > 0) {
+                    const capture = new QueryCapture();
+                    capture.Name = pat.Capture;
+                    capture.Node = node;
+                    stack.Push(capture);
+                }
+                return CSTQuery.EvaluatePredicates(pat, stack, start);
+            }
+            return false;
+        }
+        if (pat.Type === QueryPatternType.Alternation) {
+            for (const alt of pat.Alternatives) {
+                if (CSTQuery.MatchPattern(node, alt, stack, ruleTokenNames)) {
+                    if (pat.Capture != null && pat.Capture.length > 0) {
+                        const capture = new QueryCapture();
+                        capture.Name = pat.Capture;
+                        capture.Node = node;
+                        stack.Push(capture);
+                    }
+                    return CSTQuery.EvaluatePredicates(pat, stack, start);
+                }
+            }
+            return false;
+        }
+        if (pat.Type === QueryPatternType.Node) {
+            if (pat.NodeType != null && pat.NodeType.length > 0 && pat.NodeType !== "_") {
+                const target = CSTQuery.NormalizeQueryName(pat.NodeType);
+                const currentType = CSTQuery.NormalizeQueryName(node.constructor.name)!.replace(/node/g, '');
+                const nodeTypeName = CSTQuery.NormalizeQueryName(String(node.TypeObject));
+                let ruleTokenName: string | null = null;
+                if (ruleTokenNames != null) {
+                    const rName = ruleTokenNames.get(node.RuleId);
+                    if (rName !== undefined) {
+                        ruleTokenName = CSTQuery.NormalizeQueryName(rName);
+                    }
+                }
+                if (currentType !== target && nodeTypeName !== target && ruleTokenName !== target) {
+                    return false;
+                }
+            }
+            if (pat.Children != null && pat.Children.length > 0) {
+                const candidates = new CandidateCursor(node.Children);
+                if (!CSTQuery.MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames)) {
+                    return false;
+                }
+            }
+            if (pat.Capture != null && pat.Capture.length > 0) {
+                const capture = new QueryCapture();
+                capture.Name = pat.Capture;
+                capture.Node = node;
+                stack.Push(capture);
+            }
+            return CSTQuery.EvaluatePredicates(pat, stack, start);
+        }
+        return false;
+    }
+
+    public static ExecutePatternMatch(node: RedNode, pat: QueryPattern, captures: QueryCapture[], ruleTokenNames: Map<number, string> | null = null): boolean {
+        const stack = new CaptureStack();
+        if (!CSTQuery.MatchPattern(node, pat, stack, ruleTokenNames)) return false;
+        stack.AppendTo(captures);
+        return true;
+    }
+}
+
+/**
+ * Pre-order walk over structural nodes, materialized on demand. Matching only
+ * needs candidates up to the position it is testing, so a failed pattern at a
+ * shallow node no longer walks its whole subtree (the eager version was
+ * O(subtree) per node and O(n^2) overall on typical queries).
+ */
+export class CandidateCursor {
+    private _items: CandInfo[] = [];
+    private _stack: CandidateFrame[] = [];
+    private _exhausted: boolean = false;
+
+    constructor(nodes: RedNode[]) {
+        // The incoming list is only read, so keep it instead of copying it
+        // into a second list on every cursor construction.
+        this._stack.push({ Nodes: nodes, Index: 0, IsDirect: true });
+    }
+
+    /** Materialize up to index; false when the stream is shorter. */
+    public Ensure(index: number): boolean {
+        while (this._items.length <= index && !this._exhausted) this.Step();
+        return index < this._items.length;
+    }
+
+    public Get(index: number): CandInfo { return this._items[index]; }
+
+    private static IsWrapper(n: RedNode): boolean {
+        return n.Green.Structure === NodeStructure.ZeroOrMore || n.Green.Structure === NodeStructure.OneOrMore;
+    }
+
+    private Step(): void {
+        while (this._stack.length > 0) {
+            const top = this._stack.length - 1;
+            const frame = this._stack[top];
+            if (frame.Index >= frame.Nodes.length) {
+                this._stack.pop();
+                continue;
+            }
+            const node: RedNode | null = frame.Nodes[frame.Index++];
+            if (node == null) continue;
+            if (CandidateCursor.IsWrapper(node)) {
+                // Flatten wrappers in place instead of recursing into them.
+                this._stack.push({ Nodes: node.Children, Index: 0, IsDirect: frame.IsDirect });
+                continue;
+            }
+            const info = new CandInfo();
+            info.Node = node;
+            info.IsDirect = frame.IsDirect;
+            this._items.push(info);
+            this._stack.push({ Nodes: node.Children, Index: 0, IsDirect: false });
+            return;
+        }
+        this._exhausted = true;
+    }
+}
+export function GetPreOrderCandidates(nodes: RedNode[]): CandInfo[] {
+    const cursor = new CandidateCursor(nodes);
+    const result: CandInfo[] = [];
+    for (let i = 0; cursor.Ensure(i); i++) {
+        result.push(cursor.Get(i));
+    }
+    return result;
+}
+
+/**
+ * Capture stack mutated in place: backtracking truncates it back to a saved
+ * mark instead of copying the capture list for every candidate. Predicate
+ * evaluation and result extraction read it through Count / At so no
+ * intermediate list is allocated.
+ */
+class CaptureStack {
+    private readonly _items: QueryCapture[] = [];
+    public get Count(): number { return this._items.length; }
+    public At(index: number): QueryCapture { return this._items[index]; }
+    public Mark(): number { return this._items.length; }
+    public Push(capture: QueryCapture): void { this._items.push(capture); }
+    public Rollback(mark: number): void {
+        if (this._items.length > mark) this._items.splice(mark, this._items.length - mark);
+    }
+    public AppendTo(target: QueryCapture[]): void {
+        for (const item of this._items) target.push(item);
+    }
+}
+
+export abstract class RedNode {
+    public Green: GreenNode;
+    public Parent: RedNode | null;
+    public Offset: number;
+
+    public get TypeObject(): unknown { return this.Green.TypeObject; }
+    private _valueCache: unknown = null;
+
+    public constructor(green: GreenNode, parent: RedNode | null, offset: number) {
+        this.Green = green;
+        this.Parent = parent;
+        this.Offset = offset;
+    }
+
+    public static CreateRedNode(green: GreenNode | null, parent: RedNode | null, offset: number): RedNode | null {
+        if (green == null) return null;
+        return green.CreateRedNode(parent, offset);
+    }
+
+    public get RuleId(): number { return this.Green.RuleId; }
+    public get Start(): number { return this.Offset; }
+    public get End(): number { return this.Offset + this.Green.Width; }
+    public get Value(): string {
+        const val = this.ChildrenValue;
+        if (typeof val === 'string') return val;
+        return "";
+    }
+    // Shared: terminal nodes have no children, and traversal reads this
+    // property constantly. Do not mutate.
+    private static readonly EmptyChildren: RedNode[] = [];
+    public get Children(): RedNode[] {
+        const val = this.ChildrenValue;
+        if (Array.isArray(val)) return val;
+        return RedNode.EmptyChildren;
+    }
+    private get ChildrenValue(): unknown {
+        if (this._valueCache != null) return this._valueCache;
+        if (typeof this.Green.Value === 'string') {
+            this._valueCache = this.Green.Value;
+            return this._valueCache;
+        }
+        if (Array.isArray(this.Green.Value)) {
+            let currentOffset = this.Offset;
+            const redChildren: RedNode[] = [];
+            for (const childGreen of this.Green.Value as (GreenNode | null)[]) {
+                if (childGreen != null) {
+                    redChildren.push(RedNode.CreateRedNode(childGreen, this, currentOffset)!);
+                    currentOffset += childGreen.Width;
+                }
+            }
+            this._valueCache = redChildren;
+            return this._valueCache;
+        }
+        this._valueCache = "";
+        return this._valueCache;
+    }
+
+    // TS erases generics, so the node class is passed explicitly for the
+    // runtime type test the C# `where T : RedNode` gave OfType<T>.
+    public FindChild<T extends RedNode>(type: abstract new (...args: any[]) => T): T | null {
+        for (const child of this.Children) {
+            if (child instanceof type) return child as T;
+        }
+        return null;
+    }
+    public FindChildren<T extends RedNode>(type: abstract new (...args: any[]) => T): T[] {
+        const result: T[] = [];
+        for (const child of this.Children) {
+            if (child instanceof type) result.push(child as T);
+        }
+        return result;
+    }
+    public ReplaceNode(oldNode: RedNode | null, newNode: RedNode | null): RedNode | null {
+        if (oldNode == null) throw new Error("oldNode");
+        if (this === oldNode) return newNode;
+        const path: RedNode[] = [];
+        let curr: RedNode | null = oldNode;
+        while (curr != null && curr !== this) {
+            path.push(curr);
+            curr = curr.Parent;
+        }
+        if (curr !== this) {
+            return this;
+        }
+        let currentNewGreen: GreenNode | null = newNode?.Green ?? null;
+        for (let i = 0; i < path.length; i++) {
+            const childNode = path[i];
+            const ancestor = childNode.Parent;
+            if (ancestor == null) break;
+            if (Array.isArray(ancestor.Green.Value)) {
+                const greenList = ancestor.Green.Value as (GreenNode | null)[];
+                const redIndex = ancestor.Children.indexOf(childNode);
+                let greenIndex = -1;
+                let nonNullCount = 0;
+                for (let g = 0; g < greenList.length; g++) {
+                    if (greenList[g] != null) {
+                        if (nonNullCount === redIndex) {
+                            greenIndex = g;
+                            break;
+                        }
+                        nonNullCount++;
+                    }
+                }
+                if (greenIndex !== -1) {
+                    currentNewGreen = ancestor.Green.ReplaceChildAt(greenIndex, currentNewGreen);
+                } else {
+                    currentNewGreen = ancestor.Green.ReplaceChild(childNode.Green, currentNewGreen);
+                }
+            } else {
+                currentNewGreen = ancestor.Green;
+            }
+        }
+        return RedNode.CreateRedNode(currentNewGreen, null, 0);
+    }
+    public *DescendantNodes(): IterableIterator<RedNode> {
+        for (const child of this.Children) {
+            if (child != null) {
+                yield child;
+                yield* child.DescendantNodes();
+            }
+        }
+    }
+    public *DescendantNodesAndSelf(): IterableIterator<RedNode> {
+        yield this;
+        yield* this.DescendantNodes();
+    }
+
+    public AsText(): string { return this.Green.AsText(); }
+    public AsLiteral(): string { return this.Green.AsLiteral(); }
+    public AsInteger(): number { return this.Green.AsInteger(); }
+    public AsFloat(): number { return this.Green.AsFloat(); }
+    public AsByte(): number { return this.Green.AsByte(); }
+    public AsSByte(): number { return this.Green.AsSByte(); }
+    public AsInt16(): number { return this.Green.AsInt16(); }
+    public AsUInt16(): number { return this.Green.AsUInt16(); }
+    public AsInt32(): number { return this.Green.AsInt32(); }
+    public AsUInt32(): number { return this.Green.AsUInt32(); }
+    public AsInt64(): number { return this.Green.AsInt64(); }
+    public AsUInt64(): number { return this.Green.AsUInt64(); }
+    public AsSingle(): number { return this.Green.AsSingle(); }
+    public AsDouble(): number { return this.Green.AsDouble(); }
+    public AsBoolean(): boolean { return this.Green.AsBoolean(); }
+}
+

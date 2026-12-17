@@ -1,9 +1,32 @@
-# Codegen guide: the C# target and porting notes
+# Codegen guide: targets and porting notes
 
-Durable summary of how the C# target is built, which bugs it hit, and what
-was measured. Written before adding more targets so the knowledge survives
-context loss. Pairs with `AGENTS.md` (engine invariants) and
+Durable summary of how the codegen targets are built, which bugs they hit,
+and what was measured. Written before adding more targets so the knowledge
+survives context loss. Pairs with `AGENTS.md` (engine invariants) and
 `DESIGN-NOTES.md` (decisions and alternatives).
+
+## Targets
+
+`csharp-core.txt` + `codegen-cs.ts` are the reference target; every other
+target is a 1:1 port of them (semantic 1:1 for Rust, which has no GC or
+inheritance), verified by `tests/gen_all_targets.ts --compile`, which
+generates every target and compares each `--dump` output against C#.
+
+| Target | Runtime template | Emitter | Driver |
+| --- | --- | --- | --- |
+| C# (reference) | `csharp-core.txt` | `codegen-cs.ts` | `conformance/csharp/` |
+| Java | `java-core.txt` | `codegen-java.ts` | `conformance/java/` |
+| C++ | `cpp-core.txt` | `codegen-cpp.ts` | `conformance/cpp/` |
+| Go | `go-core.txt` | `codegen-go.ts` | `conformance/go/` |
+| TypeScript | `ts-core.txt` | `codegen-ts.ts` | `conformance/ts/` |
+| Python 3 | `python-core.txt` | `codegen-python.ts` | `conformance/python/` |
+| Dart | `dart-core.txt` | `codegen-dart.ts` | `conformance/dart/` |
+| Rust | `rust-core.txt` | `codegen-rust.ts` | `conformance/rust/` |
+
+JavaScript is planned as a transpile of the TypeScript output (one emitter,
+not two): the TS emitter keeps output `isolatedModules`-safe so per-file
+transpilation is lossless.
+
 
 ## File map
 

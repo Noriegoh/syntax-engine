@@ -1,0 +1,2852 @@
+# Python 3 port of the hand-written C# parser runtime template
+# (csharp-core.txt). The port keeps the C# types, members, order, comments and
+# control flow; only the syntax is translated.
+#
+# Porting conventions:
+#   - The C# namespace wrapper is dropped: this file is a Python module.
+#   - Classes stay classes. C# properties become plain attributes for data or
+#     @property accessors for computed values.
+#   - C# ref/out parameters have no Python equivalent, so the affected methods
+#     take one-field Ref holders instead (like the Java port's IntRef/BoolRef/
+#     ...; Python's dynamic typing needs only one holder class).
+#   - char offsets count code points (Python str indices), like the Go port's
+#     runes; they only differ from C# UTF-16 code units outside the BMP.
+#   - null becomes None, List<T> becomes list, Dictionary<K,V> becomes dict,
+#     HashSet<T> becomes set and KeyValuePair<K,V> stays a small class.
+#   - C# exceptions become Python exceptions; OperationCanceledException is
+#     OperationCanceledError.
+#   - C# iterator methods (yield return) become Python generators.
+import re
+import threading
+import time
+import weakref
+from abc import ABC, abstractmethod
+from enum import IntEnum
+
+
+class Ref:
+    """Java-style holder for one C# ref/out parameter (IntRef, BoolRef,
+    StringRef, GreenNodeRef and ParseResultRef collapse into this class)."""
+    __slots__ = ("value",)
+
+    def __init__(self, value=None):
+        self.value = value
+
+
+class KeyValuePair:
+    """Stands in for System.Collections.Generic.KeyValuePair."""
+    __slots__ = ("Key", "Value")
+
+    def __init__(self, key, value):
+        self.Key = key
+        self.Value = value
+
+
+class OperationCanceledError(Exception):
+    """Stands in for System.OperationCanceledException."""
+    pass
+
+
+_CS_WHITESPACE = set(
+    "\t\n\v\f\r \u0085\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def IsWhiteSpace(c):
+    """C# char.IsWhiteSpace: the exact Unicode whitespace set."""
+    return c in _CS_WHITESPACE
+
+
+def ToLowerInvariant(c):
+    """C# char.ToLowerInvariant: a single char, so multi-char mappings keep
+    the original char."""
+    low = c.lower()
+    return low if len(low) == 1 else c
+
+
+def ToUpperInvariant(c):
+    """C# char.ToUpperInvariant (see ToLowerInvariant)."""
+    up = c.upper()
+    return up if len(up) == 1 else c
+
+
+def EqualsOrdinalIgnoreCase(a, b):
+    """C# MemoryExtensions.Equals with StringComparison.OrdinalIgnoreCase:
+    per-char uppercasing, not locale-aware case folding."""
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if ToUpperInvariant(a[i]) != ToUpperInvariant(b[i]):
+            return False
+    return True
+
+
+class ITextDocument(ABC):
+    """C#: public interface ITextDocument"""
+
+    @property
+    @abstractmethod
+    def Length(self):
+        raise NotImplementedError
+
+    @abstractmethod
+    def GetText(self, start, length):
+        raise NotImplementedError
+
+    @abstractmethod
+    def __getitem__(self, index):
+        """C#: char this[int index] indexer."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def GetLineEnd(self, offset):
+        raise NotImplementedError
+
+    @abstractmethod
+    def GetLineEnding(self, offset):
+        raise NotImplementedError
+
+
+class KeywordTrieNode:
+    """Trie of lowercased literal prefixes for keyword dispatch;
+    leaves carry the alternative indices whose required prefix ends there."""
+
+    def __init__(self):
+        self.Children = {}
+        self.Alternatives = []
+        # Alternatives that must always be attempted (no literal start,
+        # regex-led, or nullable), as a bit mask (C# ulong).
+        self.AlwaysMask = 0
+        # Any literal starts with whitespace: the post-whitespace probe
+        # is then unsafe (the token could start inside the run).
+        self.HasWhitespaceLiteral = False
+
+    @staticmethod
+    def Build(literals, alwaysMask, hasWhitespaceLiteral):
+        root = KeywordTrieNode()
+        root.AlwaysMask = alwaysMask
+        root.HasWhitespaceLiteral = hasWhitespaceLiteral
+        for kv in literals:
+            if not kv.Key:
+                continue
+            node = root
+            for ch in kv.Key:
+                code = ord(ToLowerInvariant(ch))
+                child = node.Children.get(code)
+                if child is None:
+                    child = KeywordTrieNode()
+                    node.Children[code] = child
+                node = child
+            if kv.Value not in node.Alternatives:
+                node.Alternatives.append(kv.Value)
+        return root
+
+
+class ParserExtensions:
+    """C#: public static class ParserExtensions
+
+    The delegates CreateTerminalFunc and DfaMatcher are plain callables:
+      CreateTerminalFunc(structure, value, ruleId, width) -> GreenNode
+      DfaMatcher(text, offset, matchValue: Ref) -> bool
+    """
+
+    # Keyword dispatch: a bit mask of alternatives whose literal prefix
+    # extends the text at the offset. (1 << 64) - 1 means "attempt everything"
+    # (no trie, or nothing can be ruled out); it is C# ulong.MaxValue.
+    @staticmethod
+    def KeywordCandidates(root, text, offset, triviaCanMatch):
+        if root is None:
+            return (1 << 64) - 1
+        from_ = offset
+        if triviaCanMatch is not None and triviaCanMatch(text, offset):
+            # Trivia sits between the offset and the token: probe after the
+            # whitespace run, unless a whitespace-led literal exists or
+            # trivia could start there too.
+            if root.HasWhitespaceLiteral:
+                return (1 << 64) - 1
+            p = offset
+            while p < text.Length and IsWhiteSpace(text[p]):
+                p += 1
+            if p == offset or triviaCanMatch(text, p):
+                return (1 << 64) - 1
+            from_ = p
+        mask = root.AlwaysMask
+        node = root
+        i = from_
+        while i < text.Length and node is not None:
+            node = node.Children.get(ord(ToLowerInvariant(text[i])))
+            if node is not None:
+                for alt in node.Alternatives:
+                    if alt < 64:
+                        mask |= 1 << alt
+            i += 1
+        return mask
+
+    @staticmethod
+    def MatchLiteral(text, offset, literal, literalLength, ignoreCase=False):
+        if offset + literalLength > text.Length:
+            return False
+        segment = text.GetText(offset, literalLength)
+        if ignoreCase:
+            return EqualsOrdinalIgnoreCase(segment, literal)
+        return segment == literal
+
+    @staticmethod
+    def MatchCharacter(text, offset, literal, ignoreCase=False):
+        if offset >= text.Length:
+            return False
+        segment = text.GetText(offset, 1)
+        if ignoreCase:
+            return ToLowerInvariant(segment[0]) == ToLowerInvariant(literal)
+        return segment[0] == literal
+
+    @staticmethod
+    def MatchRegex(text, offset, regex, matchedValue):
+        matchedValue.value = ""
+        if offset >= text.Length:
+            return False
+        lineEndingLength = text.GetLineEnding(offset)
+        if lineEndingLength <= 0:
+            return False
+        lineText = text.GetText(offset, lineEndingLength)
+        if len(lineText) <= 0:
+            return False
+        slice = lineText
+        match = regex.search(slice)
+        if match is not None and match.start() == 0:
+            matchedValue.value = match.group(0)
+            return True
+        return False
+
+    @staticmethod
+    def MatchAndAddCharacter(
+            text,
+            parser,
+            createTerminal,
+            ruleId,
+            uniqueId,
+            lit,
+            esc,
+            ignoreCase,
+            currentOffset,
+            hasCommitted,
+            localMaxOffset,
+            results,
+            lastStructuralResultsCount,
+            panicked,
+            isRoot,
+            ctx,
+            expectedMsg,
+            failRes):
+        failRes.value = None
+        if panicked.value:
+            return True
+
+        localMaxOffset.value = max(localMaxOffset.value, currentOffset.value + 1)
+        if ParserExtensions.MatchCharacter(text, currentOffset.value, lit, ignoreCase):
+            matchedText = text.GetText(currentOffset.value, 1) if ignoreCase else esc
+            results.append(createTerminal(NodeStructure.Literal, matchedText, ruleId, 1))
+            currentOffset.value += 1
+            hasCommitted.value = True
+            return True
+        return ParserExtensions.TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value or isRoot, ctx, failRes)
+
+    @staticmethod
+    def MatchAndAddLiteral(
+            text,
+            parser,
+            createTerminal,
+            ruleId,
+            uniqueId,
+            lit,
+            litLen,
+            ignoreCase,
+            currentOffset,
+            hasCommitted,
+            localMaxOffset,
+            results,
+            lastStructuralResultsCount,
+            panicked,
+            isRoot,
+            ctx,
+            expectedMsg,
+            failRes):
+        failRes.value = None
+        if panicked.value:
+            return True
+
+        localMaxOffset.value = max(localMaxOffset.value, currentOffset.value + litLen)
+        if ParserExtensions.MatchLiteral(text, currentOffset.value, lit, litLen, ignoreCase):
+            matchedText = text.GetText(currentOffset.value, litLen) if ignoreCase else lit
+            results.append(createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen))
+            currentOffset.value += litLen
+            hasCommitted.value = True
+            return True
+        return ParserExtensions.TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value or isRoot, ctx, failRes)
+
+    @staticmethod
+    def MatchAndAddDfa(
+            text,
+            parser,
+            createTerminal,
+            ruleId,
+            uniqueId,
+            dfaId,
+            structure,
+            matcher,
+            currentOffset,
+            hasCommitted,
+            localMaxOffset,
+            results,
+            lastStructuralResultsCount,
+            panicked,
+            isRoot,
+            ctx,
+            expectedMsg,
+            failRes):
+        failRes.value = None
+        if panicked.value:
+            return True
+
+        cacheKey = (currentOffset.value << 32) | dfaId
+        useDfaCache = ctx.Options.EnableDfaCache
+        mval = None
+        if useDfaCache and cacheKey in ctx.DfaCache:
+            mval = ctx.DfaCache[cacheKey]  # cached
+        else:
+            matchedValue = Ref()
+            if matcher(text, currentOffset.value, matchedValue):
+                mval = matchedValue.value
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = mval
+            else:
+                mval = None
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = None
+
+        if mval is not None:
+            length = len(mval)
+            results.append(createTerminal(structure, mval, ruleId, length))
+            currentOffset.value += length
+            hasCommitted.value = True
+            localMaxOffset.value = max(localMaxOffset.value, currentOffset.value)
+            return True
+        return ParserExtensions.TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value or isRoot, ctx, failRes)
+
+    @staticmethod
+    def MatchAndAddDfaStrict(
+            text,
+            parser,
+            createTerminal,
+            ruleId,
+            uniqueId,
+            dfaId,
+            matcher,
+            targetLiteral,
+            ignoreCase,
+            currentOffset,
+            hasCommitted,
+            localMaxOffset,
+            results,
+            lastStructuralResultsCount,
+            panicked,
+            isRoot,
+            ctx,
+            expectedMsg,
+            failRes):
+        failRes.value = None
+        if panicked.value:
+            return True
+
+        cacheKey = (currentOffset.value << 32) | dfaId
+        useDfaCache = ctx.Options.EnableDfaCache
+        mval = None
+        if useDfaCache and cacheKey in ctx.DfaCache:
+            mval = ctx.DfaCache[cacheKey]  # cached
+        else:
+            matchedValue = Ref()
+            if matcher(text, currentOffset.value, matchedValue):
+                mval = matchedValue.value
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = mval
+            else:
+                mval = None
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = None
+
+        if mval is not None:
+            if EqualsString(mval, targetLiteral, ignoreCase):
+                length = len(mval)
+                results.append(createTerminal(NodeStructure.Literal, mval, ruleId, length))
+                currentOffset.value += length
+                hasCommitted.value = True
+                localMaxOffset.value = max(localMaxOffset.value, currentOffset.value)
+                return True
+        return ParserExtensions.TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, expectedMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value or isRoot, ctx, failRes)
+
+    @staticmethod
+    def ParseAndAddElement(
+            text,
+            parser,
+            createTerminal,
+            ruleId,
+            uniqueId,
+            parseFunc,
+            memo,
+            currentOffset,
+            hasCommitted,
+            localMaxOffset,
+            results,
+            lastStructuralResultsCount,
+            panicked,
+            isRoot,
+            ctx,
+            expectedMsg,
+            failRes):
+        failRes.value = None
+        if panicked.value:
+            return True
+
+        res = parseFunc(text, currentOffset.value, memo, ctx)
+        localMaxOffset.value = max(localMaxOffset.value, res.DependencyLimit)
+        if res.Success:
+            if res.Node is not None and (res.Node.Width > 0 or res.Node.Structure == NodeStructure.Eof):
+                results.append(res.Node)
+            currentOffset.value = res.NewOffset
+            hasCommitted.value = True
+            return True
+        recoverMsg = res.Error if res.Error is not None else expectedMsg
+        return ParserExtensions.TryRecover(text, parser, createTerminal, currentOffset.value, ruleId, uniqueId, recoverMsg, localMaxOffset, results, lastStructuralResultsCount, currentOffset, panicked, hasCommitted.value or isRoot, ctx, failRes)
+
+    @staticmethod
+    def SpeculativeMatchCharacter(
+            text,
+            createTerminal,
+            ruleId,
+            lit,
+            esc,
+            ignoreCase,
+            currentOffset,
+            localMaxOffset,
+            ctx,
+            parsedNode,
+            newOffset):
+        localMaxOffset.value = max(localMaxOffset.value, currentOffset + 1)
+        if ParserExtensions.MatchCharacter(text, currentOffset, lit, ignoreCase):
+            matchedText = text.GetText(currentOffset, 1) if ignoreCase else esc
+            parsedNode.value = createTerminal(NodeStructure.Literal, matchedText, ruleId, 1)
+            newOffset.value = currentOffset + 1
+            return True
+        parsedNode.value = None
+        newOffset.value = currentOffset
+        return False
+
+    @staticmethod
+    def SpeculativeMatchLiteral(
+            text,
+            createTerminal,
+            ruleId,
+            lit,
+            litLen,
+            ignoreCase,
+            currentOffset,
+            localMaxOffset,
+            ctx,
+            parsedNode,
+            newOffset):
+        localMaxOffset.value = max(localMaxOffset.value, currentOffset + litLen)
+        if ParserExtensions.MatchLiteral(text, currentOffset, lit, litLen, ignoreCase):
+            matchedText = text.GetText(currentOffset, litLen) if ignoreCase else lit
+            parsedNode.value = createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen)
+            newOffset.value = currentOffset + litLen
+            return True
+        parsedNode.value = None
+        newOffset.value = currentOffset
+        return False
+
+    @staticmethod
+    def SpeculativeMatchDfa(
+            text,
+            createTerminal,
+            ruleId,
+            dfaId,
+            matcher,
+            currentOffset,
+            localMaxOffset,
+            ctx,
+            parsedNode,
+            newOffset):
+        cacheKey = (currentOffset << 32) | dfaId
+        useDfaCache = ctx.Options.EnableDfaCache
+        mval = None
+        if useDfaCache and cacheKey in ctx.DfaCache:
+            mval = ctx.DfaCache[cacheKey]  # cached
+        else:
+            matchedValue = Ref()
+            if matcher(text, currentOffset, matchedValue):
+                mval = matchedValue.value
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = mval
+            else:
+                mval = None
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = None
+
+        if mval is not None:
+            length = len(mval)
+            parsedNode.value = createTerminal(NodeStructure.Token, mval, ruleId, length)
+            newOffset.value = currentOffset + length
+            localMaxOffset.value = max(localMaxOffset.value, newOffset.value)
+            return True
+        parsedNode.value = None
+        newOffset.value = currentOffset
+        localMaxOffset.value = max(localMaxOffset.value, currentOffset + 1)
+        return False
+
+    @staticmethod
+    def SpeculativeMatchDfaStrict(
+            text,
+            createTerminal,
+            ruleId,
+            dfaId,
+            matcher,
+            targetLiteral,
+            ignoreCase,
+            currentOffset,
+            localMaxOffset,
+            ctx,
+            parsedNode,
+            newOffset):
+        cacheKey = (currentOffset << 32) | dfaId
+        useDfaCache = ctx.Options.EnableDfaCache
+        mval = None
+        if useDfaCache and cacheKey in ctx.DfaCache:
+            mval = ctx.DfaCache[cacheKey]  # cached
+        else:
+            matchedValue = Ref()
+            if matcher(text, currentOffset, matchedValue):
+                mval = matchedValue.value
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = mval
+            else:
+                mval = None
+                if useDfaCache:
+                    ctx.DfaCache[cacheKey] = None
+
+        if mval is not None:
+            if EqualsString(mval, targetLiteral, ignoreCase):
+                length = len(mval)
+                parsedNode.value = createTerminal(NodeStructure.Literal, mval, ruleId, length)
+                newOffset.value = currentOffset + length
+                localMaxOffset.value = max(localMaxOffset.value, newOffset.value)
+                return True
+        parsedNode.value = None
+        newOffset.value = currentOffset
+        localMaxOffset.value = max(localMaxOffset.value, currentOffset + 1)
+        return False
+
+    @staticmethod
+    def SpeculativeParseElement(
+            text,
+            createTerminal,
+            ruleId,
+            parseFunc,
+            memo,
+            currentOffset,
+            localMaxOffset,
+            ctx,
+            parsedNode,
+            newOffset):
+        res = parseFunc(text, currentOffset, memo, ctx)
+        localMaxOffset.value = max(localMaxOffset.value, res.DependencyLimit)
+        if res.Success:
+            parsedNode.value = res.Node
+            newOffset.value = res.NewOffset
+            return True
+        parsedNode.value = None
+        newOffset.value = currentOffset
+        return False
+
+    @staticmethod
+    def TryRecover(
+            text,
+            parser,
+            createTerminal,
+            failStartOffset,
+            ruleId,
+            uniqueId,
+            errorMsg,
+            localMaxOffset,
+            results,
+            truncateResultsCount,
+            currentOffsetRef,
+            panicked,
+            hasCommitted,
+            ctx,
+            failResult):
+        failResult.value = None
+        if ctx is not None and (ctx.IsRecoveringSkip or not ctx.Options.EnableRecovery):
+            failResult.value = ParseResult(
+                Success=False,
+                Error=errorMsg,
+                NewOffset=failStartOffset,
+                DependencyLimit=localMaxOffset.value,
+                RuleId=ruleId)
+            return False
+
+        shouldRecover = hasCommitted or (ctx is not None and ctx.ForceRecover)
+
+        recoveredOffset = -1
+        recoveredRuleId = -1
+        # Sibling arrays never contain the rule itself, so no dedupe is needed
+        # for the initial fill; later stack-derived additions do overlap.
+        sibs = parser.RuleNextSiblings.get(uniqueId)
+        candidateUniqueIds = [uniqueId]
+        if sibs is not None:
+            for sibId in sibs:
+                candidateUniqueIds.append(sibId)
+        if shouldRecover and ctx is not None and ctx.ActiveRuleStack is not None:
+            for sIdx in range(len(ctx.ActiveRuleStack) - 1, -1, -1):
+                parentId = ctx.ActiveRuleStack[sIdx]
+                if parentId in parser.RuleIsLoop and parentId not in candidateUniqueIds:
+                    candidateUniqueIds.append(parentId)
+                parentSibs = parser.RuleNextSiblings.get(parentId)
+                if parentSibs is not None:
+                    for sibId in parentSibs:
+                        if sibId not in candidateUniqueIds:
+                            candidateUniqueIds.append(sibId)
+
+        # Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+        candidateRuleIds = []
+        for uid in candidateUniqueIds:
+            candidateRuleIds.append(parser.RuleIdMapping.get(uid, uid))
+
+        if shouldRecover and len(candidateRuleIds) > 0:
+            recoveryMemo = SpatialCSTIndex()
+            candidateCtx = ParserContext()
+            if ctx is not None:
+                candidateCtx.Options = ctx.Options
+                candidateCtx.CancellationToken = ctx.CancellationToken
+            if ctx is not None and ctx.ActiveRuleStack is not None:
+                candidateCtx.ActiveRuleStack = list(ctx.ActiveRuleStack)
+            candidateCtx.IsRecoveringSkip = True
+
+            maxScanDep = failStartOffset
+            for i in range(failStartOffset, text.Length + 1):
+                for candId in candidateRuleIds:
+                    res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx)
+                    if res is not None and res.DependencyLimit > maxScanDep:
+                        maxScanDep = res.DependencyLimit
+                    if res is not None and res.Success and res.Error is None and (res.NewOffset > i or i == text.Length):
+                        recoveredOffset = i
+                        recoveredRuleId = candId
+                        break
+                if recoveredOffset != -1:
+                    break
+            localMaxOffset.value = max(localMaxOffset.value, maxScanDep if recoveredOffset != -1 else text.Length)
+
+        if recoveredOffset != -1:
+            length = recoveredOffset - failStartOffset
+
+            # Refine only from the failed rule and its statically known next siblings.
+            # Accumulated expected-path state depends on exploration history, which
+            # would make the message differ between parses of the same text.
+            msgSibs = parser.RuleNextSiblings.get(uniqueId)
+            msgRuleIds = [uniqueId]
+            if msgSibs is not None:
+                msgRuleIds.extend(msgSibs)
+            msgDescriptions = []
+            for uid in msgRuleIds:
+                templates = parser.RuleExpectations.get(uid)
+                if templates is not None:
+                    for t in templates:
+                        if t.Description and t.Description not in msgDescriptions:
+                            msgDescriptions.append(t.Description)
+
+            elementName = "parser"
+            ownTemplates = parser.RuleExpectations.get(uniqueId)
+            if ownTemplates is not None and len(ownTemplates) > 0 and ownTemplates[0].ElementName:
+                elementName = ownTemplates[0].ElementName
+
+            if recoveredOffset > failStartOffset:
+                unexpected = text.GetText(failStartOffset, length).strip()
+                messageDependencyEnd = recoveredOffset
+            else:
+                # Look ahead only as far as the next token instead of materializing
+                # the whole remaining document.
+                scan = failStartOffset
+                while scan < text.Length and IsWhiteSpace(text[scan]):
+                    scan += 1
+                tokenStart = scan
+                while scan < text.Length and not IsWhiteSpace(text[scan]):
+                    scan += 1
+                unexpected = text.GetText(tokenStart, scan - tokenStart) if scan > tokenStart else "EOF"
+                messageDependencyEnd = scan
+            # The message embeds this text, so the cached result must declare the
+            # dependency: an edit inside the quoted snippet would otherwise leave a
+            # stale message in a memoized error.
+            localMaxOffset.value = max(localMaxOffset.value, messageDependencyEnd)
+
+            refinedErrorMsg = errorMsg
+            if len(msgDescriptions) > 1:
+                refinedErrorMsg = f"Expected one of: {', '.join(msgDescriptions)}, got '{unexpected}'"
+            elif len(msgDescriptions) == 1:
+                expectedDesc = msgDescriptions[0]
+                prefix = "" if expectedDesc.lower().startswith("expected") else "Expected "
+                refinedErrorMsg = f"{prefix}{expectedDesc}, got '{unexpected}'"
+
+            # No absolute offsets in the node text: shared nodes are shifted on later
+            # edits but their embedded message cannot be, so offsets would go stale.
+            # The error node's position/width and the ParseError fields encode them.
+            msg = f"Syntax Error in {elementName}: {refinedErrorMsg}"
+            if ctx is not None:
+                # Payload only: build it lazily so failed recovery scans pay nothing.
+                expectedRules = None
+                if ctx.Options.PopulateExpectedRules:
+                    expectedRules = []
+                    expectedSeen = []
+                    for uid in candidateUniqueIds:
+                        templates = parser.RuleExpectations.get(uid)
+                        if templates is not None:
+                            for t in templates:
+                                key = f"{t.RuleId}|{t.Description}|{t.ElementName}"
+                                if key not in expectedSeen:
+                                    expectedSeen.append(key)
+                                    expectedRules.append(ExpectedRule(RuleId=t.RuleId, Description=t.Description, ElementName=t.ElementName))
+                ctx.RecoveredErrors.append(ParseError(Message=msg, Offset=failStartOffset, RecoveredOffset=recoveredOffset, ExpectedRules=expectedRules))
+            errNode = createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset)
+            results.append(errNode)
+
+            if recoveredRuleId == ruleId:
+                res = parser.ParseRule(ruleId, text, recoveredOffset, SpatialCSTIndex(), ctx)
+                if res is not None and res.Node is not None:
+                    results.append(res.Node)
+                currentOffsetRef.value = res.NewOffset if res is not None else recoveredOffset
+                panicked.value = False
+                return True
+
+            currentOffsetRef.value = recoveredOffset
+            # Continue with the remaining rules of the element at the recovered
+            # offset instead of skipping them. The rule sequence is finite, so
+            # this always terminates.
+            panicked.value = False
+            return True
+
+        failResult.value = ParseResult(
+            Success=False,
+            Error=errorMsg,
+            NewOffset=failStartOffset,
+            DependencyLimit=localMaxOffset.value,
+            RuleId=ruleId)
+        return False
+
+def EqualsString(a, b, ignoreCase):
+    """C# string.Equals(a, b, ignoreCase ? OrdinalIgnoreCase : Ordinal), used
+    by the strict DFA matchers."""
+    if not ignoreCase:
+        return a == b
+    return EqualsOrdinalIgnoreCase(a, b)
+
+
+class StringTextDocument(ITextDocument):
+    """The ITextDocument over a string (ReadOnlyMemory<char> is a str)."""
+
+    def __init__(self, text):
+        # C# stores text ?? string.Empty; Python strings are never null.
+        self._text = text if text is not None else ""
+
+    @property
+    def Length(self):
+        return len(self._text)
+
+    @staticmethod
+    def FindDiff(oldText, newText):
+        """C# has two overloads, FindDiff(ITextDocument, ITextDocument) and
+        FindDiff(ReadOnlyMemory<char>, ReadOnlyMemory<char>); Python has no
+        overloads, so one method accepts documents or plain strings."""
+        oldStr = oldText._text if isinstance(oldText, StringTextDocument) else oldText.GetText(0, oldText.Length)
+        newStr = newText._text if isinstance(newText, StringTextDocument) else newText.GetText(0, newText.Length)
+        prefix = 0
+        while prefix < len(oldStr) and prefix < len(newStr) and oldStr[prefix] == newStr[prefix]:
+            prefix += 1
+        oldLen = len(oldStr) - prefix
+        newLen = len(newStr) - prefix
+        suffix = 0
+        while suffix < oldLen and suffix < newLen and oldStr[len(oldStr) - 1 - suffix] == newStr[len(newStr) - 1 - suffix]:
+            suffix += 1
+        removedLength = oldLen - suffix
+        insertedLength = newLen - suffix
+        return (prefix, removedLength, insertedLength)
+
+    def GetText(self, start, length):
+        return self._text[start:start + length]
+
+    def __getitem__(self, index):
+        return self._text[index]
+
+    def GetLineEnd(self, offset):
+        if offset < 0:
+            return 0
+        if offset >= len(self._text):
+            return len(self._text)
+        for i in range(offset, len(self._text)):
+            c = self._text[i]
+            if c == '\r' or c == '\n':
+                return i
+        return len(self._text)
+
+    def GetLineEnding(self, offset):
+        if offset < 0 or offset >= len(self._text):
+            return 0
+        end = self.GetLineEnd(offset)
+        return end - offset
+
+    def __str__(self):
+        """C#: public override string ToString() => _text;"""
+        return self._text
+
+
+class ExpectedRule:
+    """One expected-rule entry: both the static table data and the
+    per-error payload. (C#: readonly struct; a Python object keeps table
+    entries and payload entries allocation-cheap enough.)"""
+
+    def __init__(self, RuleId=0, Description=None, ElementName=None):
+        self.RuleId = RuleId
+        self.Description = Description
+        self.ElementName = ElementName
+
+
+class ParseError:
+    def __init__(self, Message=None, Offset=0, RecoveredOffset=None, ExpectedRules=None):
+        self.Message = Message
+        self.Offset = Offset
+        # C# int? RecoveredOffset: None is null.
+        self.RecoveredOffset = RecoveredOffset
+        self.ExpectedRules = ExpectedRules
+
+
+class ParseResult:
+    def __init__(self, Success=False, Node=None, NewOffset=0, Error=None, RuleId=0, RecoveredErrors=None, DependencyLimit=0):
+        self.Success = Success
+        self.Node = Node
+        self.NewOffset = NewOffset
+        self.Error = Error
+        self.RuleId = RuleId
+        # None when the element parse produced no recovered errors: this is
+        # created for every element parse, so an eager empty list is pure garbage.
+        self.RecoveredErrors = RecoveredErrors
+        self.DependencyLimit = DependencyLimit
+        self._redNodeCache = None
+
+    @property
+    def Root(self):
+        if self._redNodeCache is not None:
+            return self._redNodeCache
+        if self.Node is None:
+            return None
+        self._redNodeCache = RedNode.CreateRedNode(self.Node, None, 0)
+        return self._redNodeCache
+
+
+class NodeStructure(IntEnum):
+    Literal = 0
+    Token = 1
+    Eof = 2
+    ErrorNode = 3
+    ZeroOrMore = 4
+    OneOrMore = 5
+    Node = 6
+
+
+class GreenNode(ABC):
+    _nextGreenNodeId = 0
+
+    def __init__(self, value, ruleId, width, structure):
+        GreenNode._nextGreenNodeId += 1
+        self.Id = GreenNode._nextGreenNodeId
+        self.Value = value  # str or list[GreenNode]
+        self.RuleId = ruleId
+        self.Width = width
+        self.Structure = structure
+
+    @property
+    @abstractmethod
+    def TypeObject(self):
+        raise NotImplementedError
+
+    @abstractmethod
+    def CreateWith(self, structure, value, width):
+        raise NotImplementedError
+
+    @abstractmethod
+    def CreateRedNode(self, parent, offset):
+        raise NotImplementedError
+
+    def ReplaceChild(self, oldChild, newChild):
+        if isinstance(self.Value, list):
+            newList = []
+            wDiff = 0
+            found = False
+            for child in self.Value:
+                if not found and child is oldChild:
+                    if newChild is not None:
+                        newList.append(newChild)
+                    wDiff = (newChild.Width if newChild is not None else 0) - (oldChild.Width if oldChild is not None else 0)
+                    found = True
+                else:
+                    newList.append(child)
+            if found:
+                return self.CreateWith(self.Structure, newList, self.Width + wDiff)
+        return self
+
+    def ReplaceChildAt(self, index, newChild):
+        if isinstance(self.Value, list):
+            if index < 0 or index >= len(self.Value):
+                return self
+            newList = list(self.Value)
+            oldChild = newList[index]
+            newList[index] = newChild
+            wDiff = (newChild.Width if newChild is not None else 0) - (oldChild.Width if oldChild is not None else 0)
+            return self.CreateWith(self.Structure, newList, self.Width + wDiff)
+        return self
+
+    def EnsureTerminal(self):
+        if isinstance(self.Value, str):
+            return self.Value
+        raise InvalidOperationError("This operation is only valid on a terminal token.")
+
+    def AsText(self):
+        return self.EnsureTerminal()
+
+    def AsLiteral(self):
+        return self.EnsureTerminal()
+
+    def AsInteger(self):
+        return int(self.EnsureTerminal())
+
+    def AsFloat(self):
+        return float(self.EnsureTerminal())
+
+    def AsByte(self):
+        return ParseInteger(self.EnsureTerminal(), 8, False)
+
+    def AsSByte(self):
+        return ParseInteger(self.EnsureTerminal(), 8, True)
+
+    def AsInt16(self):
+        return ParseInteger(self.EnsureTerminal(), 16, True)
+
+    def AsUInt16(self):
+        return ParseInteger(self.EnsureTerminal(), 16, False)
+
+    def AsInt32(self):
+        return ParseInteger(self.EnsureTerminal(), 32, True)
+
+    def AsUInt32(self):
+        return ParseInteger(self.EnsureTerminal(), 32, False)
+
+    def AsInt64(self):
+        return ParseInteger(self.EnsureTerminal(), 64, True)
+
+    def AsUInt64(self):
+        return ParseInteger(self.EnsureTerminal(), 64, False)
+
+    def AsSingle(self):
+        return float(self.EnsureTerminal())
+
+    def AsDouble(self):
+        return float(self.EnsureTerminal())
+
+    def AsBoolean(self):
+        s = self.EnsureTerminal().strip().lower()
+        if s == 'true':
+            return True
+        if s == 'false':
+            return False
+        raise ValueError(f"String '{self.EnsureTerminal()}' was not recognized as a valid Boolean.")
+
+
+class InvalidOperationError(Exception):
+    """Stands in for System.InvalidOperationException."""
+    pass
+
+
+def ParseInteger(text, bits, signed):
+    """The bounds-checked integer parses behind GreenNode.As*; C# uses the
+    BCL Parse methods, whose overflow behavior is preserved here."""
+    value = int(text)
+    lo = -(1 << (bits - 1)) if signed else 0
+    hi = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
+    if value < lo or value > hi:
+        raise OverflowError(f"Value was either too large or too small for the target integer type: {text}")
+    return value
+
+
+class GreenNodeGeneric(GreenNode):
+    """C#: public abstract class GreenNode<TNodeType> : GreenNode
+    (Python generics are runtime-erased, so TNodeType is only documented)."""
+
+    def __init__(self, value, ruleId, width, nodeType, structure):
+        super().__init__(value, ruleId, width, structure)
+        self.Type = nodeType
+
+    @property
+    def TypeObject(self):
+        return self.Type
+
+
+class GreenNodeKey:
+    """C#: public struct GreenNodeKey<TNodeType> : IEquatable<...>
+    Equality and hashing are kept; __eq__/__hash__ make it usable as a dict
+    key like the C# struct is."""
+
+    def __init__(self, nodeType, structure, width, value):
+        self.Type = nodeType
+        self.Structure = structure
+        self.Width = width
+        self.Value = value
+
+    def Equals(self, other):
+        if self.Type != other.Type or self.Structure != other.Structure or self.Width != other.Width:
+            return False
+        if self.Value is None and other.Value is None:
+            return True
+        if self.Value is None or other.Value is None:
+            return False
+        if isinstance(self.Value, str) and isinstance(other.Value, str):
+            return self.Value == other.Value
+        if isinstance(self.Value, list) and isinstance(other.Value, list):
+            l1 = self.Value
+            l2 = other.Value
+            if len(l1) != len(l2):
+                return False
+            for i in range(len(l1)):
+                e1 = l1[i]
+                e2 = l2[i]
+                if e1 is None and e2 is None:
+                    continue
+                if e1 is None or e2 is None or e1.Id != e2.Id:
+                    return False
+            return True
+        return self.Value == other.Value
+
+    def __eq__(self, obj):
+        """C#: public override bool Equals(object obj)."""
+        return isinstance(obj, GreenNodeKey) and self.Equals(obj)
+
+    def GetHashCode(self):
+        h = 17
+        h = h * 23 + hash(self.Type)
+        h = h * 23 + int(self.Structure)
+        h = h * 23 + self.Width
+        if isinstance(self.Value, str):
+            # Python's string hash differs from .NET's; only bucket layout is
+            # affected, never equality semantics.
+            h = h * 23 + hash(self.Value)
+        elif isinstance(self.Value, list):
+            for child in self.Value:
+                h = h * 23 + (child.Id if child is not None else 0)
+        elif self.Value is not None:
+            h = h * 23 + hash(self.Value)
+        return h
+
+    def __hash__(self):
+        return self.GetHashCode()
+
+
+class CSTNode:
+    def __init__(self, RuleId=0, Start=0, End=0, DependencyLimit=0, Result=None):
+        self.RuleId = RuleId
+        self.Start = Start
+        self.End = End
+        self.DependencyLimit = DependencyLimit
+        self.Result = Result
+
+
+class SpatialCSTIndex:
+    def __init__(self):
+        self.NodesByOffset = {}
+        self.TotalNodes = 0
+        self.LastDiscardedNodes = []
+
+    def Has(self, ruleId, offset):
+        ruleMap = self.NodesByOffset.get(offset)
+        if ruleMap is not None:
+            return ruleId in ruleMap
+        return False
+
+    def Get(self, ruleId, offset):
+        ruleMap = self.NodesByOffset.get(offset)
+        if ruleMap is not None:
+            node = ruleMap.get(ruleId)
+            if node is not None:
+                return node.Result
+        return None
+
+    def TryGet(self, ruleId, offset, cached):
+        ruleMap = self.NodesByOffset.get(offset)
+        if ruleMap is not None:
+            node = ruleMap.get(ruleId)
+            if node is not None:
+                cached.value = node.Result
+                return True
+        cached.value = None
+        return False
+
+    def Set(self, ruleId, offset, result):
+        dependencyLimit = result.DependencyLimit
+        node = CSTNode(
+            RuleId=ruleId,
+            Start=offset,
+            End=result.NewOffset,
+            DependencyLimit=dependencyLimit,
+            Result=result)
+        ruleMap = self.NodesByOffset.get(offset)
+        if ruleMap is None:
+            ruleMap = {}
+            self.NodesByOffset[offset] = ruleMap
+        if ruleId not in ruleMap:
+            self.TotalNodes += 1
+        ruleMap[ruleId] = node
+
+    def Clear(self):
+        self.NodesByOffset.clear()
+        self.TotalNodes = 0
+        self.LastDiscardedNodes.clear()
+
+    def EvictTainted(self):
+        nextNodesByOffset = {}
+        nextTotalNodes = 0
+        for key, ruleMap in self.NodesByOffset.items():
+            for ruleKey, node in ruleMap.items():
+                res = node.Result
+                if res is None or not res.Success or res.Error is not None or (res.RecoveredErrors is not None and len(res.RecoveredErrors) > 0):
+                    continue
+                rMap = nextNodesByOffset.get(key)
+                if rMap is None:
+                    rMap = {}
+                    nextNodesByOffset[key] = rMap
+                rMap[ruleKey] = node
+                nextTotalNodes += 1
+        self.NodesByOffset = nextNodesByOffset
+        self.TotalNodes = nextTotalNodes
+
+    def ApplyEdit(self, editOffset, removedLength, delta):
+        # Pre-sized like the source index: without capacities the dictionaries
+        # rehash repeatedly per edit, which the sampled profile showed as a
+        # top cost (Array.Copy/Buffer.Memmove under ApplyEdit).
+        nextNodesByOffset = {}
+        nextTotalNodes = 0
+        discarded = []
+        for startOffset, ruleMap in self.NodesByOffset.items():
+            for ruleId, node in ruleMap.items():
+                dependencyLimit = node.DependencyLimit
+                # Case 1: Parse started before the edit point
+                if node.Start < editOffset:
+                    if dependencyLimit >= editOffset:
+                        discarded.append(node)
+                        continue  # Overlaps with edit, discard
+                    rMap = nextNodesByOffset.get(node.Start)
+                    if rMap is None:
+                        rMap = {}
+                        nextNodesByOffset[node.Start] = rMap
+                    rMap[ruleId] = node
+                    nextTotalNodes += 1
+                # Case 2: Parse started inside edited/deleted range
+                elif node.Start >= editOffset and node.Start < editOffset + removedLength:
+                    discarded.append(node)
+                    continue  # Discard completely
+                # Case 3: Parse started after the edited/deleted range
+                else:
+                    newStart = node.Start + delta
+                    newEnd = node.End + delta
+                    newDependencyLimit = node.DependencyLimit + delta
+                    shiftedResult = ParseResult(
+                        Success=node.Result.Success,
+                        NewOffset=node.Result.NewOffset + delta,
+                        DependencyLimit=newDependencyLimit,
+                        Error=node.Result.Error,
+                        RuleId=node.Result.RuleId,
+                        Node=node.Result.Node,  # Identity copy! O(1) shifting under Red-Green design!
+                        RecoveredErrors=[ParseError(Message=err.Message, Offset=err.Offset + delta) for err in node.Result.RecoveredErrors] if node.Result.RecoveredErrors is not None else [])
+                    shiftedNode = CSTNode(
+                        RuleId=ruleId,
+                        Start=newStart,
+                        End=newEnd,
+                        DependencyLimit=newDependencyLimit,
+                        Result=shiftedResult)
+                    rMap = nextNodesByOffset.get(newStart)
+                    if rMap is None:
+                        rMap = {}
+                        nextNodesByOffset[newStart] = rMap
+                    rMap[ruleId] = shiftedNode
+                    nextTotalNodes += 1
+        self.NodesByOffset = nextNodesByOffset
+        self.TotalNodes = nextTotalNodes
+        self.LastDiscardedNodes = discarded
+
+
+class TransactionalCSTIndex(SpatialCSTIndex):
+    """Write-buffering view over a SpatialCSTIndex: reads fall through
+    to the parent, writes stay local until Commit. Mirrors the TS
+    TransactionalMemo so a failed convergence candidate cannot poison the
+    memo shared with the fallback parse."""
+
+    def __init__(self, parent):
+        super().__init__()
+        self._parent = parent
+
+    def Has(self, ruleId, offset):
+        return super().Has(ruleId, offset) or self._parent.Has(ruleId, offset)
+
+    def Get(self, ruleId, offset):
+        cached = super().Get(ruleId, offset)
+        return cached if cached is not None else self._parent.Get(ruleId, offset)
+
+    def TryGet(self, ruleId, offset, cached):
+        if super().TryGet(ruleId, offset, cached):
+            return True
+        return self._parent.TryGet(ruleId, offset, cached)
+
+    def Commit(self):
+        for offset, ruleMap in self.NodesByOffset.items():
+            for ruleId, node in ruleMap.items():
+                self._parent.Set(ruleId, offset, node.Result)
+
+
+class PendingEdit:
+    """One queued edit kept by IncrementalParser: Offset is in sequence
+    coordinates (relative to the document after the preceding queued edits),
+    BaseStart/BaseEnd are the same span in the memo's coordinates."""
+
+    def __init__(self, offset, removedLength, insertedLength, baseStart):
+        self.Offset = offset
+        self.RemovedLength = removedLength
+        self.InsertedLength = insertedLength
+        self.BaseStart = baseStart
+        self.BaseEnd = baseStart + removedLength
+
+    @property
+    def Delta(self):
+        return self.InsertedLength - self.RemovedLength
+
+
+class MemoOffsetMap:
+    @staticmethod
+    def ToBase(pending, offset):
+        """Inverse-maps an offset through queued edits (newest first)."""
+        o = offset
+        for i in range(len(pending) - 1, -1, -1):
+            p = pending[i]
+            if o >= p.Offset + p.InsertedLength:
+                o -= p.Delta
+            elif o > p.Offset:
+                o = p.Offset  # inside inserted text: clamp
+        return o
+
+
+class TranslatedCSTIndex(SpatialCSTIndex):
+    """Memo view used while edits are queued instead of applied:
+    lookups translate current offsets back into the memo's coordinate space
+    and are rejected when the entry could have observed edited text. Writes
+    stay in this view and are discarded with it, so the shared memo is never
+    poisoned by a candidate parse. Mirrors the TS TranslatedMemo."""
+
+    def __init__(self, inner, pending):
+        super().__init__()
+        self._inner = inner
+        self._pending = pending
+
+    def IsInvalid(self, start, dependencyLimit):
+        for p in self._pending:
+            if start < p.BaseStart:
+                if dependencyLimit >= p.BaseStart:
+                    return True
+            elif start < p.BaseEnd:
+                return True
+        return False
+
+    def TryGet(self, ruleId, offset, cached):
+        if super().TryGet(ruleId, offset, cached):
+            return True
+
+        baseOffset = MemoOffsetMap.ToBase(self._pending, offset)
+        entryRef = Ref()
+        if not self._inner.TryGet(ruleId, baseOffset, entryRef):
+            cached.value = None
+            return False
+        entry = entryRef.value
+        if self.IsInvalid(baseOffset, entry.DependencyLimit):
+            cached.value = None
+            return False
+
+        shift = 0
+        for p in self._pending:
+            if p.BaseStart <= baseOffset:
+                shift += p.Delta
+        # The mapping is ambiguous at edit boundaries: only serve the entry
+        # if it actually starts here in the current document.
+        if baseOffset + shift != offset:
+            cached.value = None
+            return False
+        if shift == 0:
+            cached.value = entry
+            return True
+        cached.value = ParseResult(
+            Success=entry.Success,
+            Node=entry.Node,
+            NewOffset=entry.NewOffset + shift,
+            Error=entry.Error,
+            RuleId=entry.RuleId,
+            DependencyLimit=entry.DependencyLimit + shift,
+            RecoveredErrors=[ParseError(
+                Message=err.Message,
+                Offset=err.Offset + shift,
+                RecoveredOffset=(err.RecoveredOffset + shift) if err.RecoveredOffset is not None else None) for err in entry.RecoveredErrors] if entry.RecoveredErrors is not None else None)
+        return True
+
+
+class CancellationToken:
+    """Stands in for System.Threading.CancellationToken (a struct in C#):
+    None_ is CancellationToken.None, a token that is never cancelled."""
+
+    def __init__(self, isCancellationRequested=None):
+        self._isCancellationRequested = isCancellationRequested if isCancellationRequested is not None else (lambda: False)
+
+    @property
+    def IsCancellationRequested(self):
+        return self._isCancellationRequested()
+
+    def ThrowIfCancellationRequested(self):
+        if self.IsCancellationRequested:
+            raise OperationCanceledError()
+
+
+# Assigned after the class body: CancellationToken.None is a static readonly field.
+CancellationToken.None_ = CancellationToken()
+
+
+class IncrementalMode(IntEnum):
+    # 'None' is a Python keyword: the member keeps the C# name plus an
+    # underscore (None_ == IncrementalMode.None).
+    None_ = 0
+    PackratMemo = 1
+    Convergence = 2
+    Both = 3
+
+
+class ParserOptions:
+    def __init__(self):
+        # Shared default instance. Contexts and parsers point here
+        # unless a caller assigns their own; mutate a private copy instead of
+        # this instance to change one parse's behavior.
+        # Attempt to recover from syntax errors instead of failing the parse.
+        self.EnableRecovery = True
+        # Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).
+        self.PopulateExpectedRules = True
+        # Cache DFA matches by (offset, dfa) for the duration of a parse.
+        self.EnableDfaCache = True
+
+
+# Assigned after the class body: Default is a static readonly field.
+ParserOptions.Default = ParserOptions()
+
+# __PROFILER_START__
+# Stands in for System.Diagnostics.Stopwatch: perf_counter_ns ticks at 1 GHz.
+_StopwatchFrequency = 1_000_000_000
+
+
+def _GetTimestamp():
+    return time.perf_counter_ns()
+
+
+class ProfilerNode:
+    """Timing node for ParserContext.Profile: one per element parse call."""
+
+    def __init__(self):
+        self.Name = None
+        self.Offset = 0
+        self.StartTicks = 0
+        self.DurationTicks = 0
+        self.SelfTicks = 0
+        self.CacheHit = False
+        self.Children = []
+
+    @property
+    def DurationMs(self):
+        return self.DurationTicks * 1000.0 / _StopwatchFrequency
+
+    @property
+    def SelfMs(self):
+        return self.SelfTicks * 1000.0 / _StopwatchFrequency
+# __PROFILER_END__
+
+
+class ParserContext:
+    def __init__(self):
+        # Points at the shared defaults unless the owning
+        # IncrementalParser (or a direct caller) assigns its own.
+        self.Options = ParserOptions.Default
+        # __PROFILER_START__
+        # Collect per-element timing into ProfileRoot (see ProfilerNode).
+        self.Profile = False
+        self.ProfileRoot = None
+        self.ProfileStack = []
+        # __PROFILER_END__
+        self.ActiveRuleStack = []
+        self.MaxOffset = -1
+        self.RecoveredErrors = []
+        self.IsRecoveringSkip = False
+        # True once any ancestor rule committed: mirrors forceRecover in the TS
+        # engine so recovery can fire inside a child element too.
+        self.ForceRecover = False
+        self.DfaCache = {}
+        # Cooperative cancellation: the parse throws OperationCanceledError
+        # when this token is cancelled. Checked at every element entry (see
+        # CheckCancellation).
+        self.CancellationToken = CancellationToken.None_
+        # Offset where cancellation was last observed (diagnostics).
+        self.CancelledAtOffset = -1
+
+    # __PROFILER_START__
+    def BeginProfile(self, name, offset):
+        node = ProfilerNode()
+        node.Name = name
+        node.Offset = offset
+        node.StartTicks = _GetTimestamp()
+        if len(self.ProfileStack) > 0:
+            self.ProfileStack[len(self.ProfileStack) - 1].Children.append(node)
+        else:
+            self.ProfileRoot = node
+        self.ProfileStack.append(node)
+        return node
+
+    def EndProfile(self, node):
+        elapsed = _GetTimestamp() - node.StartTicks
+        node.DurationTicks = elapsed
+        childrenTicks = 0
+        for child in node.Children:
+            childrenTicks += child.DurationTicks
+        node.SelfTicks = max(0, elapsed - childrenTicks)
+        self.ProfileStack.pop()
+    # __PROFILER_END__
+
+    def CheckCancellation(self, offset):
+        # A default token returns false without touching any state.
+        if self.CancellationToken.IsCancellationRequested:
+            self.CancelledAtOffset = offset
+            self.CancellationToken.ThrowIfCancellationRequested()
+
+
+class TextEdit:
+    """One text change in sequence coordinates: each offset is relative
+    to the document as it was after the preceding edits of the same batch."""
+
+    def __init__(self, editOffset, removedLength, insertedLength):
+        self.EditOffset = editOffset
+        self.RemovedLength = removedLength
+        self.InsertedLength = insertedLength
+
+    @property
+    def Delta(self):
+        return self.InsertedLength - self.RemovedLength
+
+
+class IParserRunner(ABC):
+    @property
+    @abstractmethod
+    def RuleIdMapping(self):
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def RuleNextSiblings(self):
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def RuleIsLoop(self):
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def RuleExpectations(self):
+        raise NotImplementedError
+
+    @abstractmethod
+    def TryGetElementRuleId(self, typeObject, elementId):
+        """Maps a GreenNode type (the generated NodeType enum) to the
+        element id it was produced by. GreenNode.RuleId is not identity -
+        the node cache omits it - so candidate selection must use the type."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def Parse(self, text, offset, memo, ctx):
+        raise NotImplementedError
+
+    @abstractmethod
+    def ParseRule(self, ruleId, text, offset, memo, ctx):
+        raise NotImplementedError
+
+
+class IncrementalParser:
+    # C#: private const int MaxPendingMemoEdits = 8;
+    MaxPendingMemoEdits = 8
+
+    def __init__(self):
+        self._lastText = None
+        self._memo = SpatialCSTIndex()
+        self._lastResult = None
+        # Offset where the last parse stopped failing, or -1 after a clean parse.
+        self._failedParseEnd = -1
+        # Edits queued by ApplyEdit, consumed by the next Parse(parser). The
+        # text they lead to is kept separately so _lastText keeps describing
+        # the document _lastResult was produced from.
+        self._pendingEdits = []
+        self._pendingText = None
+        # Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+        # Compaction applies them all at once, amortizing the O(memo) rebuild.
+        self._pendingMemoEdits = []
+        # Memo strategy, mirroring the TS IncrementalMode.
+        self.Mode = IncrementalMode.Both
+        # Options assigned to every ParserContext this parser creates.
+        # Defaults to the shared instance; assign a private copy to customize.
+        self.Options = ParserOptions.Default
+        self.LastParseConverged = False
+        # Cooperative cancellation for in-flight parses. When
+        # cancelled, Parse throws OperationCanceledError and leaves the
+        # parser ready for the next parse (the memo keeps only valid entries).
+        self.CancellationToken = CancellationToken.None_
+
+    @property
+    def Memo(self):
+        return self._memo
+
+    @property
+    def LastText(self):
+        return self._lastText
+
+    def Clear(self):
+        self._lastText = None
+        self._memo.Clear()
+        self._lastResult = None
+        self._failedParseEnd = -1
+        self._pendingEdits.clear()
+        self._pendingText = None
+        self._pendingMemoEdits.clear()
+        self.LastParseConverged = False
+
+    def ApplyEdit(self, editOffset, removedLength, insertedLength, newText):
+        """Queue an edit. It is applied to the memo (and the document
+        advances) on the next Parse(parser) call, which runs the convergence
+        check for the whole queued batch. Do not mix with the Parse overloads
+        that take explicit edits."""
+        self._pendingEdits.append(TextEdit(editOffset, removedLength, insertedLength))
+        self._pendingText = newText
+
+    def ApplyEdits(self, edits, newText):
+        """Queue several edits at once; same pairing as ApplyEdit."""
+        self._pendingEdits.extend(edits)
+        self._pendingText = newText
+
+    def EnsureNoPendingEdits(self):
+        if len(self._pendingEdits) > 0:
+            raise InvalidOperationError(
+                "ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.")
+
+    def QueueMemoEdit(self, offset, removedLength, insertedLength):
+        """Records an edit in sequence coordinates without touching the memo."""
+        baseStart = MemoOffsetMap.ToBase(self._pendingMemoEdits, offset)
+        self._pendingMemoEdits.append(PendingEdit(offset, removedLength, insertedLength, baseStart))
+
+    def CompactPendingMemoEdits(self):
+        """Applies every queued edit to the memo in one pass (the O(memo) rebuild)."""
+        if len(self._pendingMemoEdits) == 0:
+            return
+        for p in self._pendingMemoEdits:
+            if p.RemovedLength > 0 or p.InsertedLength > 0:
+                # Sequence offsets: each ApplyEdit leaves the index in the
+                # coordinate space the next queued edit was expressed in.
+                # BaseStart is only for TranslatedCSTIndex's validity checks.
+                self._memo.ApplyEdit(p.Offset, p.RemovedLength, p.Delta)
+        self._pendingMemoEdits.clear()
+
+    def ResetMemo(self):
+        """Drops the memo (non-persistent modes); queued edits describe it, so they go too."""
+        self._memo.Clear()
+        self._pendingMemoEdits.clear()
+
+    def Parse(self, parser, newText):
+        """C#: Parse(parser, string newText)."""
+        self.EnsureNoPendingEdits()
+        newTextStr = StringTextDocument(newText)
+        if self._lastText is None:
+            return self.ParseWithEdit(parser, newTextStr, 0, 0, 0)
+        diff = StringTextDocument.FindDiff(self._lastText, newTextStr)
+        return self.ParseWithEdit(parser, newTextStr, diff[0], diff[1], diff[2])
+
+    def ParseWithEdit(self, parser, newText, editOffset, removedLength, insertedLength):
+        """C#: Parse(parser, ITextDocument, int, int, int)."""
+        return self.ParseEdits(parser, newText, [TextEdit(editOffset, removedLength, insertedLength)])
+
+    def ParseEdits(self, parser, newText, edits):
+        """Parse a batch of edits applied since the previous parse. Edit
+        offsets are in sequence coordinates: each is relative to the document
+        after the preceding edits."""
+        try:
+            return self.ParseCore(parser, newText, edits)
+        except OperationCanceledError:
+            # The parse stopped mid-way. The memo is already in the new
+            # text's coordinates (queued edits are committed on fallback),
+            # but the tree is incomplete: treat it as a failed parse of the
+            # new text. A failedParseEnd of the text length makes the next
+            # edit evict tainted entries, keeping only valid ones.
+            self._lastText = newText
+            self._lastResult = None
+            self._failedParseEnd = newText.Length
+            self.LastParseConverged = False
+            raise
+
+    def ParseCore(self, parser, newText, edits):
+        self.EnsureNoPendingEdits()
+        self.LastParseConverged = False
+
+        # Baseline: full parse without the persistent memo (the memo is left untouched).
+        if self.Mode == IncrementalMode.None_:
+            noneCtx = ParserContext()
+            noneCtx.Options = self.Options
+            noneCtx.CancellationToken = self.CancellationToken
+            noneRes = parser.Parse(newText, 0, SpatialCSTIndex(), noneCtx)
+            self._lastText = newText
+            self._lastResult = noneRes
+            return self._lastResult
+
+        if self._lastText is None:
+            context = ParserContext()
+            context.Options = self.Options
+            context.CancellationToken = self.CancellationToken
+            res = parser.Parse(newText, 0, self._memo, context)
+            self._lastText = newText
+            self._lastResult = res
+            if res is None or not res.Success or res.Error is not None or res.Node is None or res.NewOffset < newText.Length or (res.RecoveredErrors is not None and len(res.RecoveredErrors) > 0):
+                self._failedParseEnd = res.NewOffset if res is not None else 0
+            else:
+                self._failedParseEnd = -1
+            if self.Mode == IncrementalMode.Convergence:
+                self.ResetMemo()
+            return self._lastResult
+
+        # Capture completeness before the edits update the memo state.
+        lastParseComplete = (self._lastResult is not None and
+            self._lastResult.Success and
+            self._lastResult.Error is None and
+            (self._lastResult.RecoveredErrors is None or len(self._lastResult.RecoveredErrors) == 0) and
+            self._lastResult.NewOffset == self._lastText.Length)
+
+        # Span of the changed text in the previous text's coordinates. Edit
+        # offsets are relative to the document after the preceding edits, so
+        # each one maps back by subtracting their accumulated delta. Taking
+        # the raw min/max instead mixes coordinate spaces and overshoots the
+        # changed region, which made batched keystrokes miss the node they
+        # could re-parse.
+        editStart = 0
+        editEnd = 0
+        delta = 0
+        if edits is not None and len(edits) > 0:
+            prefixDelta = 0
+            editStart = 2**31 - 1  # int.MaxValue
+            editEnd = -1
+            for edit in edits:
+                oldOffset = edit.EditOffset - prefixDelta
+                editStart = min(editStart, oldOffset)
+                editEnd = max(editEnd, oldOffset + edit.RemovedLength)
+                prefixDelta += edit.Delta
+            delta = prefixDelta
+
+            # Record the edits instead of applying them: the whole-memo
+            # rebuild is deferred and amortized (see CompactPendingMemoEdits).
+            for edit in edits:
+                if edit.RemovedLength > 0 or edit.InsertedLength > 0:
+                    self.QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength)
+
+        # Applying queued edits to the whole memo is the expensive part, so
+        # it is deferred: once enough edits accumulate they are compacted
+        # in one pass.
+        if len(self._pendingMemoEdits) >= self.MaxPendingMemoEdits:
+            self.CompactPendingMemoEdits()
+
+        # Entries in the failed tail (or produced via recovery/failure) can under-report
+        # DependencyLimit or encode context-dependent truncation, and survive edits that
+        # do not overlap them. An edit at or before the failure point can repair that
+        # tail, so evict only tainted (error/recovered) memo entries while preserving valid
+        # prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+        if self._failedParseEnd >= 0 and editStart <= self._failedParseEnd:
+            self._memo.EvictTainted()
+
+        # --- CONVERGENCE CHECK START ---
+        performConvergenceCheck = self.Mode == IncrementalMode.Convergence or self.Mode == IncrementalMode.Both
+        # Only converge from a complete previous parse: a partial/error tree
+        # has no trustworthy suffix to keep.
+        # The previous tree is the source of truth for what can be re-parsed:
+        # FindTreeCandidate picks the deepest node containing the whole changed
+        # span. The memo's LastDiscardedNodes describe the same region, but
+        # only the last edit's discards survive ApplyEdit, so a batch of edits
+        # would lose the candidate entirely.
+        elementIdRef = Ref(-1)
+        candidateStartRef = Ref(0)
+        candidateEndRef = Ref(0)
+        if (performConvergenceCheck and self._lastResult is not None and self._lastResult.Node is not None and lastParseComplete and
+                self.FindTreeCandidate(parser, self._lastResult.Node, editStart, editEnd, elementIdRef, candidateStartRef, candidateEndRef)):
+            candidateElementId = elementIdRef.value
+            candidateStart = candidateStartRef.value
+            candidateEnd = candidateEndRef.value
+            candidateCtx = ParserContext()
+            candidateCtx.Options = self.Options
+            candidateCtx.CancellationToken = self.CancellationToken
+            # Reads fall through to the persistent memo while writes stay
+            # local: a failed candidate must not poison the fallback full
+            # parse below (context-dependent truncation, mixed coordinates),
+            # so the buffer is committed only once the patch is accepted.
+            # With queued memo edits the view also translates offsets; its
+            # writes are discarded with it (they are in current coordinates).
+            if len(self._pendingMemoEdits) > 0:
+                candidateMemo = TranslatedCSTIndex(self._memo, self._pendingMemoEdits)
+                commitCandidate = False
+            else:
+                candidateMemo = TransactionalCSTIndex(self._memo)
+                commitCandidate = True
+            result = parser.ParseRule(candidateElementId, newText, candidateStart, candidateMemo, candidateCtx)
+            # A zero-width result is rejected: it can shrink trivia to
+            # nothing without re-checking the token boundary it was
+            # attached to (removing the space in "ZWrite On" made
+            # "ZWriteOn" parse cleanly).
+            if (result is not None and result.Success and result.Error is None and (result.RecoveredErrors is None or len(result.RecoveredErrors) == 0) and result.NewOffset > candidateStart and
+                    result.NewOffset == candidateEnd + delta):
+                oldRoot = self._lastResult.Node
+                matchedRef = Ref(False)
+                widthDeltaRef = Ref(0)
+                replacedRoot = self.ReplaceInGreenTree(
+                    oldRoot,
+                    0,
+                    candidateStart,
+                    candidateEnd - candidateStart,
+                    result.Node.TypeObject if result.Node is not None else None,
+                    result.Node,
+                    matchedRef,
+                    widthDeltaRef
+                )
+                matched = matchedRef.value
+
+                if matched and replacedRoot is not None:
+                    if commitCandidate:
+                        candidateMemo.Commit()
+                    finalResult = ParseResult(
+                        Success=self._lastResult.Success,
+                        NewOffset=self._lastResult.NewOffset + delta,
+                        DependencyLimit=self._lastResult.DependencyLimit + delta,
+                        Error=self._lastResult.Error,
+                        RuleId=self._lastResult.RuleId,
+                        Node=replacedRoot,
+                        RecoveredErrors=[ParseError(Message=err.Message, Offset=err.Offset + delta) for err in self._lastResult.RecoveredErrors] if self._lastResult.RecoveredErrors is not None else [])
+                    self._lastText = newText
+                    self._lastResult = finalResult
+                    self._failedParseEnd = -1
+                    self.LastParseConverged = True
+                    if self.Mode == IncrementalMode.Convergence:
+                        self.ResetMemo()
+                    return finalResult
+        # --- CONVERGENCE CHECK END ---
+
+        # Run regular incremental parsing, the nodes didn't converge.
+        # The memo must be in current coordinates before a full parse writes into it.
+        self.CompactPendingMemoEdits()
+        ctx = ParserContext()
+        ctx.Options = self.Options
+        ctx.CancellationToken = self.CancellationToken
+        nextRes = parser.Parse(newText, 0, self._memo, ctx)
+        self._lastText = newText
+        self._lastResult = nextRes
+        # Remember where the parse stopped: an edit at or before this point
+        # drops the memo (see above), an edit after it keeps the prefix.
+        if nextRes is None or not nextRes.Success or nextRes.Error is not None or nextRes.Node is None or nextRes.NewOffset < newText.Length or (nextRes.RecoveredErrors is not None and len(nextRes.RecoveredErrors) > 0):
+            self._failedParseEnd = nextRes.NewOffset if nextRes is not None else 0
+        else:
+            self._failedParseEnd = -1
+        if self.Mode == IncrementalMode.Convergence:
+            self.ResetMemo()
+        return self._lastResult
+
+    def ParsePending(self, parser):
+        """Consumes edits queued with ApplyEdit through the convergence
+        path, or re-parses the current document when nothing is queued.
+        (C#: the parameterless Parse(parser) overload.)"""
+        if len(self._pendingEdits) > 0:
+            edits = self._pendingEdits
+            text = self._pendingText
+            self._pendingEdits = []
+            self._pendingText = None
+            return self.ParseEdits(parser, text, edits)
+        if self._lastText is None:
+            raise InvalidOperationError("No document has been parsed yet. Call Parse(parser, document) first.")
+        # A re-parse reads the memo from offset 0: it must be current.
+        self.CompactPendingMemoEdits()
+        ctx = ParserContext()
+        ctx.Options = self.Options
+        ctx.CancellationToken = self.CancellationToken
+        nextRes = parser.Parse(self._lastText, 0, self._memo, ctx)
+        self._lastResult = nextRes
+        return self._lastResult
+
+    def FindTreeCandidate(self, parser, root, editStart, editEnd, elementId, start, end):
+        """Deepest tree node that fully contains the changed span and maps
+        to an element. Mirrors the TS findTreeCandidate: walk down by the edit
+        start, then return the deepest non-zero-width ancestor containing the
+        whole span. GreenNode.RuleId is not identity (the node cache omits it),
+        so the element is resolved through the node type instead."""
+        elementId.value = -1
+        start.value = 0
+        end.value = 0
+        path = []
+        current = root
+        currentOffset = 0
+
+        while current is not None and editStart >= currentOffset and editStart <= currentOffset + current.Width:
+            path.append(KeyValuePair(current, currentOffset))
+            next = None
+            nextOffset = currentOffset
+            if isinstance(current.Value, list):
+                childOffset = currentOffset
+                for child in current.Value:
+                    if child is None:
+                        continue
+                    if editStart >= childOffset and editStart <= childOffset + child.Width:
+                        next = child
+                        nextOffset = childOffset
+                        break
+                    childOffset += child.Width
+            elif isinstance(current.Value, GreenNode):
+                next = current.Value
+            current = next
+            currentOffset = nextOffset
+
+        for i in range(len(path) - 1, -1, -1):
+            node = path[i].Key
+            nodeStart = path[i].Value
+            # Zero-width nodes are ambiguous replacement targets.
+            if node.Width <= 0:
+                continue
+            # The node must fully contain the changed span, or the untouched
+            # suffix would start inside changed text.
+            if nodeStart > editStart or nodeStart + node.Width < editEnd:
+                continue
+            if parser.TryGetElementRuleId(node.TypeObject, elementId):
+                start.value = nodeStart
+                end.value = nodeStart + node.Width
+                return True
+        return False
+
+    def ReplaceInGreenTree(self, node, currentOffset, targetStart, targetWidth, candidateType, replacement, matched, widthDelta):
+        if node is None:
+            matched.value = False
+            widthDelta.value = 0
+            return None
+        # GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+        # structurally identical node created earlier; the node type is the stable identity.
+        isMatch = (currentOffset == targetStart and
+                   node.Width == targetWidth and
+                   candidateType is not None and
+                   node.TypeObject is not None and
+                   node.TypeObject == candidateType)
+
+        if isMatch:
+            matched.value = True
+            replacementWidth = replacement.Width if replacement is not None else 0
+            widthDelta.value = replacementWidth - node.Width
+            return replacement
+
+        if targetStart >= currentOffset + node.Width or targetStart < currentOffset:
+            matched.value = False
+            widthDelta.value = 0
+            return node
+
+        value = node.Value
+        if isinstance(value, list):
+            childOffset = currentOffset
+            newChildren = []
+            matchedAny = False
+            accumulatedDelta = 0
+
+            for childNode in value:
+                if childNode is not None:
+                    mRef = Ref(False)
+                    dRef = Ref(0)
+                    resNode = self.ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement, mRef, dRef)
+                    if resNode is not None:
+                        newChildren.append(resNode)
+                    if mRef.value:
+                        matchedAny = True
+                        accumulatedDelta += dRef.value
+                    childOffset += childNode.Width
+                else:
+                    newChildren.append(None)
+
+            if matchedAny:
+                matched.value = True
+                widthDelta.value = accumulatedDelta
+                return node.CreateWith(node.Structure, newChildren, node.Width + accumulatedDelta)
+        elif isinstance(value, GreenNode):
+            mRef = Ref(False)
+            dRef = Ref(0)
+            resNode = self.ReplaceInGreenTree(value, currentOffset, targetStart, targetWidth, candidateType, replacement, mRef, dRef)
+            if mRef.value:
+                matched.value = True
+                widthDelta.value = dRef.value
+                return node.CreateWith(node.Structure, resNode, node.Width + dRef.value) if resNode is not None else None
+
+        matched.value = False
+        widthDelta.value = 0
+        return node
+
+
+class QueryCapture:
+    def __init__(self, Name=None, Node=None):
+        self.Name = Name
+        self.Node = Node
+
+
+class QueryMatch:
+    def __init__(self):
+        self.PatternIndex = 0
+        self.Captures = []
+        self.Node = None
+
+
+class QueryPatternType(IntEnum):
+    Node = 0
+    Literal = 1
+    Wildcard = 2
+    Alternation = 3
+
+
+class QueryPattern:
+    def __init__(self, Type=QueryPatternType.Node, NodeType=None, LiteralValue=None,
+                 Children=None, Alternatives=None, Capture=None, Field=None,
+                 Quantifier=None, IsDescendant=False, Predicates=None):
+        # C# object initializers only set some members; the rest keep the
+        # property initializers' defaults.
+        self.Type = Type
+        self.NodeType = NodeType
+        self.LiteralValue = LiteralValue
+        self.Children = Children if Children is not None else []
+        self.Alternatives = Alternatives if Alternatives is not None else []
+        self.Capture = Capture
+        self.Field = Field
+        self.Quantifier = Quantifier  # '*', '+' or '?'
+        self.IsDescendant = IsDescendant
+        self.Predicates = Predicates if Predicates is not None else []
+        self._fieldProperty = None
+        self._fieldPropertyType = None
+
+    def GetFieldProperty(self, nodeType):
+        """Reflection lookup for the field pattern, cached per node type.
+
+        System.Reflection.PropertyInfo has no Python counterpart: the
+        attribute name is cached instead and the value read with getattr."""
+        if self._fieldPropertyType is nodeType:
+            return self._fieldProperty
+        name = self.Field
+        capitalized = name[0].upper() + name[1:]
+        self._fieldProperty = None
+        if getattr(nodeType, name, None) is not None:
+            self._fieldProperty = name
+        elif getattr(nodeType, capitalized, None) is not None:
+            self._fieldProperty = capitalized
+        self._fieldPropertyType = nodeType
+        return self._fieldProperty
+
+
+class QueryPredicateOperator(IntEnum):
+    # Unrecognized operator: matches everything (legacy behavior).
+    Unknown = 0
+    Eq = 1
+    NotEq = 2
+    Match = 3
+
+
+class QueryPredicate:
+    def __init__(self):
+        self.Operator = QueryPredicateOperator.Unknown
+        self.Capture = None
+        self.Value = None
+        # Compiled pattern for Match, created on first use.
+        self._compiled = None
+
+    @property
+    def CompiledPattern(self):
+        if self._compiled is None:
+            self._compiled = re.compile(self.Value)
+        return self._compiled
+
+
+class RelativeQueryCapture:
+    def __init__(self):
+        self.Name = None
+        self.NodePath = None
+
+
+class RelativeQueryMatch:
+    def __init__(self):
+        self.PatternIndex = 0
+        self.NodePath = None
+        self.Captures = None
+
+
+class CSTQuery:
+    # Stands in for ConditionalWeakTable<GreenNode, Dictionary<string, List<RelativeQueryMatch>>>:
+    # a WeakKeyDictionary keeps the same weak-keyed lifetime.
+    _greenQueryCache = weakref.WeakKeyDictionary()
+
+    def __init__(self, queryStr, ruleTokenNames=None):
+        """Query text; also the cache key (with the token names)."""
+        self.Source = queryStr
+        self.Patterns = CSTQuery.ParseQuery(queryStr)
+        self.RuleTokenNames = ruleTokenNames if ruleTokenNames is not None else {}
+        self._cacheKey = None
+
+    def GetCacheKey(self):
+        """Keyed by text (not instance) so a fresh CSTQuery per render
+        still hits the cache, and by token names since they affect matching."""
+        if self._cacheKey is not None:
+            return self._cacheKey
+        sb = self.Source
+        if len(self.RuleTokenNames) > 0:
+            sb += "\0"
+            for key in sorted(self.RuleTokenNames.keys()):
+                sb += f"{key}={self.RuleTokenNames[key]};"
+        self._cacheKey = sb
+        return self._cacheKey
+
+    class TokenType(IntEnum):
+        LPAREN = 0
+        RPAREN = 1
+        LBRACKET = 2
+        RBRACKET = 3
+        STRING = 4
+        IDENTIFIER = 5
+        CAPTURE = 6
+        FIELD = 7
+        QUANTIFIER = 8
+        WILDCARD = 9
+        PREDICATE = 10
+
+    class QueryToken:
+        def __init__(self, Type=None, Value=None):
+            self.Type = Type
+            self.Value = Value
+
+    @staticmethod
+    def TokenizeQuery(queryStr):
+        tokens = []
+        i = 0
+        while i < len(queryStr):
+            if IsWhiteSpace(queryStr[i]):
+                i += 1
+                continue
+            if queryStr[i] == '(':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.LPAREN, Value="("))
+                i += 1
+                continue
+            if queryStr[i] == ')':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.RPAREN, Value=")"))
+                i += 1
+                continue
+            if queryStr[i] == '[':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.LBRACKET, Value="["))
+                i += 1
+                continue
+            if queryStr[i] == ']':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.RBRACKET, Value="]"))
+                i += 1
+                continue
+            if i + 1 < len(queryStr) and queryStr[i:i + 2] == "..":
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.IDENTIFIER, Value=".."))
+                i += 2
+                continue
+            if queryStr[i] == '+' or queryStr[i] == '?':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.QUANTIFIER, Value=queryStr[i]))
+                i += 1
+                continue
+            if queryStr[i] == '*':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.WILDCARD, Value="*"))
+                i += 1
+                continue
+            if queryStr[i] == '"' or queryStr[i] == "'":
+                quote = queryStr[i]
+                i += 1
+                val = ""
+                while i < len(queryStr) and queryStr[i] != quote:
+                    if queryStr[i] == '\\' and i + 1 < len(queryStr):
+                        val += queryStr[i + 1]
+                        i += 2
+                    else:
+                        val += queryStr[i]
+                        i += 1
+                if i < len(queryStr):
+                    i += 1
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.STRING, Value=val))
+                continue
+            if queryStr[i] == '@':
+                i += 1
+                val = ""
+                while i < len(queryStr) and (queryStr[i].isalnum() or queryStr[i] == '_' or queryStr[i] == '-'):
+                    val += queryStr[i]
+                    i += 1
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.CAPTURE, Value=val))
+                continue
+            if queryStr[i] == ';':
+                while i < len(queryStr) and queryStr[i] != '\n':
+                    i += 1
+                continue
+            start = i
+            while i < len(queryStr) and (queryStr[i].isalnum() or queryStr[i] == '_' or queryStr[i] == '-' or queryStr[i] == '.' or queryStr[i] == '#'):
+                i += 1
+            if i < len(queryStr) and queryStr[i] == '?':
+                i += 1
+            if i < len(queryStr) and queryStr[i] == ':':
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.FIELD, Value=queryStr[start:i]))
+                i += 1
+                continue
+            chunk = queryStr[start:i]
+            if not chunk:
+                i += 1
+                continue
+            if chunk == "_":
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.WILDCARD, Value="_"))
+            elif chunk.startswith("#"):
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.PREDICATE, Value=chunk))
+            else:
+                tokens.append(CSTQuery.QueryToken(Type=CSTQuery.TokenType.IDENTIFIER, Value=chunk))
+        return tokens
+
+    @staticmethod
+    def ParsePattern(tokens, index):
+        """C#: ParsePattern(List<QueryToken> tokens, ref int index)."""
+        if index.value >= len(tokens):
+            return None
+        pattern = None
+        field = None
+        if tokens[index.value].Type == CSTQuery.TokenType.FIELD:
+            field = tokens[index.value].Value
+            index.value += 1
+        if index.value >= len(tokens):
+            return None
+        token = tokens[index.value]
+        if token.Type == CSTQuery.TokenType.WILDCARD:
+            pattern = QueryPattern(Type=QueryPatternType.Wildcard)
+            index.value += 1
+        elif token.Type == CSTQuery.TokenType.STRING:
+            pattern = QueryPattern(Type=QueryPatternType.Literal, LiteralValue=token.Value)
+            index.value += 1
+        elif token.Type == CSTQuery.TokenType.IDENTIFIER:
+            pattern = QueryPattern(Type=QueryPatternType.Node, NodeType=token.Value)
+            index.value += 1
+        elif token.Type == CSTQuery.TokenType.LBRACKET:
+            index.value += 1
+            alts = []
+            while index.value < len(tokens) and tokens[index.value].Type != CSTQuery.TokenType.RBRACKET:
+                alt = CSTQuery.ParsePattern(tokens, index)
+                if alt is not None:
+                    alts.append(alt)
+                else:
+                    index.value += 1
+            if index.value < len(tokens):
+                index.value += 1
+            pattern = QueryPattern(Type=QueryPatternType.Alternation, Alternatives=alts)
+        elif token.Type == CSTQuery.TokenType.LPAREN:
+            index.value += 1
+            if index.value >= len(tokens):
+                return None
+            nextToken = tokens[index.value]
+            if nextToken.Type == CSTQuery.TokenType.IDENTIFIER or nextToken.Type == CSTQuery.TokenType.WILDCARD:
+                nodeType = None if (nextToken.Value == "_" or nextToken.Value == "*") else nextToken.Value
+                type_ = QueryPatternType.Wildcard if (nextToken.Value == "_" or nextToken.Value == "*") else QueryPatternType.Node
+                index.value += 1
+                children = []
+                predicates = []
+                innerCapture = None
+                nextIsDescendant = False
+                while index.value < len(tokens) and tokens[index.value].Type != CSTQuery.TokenType.RPAREN:
+                    if tokens[index.value].Type == CSTQuery.TokenType.LPAREN and index.value + 1 < len(tokens) and tokens[index.value + 1].Type == CSTQuery.TokenType.PREDICATE:
+                        index.value += 2
+                        op = tokens[index.value - 1].Value
+                        cap = ""
+                        val = ""
+                        while index.value < len(tokens) and tokens[index.value].Type != CSTQuery.TokenType.RPAREN:
+                            if tokens[index.value].Type == CSTQuery.TokenType.CAPTURE:
+                                cap = tokens[index.value].Value
+                                index.value += 1
+                            elif tokens[index.value].Type == CSTQuery.TokenType.STRING:
+                                val = tokens[index.value].Value
+                                index.value += 1
+                            else:
+                                index.value += 1
+                        if index.value < len(tokens):
+                            index.value += 1
+                        predicates.append(QueryPredicate())
+                        predicates[-1].Operator = CSTQuery.ParsePredicateOperator(op)
+                        predicates[-1].Capture = cap
+                        predicates[-1].Value = val
+                    elif tokens[index.value].Type == CSTQuery.TokenType.CAPTURE:
+                        innerCapture = tokens[index.value].Value
+                        index.value += 1
+                    elif tokens[index.value].Type == CSTQuery.TokenType.IDENTIFIER and tokens[index.value].Value == "..":
+                        nextIsDescendant = True
+                        index.value += 1
+                    else:
+                        child = CSTQuery.ParsePattern(tokens, index)
+                        if child is not None:
+                            if nextIsDescendant:
+                                child.IsDescendant = True
+                                nextIsDescendant = False
+                            children.append(child)
+                        else:
+                            index.value += 1
+                if index.value < len(tokens):
+                    index.value += 1
+                pattern = QueryPattern(Type=type_, NodeType=nodeType, Children=children, Predicates=predicates)
+                if innerCapture:
+                    pattern.Capture = innerCapture
+            else:
+                pattern = CSTQuery.ParsePattern(tokens, index)
+                if pattern is not None:
+                    while index.value < len(tokens) and tokens[index.value].Type != CSTQuery.TokenType.RPAREN:
+                        if tokens[index.value].Type == CSTQuery.TokenType.LPAREN and index.value + 1 < len(tokens) and tokens[index.value + 1].Type == CSTQuery.TokenType.PREDICATE:
+                            index.value += 2
+                            op = tokens[index.value - 1].Value
+                            cap = ""
+                            val = ""
+                            while index.value < len(tokens) and tokens[index.value].Type != CSTQuery.TokenType.RPAREN:
+                                if tokens[index.value].Type == CSTQuery.TokenType.CAPTURE:
+                                    cap = tokens[index.value].Value
+                                    index.value += 1
+                                elif tokens[index.value].Type == CSTQuery.TokenType.STRING:
+                                    val = tokens[index.value].Value
+                                    index.value += 1
+                                else:
+                                    index.value += 1
+                            if index.value < len(tokens):
+                                index.value += 1
+                            if pattern.Predicates is None:
+                                pattern.Predicates = []
+                            pred = QueryPredicate()
+                            pred.Operator = CSTQuery.ParsePredicateOperator(op)
+                            pred.Capture = cap
+                            pred.Value = val
+                            pattern.Predicates.append(pred)
+                        else:
+                            index.value += 1
+                    if index.value < len(tokens):
+                        index.value += 1
+        else:
+            index.value += 1
+        if pattern is None:
+            return None
+        if field:
+            pattern.Field = field
+        while index.value < len(tokens):
+            postToken = tokens[index.value]
+            if postToken.Type == CSTQuery.TokenType.QUANTIFIER or (postToken.Type == CSTQuery.TokenType.WILDCARD and postToken.Value == "*"):
+                pattern.Quantifier = postToken.Value[0]
+                index.value += 1
+            elif postToken.Type == CSTQuery.TokenType.CAPTURE:
+                pattern.Capture = postToken.Value
+                index.value += 1
+            else:
+                break
+        return pattern
+
+    @staticmethod
+    def ParseQuery(queryStr):
+        tokens = CSTQuery.TokenizeQuery(queryStr)
+        patterns = []
+        index = Ref(0)
+        while index.value < len(tokens):
+            pat = CSTQuery.ParsePattern(tokens, index)
+            if pat is not None:
+                patterns.append(pat)
+            else:
+                index.value += 1
+        return patterns
+
+    @staticmethod
+    def GetPathFromRoot(node, root):
+        path = []
+        curr = node
+        while curr is not root and curr.Parent is not None:
+            index = curr.Parent.Children.index(curr) if curr in curr.Parent.Children else -1
+            if index != -1:
+                path.append(index)
+            else:
+                break
+            curr = curr.Parent
+        path.reverse()
+        return path
+
+    @staticmethod
+    def ResolveNodePath(root, path):
+        current = root
+        for idx in path:
+            children = current.Children
+            if idx < len(children):
+                current = children[idx]
+            else:
+                break
+        return current
+
+    def GetMatchesForNode(self, node):
+        if node is None:
+            return []
+        cacheMap = CSTQuery._greenQueryCache.get(node.Green)
+        if cacheMap is None:
+            cacheMap = {}
+            CSTQuery._greenQueryCache[node.Green] = cacheMap
+        cacheKey = self.GetCacheKey()
+        cached = cacheMap.get(cacheKey)
+        if cached is not None:
+            return cached
+        localMatches = []
+        # One captures buffer reused across patterns: the captures are
+        # consumed immediately after each successful match.
+        captures = []
+        for i in range(len(self.Patterns)):
+            pat = self.Patterns[i]
+            captures.clear()
+            if CSTQuery.ExecutePatternMatch(node, pat, captures, self.RuleTokenNames):
+                caps = []
+                for c in captures:
+                    relPath = CSTQuery.GetPathFromRoot(c.Node, node)
+                    cap = RelativeQueryCapture()
+                    cap.Name = c.Name
+                    cap.NodePath = relPath
+                    caps.append(cap)
+                match = RelativeQueryMatch()
+                match.PatternIndex = i
+                match.NodePath = []
+                match.Captures = caps
+                localMatches.append(match)
+        children = node.Children
+        for idx in range(len(children)):
+            child = children[idx]
+            if child is not None:
+                childMatches = self.GetMatchesForNode(child)
+                for m in childMatches:
+                    shiftedPath = [idx]
+                    shiftedPath.extend(m.NodePath)
+                    shiftedCaps = []
+                    for c in m.Captures:
+                        shiftedCapPath = [idx]
+                        shiftedCapPath.extend(c.NodePath)
+                        cap = RelativeQueryCapture()
+                        cap.Name = c.Name
+                        cap.NodePath = shiftedCapPath
+                        shiftedCaps.append(cap)
+                    shiftedMatch = RelativeQueryMatch()
+                    shiftedMatch.PatternIndex = m.PatternIndex
+                    shiftedMatch.NodePath = shiftedPath
+                    shiftedMatch.Captures = shiftedCaps
+                    localMatches.append(shiftedMatch)
+        cacheMap[cacheKey] = localMatches
+        return localMatches
+
+    def Run(self, ast, into=None):
+        """Appends matches to into when given (merging several
+        queries into one list costs no extra lists), otherwise to a new list."""
+        results = into if into is not None else []
+        if ast is None:
+            return results
+        cached = self.GetMatchesForNode(ast)
+        for rel in cached:
+            matchNode = CSTQuery.ResolveNodePath(ast, rel.NodePath)
+            caps = []
+            for cap in rel.Captures:
+                capture = QueryCapture()
+                capture.Name = cap.Name
+                capture.Node = CSTQuery.ResolveNodePath(ast, cap.NodePath)
+                caps.append(capture)
+            match = QueryMatch()
+            match.PatternIndex = rel.PatternIndex
+            match.Node = matchNode
+            match.Captures = caps
+            results.append(match)
+        return results
+
+    @staticmethod
+    def ParsePredicateOperator(op):
+        if op == "#eq?":
+            return QueryPredicateOperator.Eq
+        if op == "#not-eq?":
+            return QueryPredicateOperator.NotEq
+        if op == "#match?":
+            return QueryPredicateOperator.Match
+        return QueryPredicateOperator.Unknown
+
+    @staticmethod
+    def EvaluatePredicates(pat, captures, startIndex=0):
+        if pat.Predicates is None or len(pat.Predicates) == 0:
+            return True
+        for pred in pat.Predicates:
+            # Iterating instead of a filtered list comprehension: no allocation
+            # per predicate, and only the captures added since the pattern began.
+            for i in range(startIndex, captures.Count):
+                cap = captures[i]
+                if cap.Name != pred.Capture:
+                    continue
+                val = CSTQuery.GetNodeText(cap.Node)
+                if pred.Operator == QueryPredicateOperator.Eq:
+                    if val != pred.Value:
+                        return False
+                elif pred.Operator == QueryPredicateOperator.NotEq:
+                    if val == pred.Value:
+                        return False
+                elif pred.Operator == QueryPredicateOperator.Match:
+                    try:
+                        r = pred.CompiledPattern
+                    except Exception:
+                        return False
+                    if not r.search(val):
+                        return False
+        return True
+
+    @staticmethod
+    def GetNodeText(n):
+        if n is None:
+            return ""
+        return n.Value
+
+    class CandInfo:
+        def __init__(self, Node=None, IsDirect=False):
+            self.Node = Node
+            self.IsDirect = IsDirect
+
+    class CandidateCursor:
+        """Pre-order walk over structural nodes, materialized on demand. Matching
+        only needs candidates up to the position it is testing, so a failed
+        pattern at a shallow node no longer walks its whole subtree (the eager
+        version was O(subtree) per node and O(n^2) overall on typical queries)."""
+
+        class Frame:
+            def __init__(self, Nodes=None, Index=0, IsDirect=False):
+                self.Nodes = Nodes
+                self.Index = Index
+                self.IsDirect = IsDirect
+
+        def __init__(self, nodes):
+            self._items = []
+            self._stack = []
+            self._exhausted = False
+            # The incoming list is only read, so keep it instead of copying
+            # it into a second list on every cursor construction.
+            self._stack.append(CSTQuery.CandidateCursor.Frame(Nodes=nodes if isinstance(nodes, list) else list(nodes), Index=0, IsDirect=True))
+
+        def Ensure(self, index):
+            """Materialize up to index; false when the stream is shorter."""
+            while len(self._items) <= index and not self._exhausted:
+                self.Step()
+            return index < len(self._items)
+
+        def Get(self, index):
+            return self._items[index]
+
+        @staticmethod
+        def IsWrapper(n):
+            return n.Green.Structure == NodeStructure.ZeroOrMore or n.Green.Structure == NodeStructure.OneOrMore
+
+        def Step(self):
+            while len(self._stack) > 0:
+                top = len(self._stack) - 1
+                frame = self._stack[top]
+                if frame.Index >= len(frame.Nodes):
+                    self._stack.pop()
+                    continue
+                node = frame.Nodes[frame.Index]
+                frame.Index += 1
+                self._stack[top] = frame
+                if node is None:
+                    continue
+                if CSTQuery.CandidateCursor.IsWrapper(node):
+                    # Flatten wrappers in place instead of recursing into them.
+                    self._stack.append(CSTQuery.CandidateCursor.Frame(Nodes=node.Children, Index=0, IsDirect=frame.IsDirect))
+                    continue
+                self._items.append(CSTQuery.CandInfo(Node=node, IsDirect=frame.IsDirect))
+                self._stack.append(CSTQuery.CandidateCursor.Frame(Nodes=node.Children, Index=0, IsDirect=False))
+                return
+            self._exhausted = True
+
+    @staticmethod
+    def GetPreOrderCandidates(nodes):
+        cursor = CSTQuery.CandidateCursor(nodes)
+        result = []
+        i = 0
+        while cursor.Ensure(i):
+            result.append(cursor.Get(i))
+            i += 1
+        return result
+
+    class CaptureStack:
+        """Capture stack mutated in place: backtracking truncates it back to a
+        saved mark instead of copying the capture list for every candidate.
+        Predicate evaluation and result extraction read it through Count /
+        the indexer so no intermediate list is allocated."""
+
+        def __init__(self):
+            self._items = []
+
+        @property
+        def Count(self):
+            return len(self._items)
+
+        def __getitem__(self, index):
+            return self._items[index]
+
+        def Mark(self):
+            return len(self._items)
+
+        def Push(self, capture):
+            self._items.append(capture)
+
+        def Rollback(self, mark):
+            if len(self._items) > mark:
+                del self._items[mark:]
+
+        def AppendTo(self, target):
+            for i in range(len(self._items)):
+                target.append(self._items[i])
+
+    # Normalizing names allocates, and the same handful of names is checked
+    # against every node, so results are memoized. (C# uses a
+    # ConcurrentDictionary; dict is thread safe enough under the GIL.)
+    _normalizedNameCache = {}
+
+    @staticmethod
+    def NormalizeQueryName(name):
+        if name is None:
+            return None
+        cached = CSTQuery._normalizedNameCache.get(name)
+        if cached is not None:
+            return cached
+        cached = name.lower().replace("_", "")
+        CSTQuery._normalizedNameCache[name] = cached
+        return cached
+
+    @staticmethod
+    def MatchChildren(
+            parent,
+            candidates,
+            childPatterns,
+            childIdx,
+            nodeIdx,
+            captures,
+            ruleTokenNames=None,
+            repeating=False):
+        if childIdx >= len(childPatterns):
+            return True
+        pat = childPatterns[childIdx]
+        # Inside a repeat the pattern behaves like '*': zero or more.
+        q = '*' if repeating else pat.Quantifier
+        isDescendantPat = pat.IsDescendant
+        if pat.Field:
+            propName = pat.GetFieldProperty(type(parent))
+            targetVal = getattr(parent, propName, None) if propName is not None else None
+            if targetVal is not None:
+                # A local function keeps the single-node case (the common
+                # one) free of the one-element list an enumeration needs.
+                def MatchTarget(tn):
+                    mark = captures.Mark()
+                    if (CSTQuery.MatchPattern(tn, pat, captures, ruleTokenNames) and
+                            CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames)):
+                        return True
+                    captures.Rollback(mark)
+                    return False
+                if isinstance(targetVal, RedNode):
+                    if MatchTarget(targetVal):
+                        return True
+                elif isinstance(targetVal, (list, tuple)):
+                    for tn in targetVal:
+                        if MatchTarget(tn):
+                            return True
+            # A '*' or '?' quantifier implies the field is optional.
+            if q == '*' or q == '?':
+                return CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames)
+            return False
+        i = nodeIdx
+        while candidates.Ensure(i):
+            cand = candidates.Get(i)
+            if not isDescendantPat and not cand.IsDirect:
+                i += 1
+                continue
+            mark = captures.Mark()
+            if CSTQuery.MatchPattern(cand.Node, pat, captures, ruleTokenNames):
+                if q == '*' or q == '+':
+                    # Greedily repeat, then fall through to the next
+                    # pattern once the repeat is exhausted.
+                    if CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, True):
+                        return True
+                elif CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames):
+                    return True
+            captures.Rollback(mark)
+            i += 1
+        if q == '*' or q == '?':
+            return CSTQuery.MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames)
+        return False
+
+    @staticmethod
+    def MatchPattern(node, pat, stack, ruleTokenNames):
+        """Matches one pattern against one node. Atomic: on failure the
+        capture stack is rolled back to where it was before the call."""
+        start = stack.Mark()
+        if CSTQuery.MatchPatternInner(node, pat, stack, ruleTokenNames):
+            return True
+        stack.Rollback(start)
+        return False
+
+    @staticmethod
+    def MatchPatternInner(node, pat, stack, ruleTokenNames):
+        if node is None and pat.Type != QueryPatternType.Wildcard:
+            return False
+        start = stack.Mark()
+        if pat.Type == QueryPatternType.Wildcard:
+            if pat.Capture:
+                cap = QueryCapture()
+                cap.Name = pat.Capture
+                cap.Node = node
+                stack.Push(cap)
+            return CSTQuery.EvaluatePredicates(pat, stack, start)
+        if node is None:
+            return False
+        if pat.Type == QueryPatternType.Literal:
+            textVal = node.Value
+            if textVal == pat.LiteralValue:
+                if pat.Capture:
+                    cap = QueryCapture()
+                    cap.Name = pat.Capture
+                    cap.Node = node
+                    stack.Push(cap)
+                return CSTQuery.EvaluatePredicates(pat, stack, start)
+            return False
+        if pat.Type == QueryPatternType.Alternation:
+            for alt in pat.Alternatives:
+                if CSTQuery.MatchPattern(node, alt, stack, ruleTokenNames):
+                    if pat.Capture:
+                        cap = QueryCapture()
+                        cap.Name = pat.Capture
+                        cap.Node = node
+                        stack.Push(cap)
+                    return CSTQuery.EvaluatePredicates(pat, stack, start)
+            return False
+        if pat.Type == QueryPatternType.Node:
+            if pat.NodeType and pat.NodeType != "_":
+                target = CSTQuery.NormalizeQueryName(pat.NodeType)
+                currentType = CSTQuery.NormalizeQueryName(type(node).__name__).replace("node", "")
+                nodeTypeName = CSTQuery.NormalizeQueryName(str(node.TypeObject))
+                ruleTokenName = None
+                if ruleTokenNames is not None:
+                    rName = ruleTokenNames.get(node.RuleId)
+                    if rName is not None:
+                        ruleTokenName = CSTQuery.NormalizeQueryName(rName)
+                if currentType != target and nodeTypeName != target and ruleTokenName != target:
+                    return False
+            if pat.Children is not None and len(pat.Children) > 0:
+                candidates = CSTQuery.CandidateCursor(node.Children)
+                if not CSTQuery.MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames):
+                    return False
+            if pat.Capture:
+                cap = QueryCapture()
+                cap.Name = pat.Capture
+                cap.Node = node
+                stack.Push(cap)
+            return CSTQuery.EvaluatePredicates(pat, stack, start)
+        return False
+
+    @staticmethod
+    def ExecutePatternMatch(node, pat, captures, ruleTokenNames=None):
+        stack = CSTQuery.CaptureStack()
+        if not CSTQuery.MatchPattern(node, pat, stack, ruleTokenNames):
+            return False
+        stack.AppendTo(captures)
+        return True
+
+
+class RedNode(ABC):
+    # Shared: terminal nodes have no children, and traversal reads this
+    # property constantly. Do not mutate.
+    EmptyChildren = []
+
+    def __init__(self, green, parent, offset):
+        self.Green = green
+        self.Parent = parent
+        self.Offset = offset
+        self._valueCache = None
+
+    @staticmethod
+    def CreateRedNode(green, parent, offset):
+        if green is None:
+            return None
+        return green.CreateRedNode(parent, offset)
+
+    @property
+    def TypeObject(self):
+        return self.Green.TypeObject
+
+    @property
+    def RuleId(self):
+        return self.Green.RuleId
+
+    @property
+    def Start(self):
+        return self.Offset
+
+    @property
+    def End(self):
+        return self.Offset + self.Green.Width
+
+    @property
+    def Value(self):
+        val = self.ChildrenValue
+        if isinstance(val, str):
+            return val
+        return ""
+
+    @property
+    def Children(self):
+        val = self.ChildrenValue
+        if isinstance(val, list):
+            return val
+        return RedNode.EmptyChildren
+
+    @property
+    def ChildrenValue(self):
+        if self._valueCache is not None:
+            return self._valueCache
+        if isinstance(self.Green.Value, str):
+            self._valueCache = self.Green.Value
+            return self._valueCache
+        if isinstance(self.Green.Value, list):
+            currentOffset = self.Offset
+            redChildren = []
+            for childGreen in self.Green.Value:
+                if childGreen is not None:
+                    redChildren.append(RedNode.CreateRedNode(childGreen, self, currentOffset))
+                    currentOffset += childGreen.Width
+            self._valueCache = redChildren
+            return self._valueCache
+        self._valueCache = ""
+        return self._valueCache
+
+    def FindChild(self, nodeType):
+        """C#: FindChild<T>() where T : RedNode."""
+        for child in self.Children:
+            if isinstance(child, nodeType):
+                return child
+        return None
+
+    def FindChildren(self, nodeType):
+        """C#: FindChildren<T>() where T : RedNode."""
+        return [child for child in self.Children if isinstance(child, nodeType)]
+
+    def ReplaceNode(self, oldNode, newNode):
+        if oldNode is None:
+            raise ValueError("oldNode")
+        if self is oldNode:
+            return newNode
+        path = []
+        curr = oldNode
+        while curr is not None and curr is not self:
+            path.append(curr)
+            curr = curr.Parent
+        if curr is not self:
+            return self
+        currentNewGreen = newNode.Green if newNode is not None else None
+        for i in range(len(path)):
+            childNode = path[i]
+            ancestor = childNode.Parent
+            if ancestor is None:
+                break
+            greenList = ancestor.Green.Value if isinstance(ancestor.Green.Value, list) else None
+            if greenList is not None:
+                redIndex = ancestor.Children.index(childNode)
+                greenIndex = -1
+                nonNullCount = 0
+                for g in range(len(greenList)):
+                    if greenList[g] is not None:
+                        if nonNullCount == redIndex:
+                            greenIndex = g
+                            break
+                        nonNullCount += 1
+                if greenIndex != -1:
+                    currentNewGreen = ancestor.Green.ReplaceChildAt(greenIndex, currentNewGreen)
+                else:
+                    currentNewGreen = ancestor.Green.ReplaceChild(childNode.Green, currentNewGreen)
+            else:
+                currentNewGreen = ancestor.Green
+        return RedNode.CreateRedNode(currentNewGreen, None, 0)
+
+    def DescendantNodes(self):
+        for child in self.Children:
+            if child is not None:
+                yield child
+                for desc in child.DescendantNodes():
+                    yield desc
+
+    def DescendantNodesAndSelf(self):
+        yield self
+        for desc in self.DescendantNodes():
+            yield desc
+
+    def AsText(self):
+        return self.Green.AsText()
+
+    def AsLiteral(self):
+        return self.Green.AsLiteral()
+
+    def AsInteger(self):
+        return self.Green.AsInteger()
+
+    def AsFloat(self):
+        return self.Green.AsFloat()
+
+    def AsByte(self):
+        return self.Green.AsByte()
+
+    def AsSByte(self):
+        return self.Green.AsSByte()
+
+    def AsInt16(self):
+        return self.Green.AsInt16()
+
+    def AsUInt16(self):
+        return self.Green.AsUInt16()
+
+    def AsInt32(self):
+        return self.Green.AsInt32()
+
+    def AsUInt32(self):
+        return self.Green.AsUInt32()
+
+    def AsInt64(self):
+        return self.Green.AsInt64()
+
+    def AsUInt64(self):
+        return self.Green.AsUInt64()
+
+    def AsSingle(self):
+        return self.Green.AsSingle()
+
+    def AsDouble(self):
+        return self.Green.AsDouble()
+
+    def AsBoolean(self):
+        return self.Green.AsBoolean()
+

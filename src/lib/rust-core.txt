@@ -1,0 +1,3484 @@
+// Rust port of the hand-written C# parser runtime template (csharp-core.txt).
+// The port keeps the C# types, members, order, comments and control flow; this
+// header lists the mechanical mappings.
+//
+// Porting conventions:
+//   - namespace __NAMESPACE_NAME__ disappears: this file is one Rust module.
+//   - Every class becomes a struct; C# class references become Rc handles.
+//     The green tree is immutable and hash-consed: GreenNodeRef<T> is
+//     Rc<GreenNode<T>>, children hold strong Rc handles and the intern cache
+//     (in the generated code) holds Weak ones so unused greens drop.
+//   - The red tree has parent pointers forming cycles, so RedNodeRef<T> is
+//     Rc<RedNodeData<T>> and Parent is a Weak handle (the rowan design).
+//     Children are computed once per node through a OnceCell - no
+//     RefCell-everywhere: ParseResult values are immutable after creation.
+//   - Properties become fields (plain data) or methods (computed values and
+//     interface members).
+//   - C# out parameters become extra return values; ref parameters become
+//     &mut references.
+//   - int? becomes Option<i32>; object becomes an enum (GreenValue) or the
+//     generic parameter T; List<T> becomes Vec<T>.
+//   - char offsets count Unicode scalar values (like the Go port), so
+//     ReadOnlyMemory<char> becomes &[char] and every emitted length is a
+//     character count. The conformance inputs are ASCII, where this is
+//     identical to the C# UTF-16 offsets.
+//   - C# exceptions become Rust panics; cancellation panics with
+//     ParseCancelled and is caught exactly where the C# catches
+//     OperationCanceledException.
+//   - Overloads get distinct names and optional parameters become explicit
+//     arguments or Option; every such site is documented where it occurs.
+//   - Nested types move to module scope (e.g. CSTQuery.QueryToken becomes
+//     QueryToken) and attributes such as MethodImpl are dropped.
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+
+pub type GreenNodeRef<T> = Rc<GreenNode<T>>;
+pub type RedNodeRef<T> = Rc<RedNodeData<T>>;
+
+/// ITextDocument is the text view the parser reads through.
+pub trait ITextDocument {
+    fn Length(&self) -> i32;
+    fn GetText(&self, start: i32, length: i32) -> &[char];
+    fn At(&self, index: i32) -> char;
+    fn GetLineEnd(&self, offset: i32) -> i32;
+    fn GetLineEnding(&self, offset: i32) -> i32;
+}
+
+/// Trie of lowercased literal prefixes for keyword dispatch; leaves carry the
+/// alternative indices whose required prefix ends there.
+pub struct KeywordTrieNode {
+    pub Children: HashMap<i32, KeywordTrieNode>,
+    pub Alternatives: Vec<i32>,
+    /// Alternatives that must always be attempted (no literal start,
+    /// regex-led, or nullable), as a bit mask.
+    pub AlwaysMask: u64,
+    /// Any literal starts with whitespace: the post-whitespace probe is then
+    /// unsafe (the token could start inside the run).
+    pub HasWhitespaceLiteral: bool,
+}
+
+impl KeywordTrieNode {
+    pub fn new() -> Self {
+        KeywordTrieNode {
+            Children: HashMap::new(),
+            Alternatives: Vec::new(),
+            AlwaysMask: 0,
+            HasWhitespaceLiteral: false,
+        }
+    }
+
+    pub fn Build(literals: Vec<(String, i32)>, alwaysMask: u64, hasWhitespaceLiteral: bool) -> KeywordTrieNode {
+        let mut root = KeywordTrieNode::new();
+        root.AlwaysMask = alwaysMask;
+        root.HasWhitespaceLiteral = hasWhitespaceLiteral;
+        for (key, value) in literals {
+            if key.is_empty() {
+                continue;
+            }
+            let mut node: &mut KeywordTrieNode = &mut root;
+            for ch in key.chars() {
+                let code = ch.to_lowercase().next().unwrap_or(ch) as i32;
+                node = node.Children.entry(code).or_insert_with(KeywordTrieNode::new);
+            }
+            if !node.Alternatives.contains(&value) {
+                node.Alternatives.push(value);
+            }
+        }
+        root
+    }
+}
+
+impl Default for KeywordTrieNode {
+    fn default() -> Self {
+        KeywordTrieNode::new()
+    }
+}
+
+/// StringTextDocument is the ITextDocument over a string; length is measured
+/// in characters so it matches the character-based offsets of this port.
+pub struct StringTextDocument {
+    pub text: String,
+    pub memory: Vec<char>,
+}
+
+impl StringTextDocument {
+    pub fn new(text: &str) -> Self {
+        StringTextDocument { text: text.to_string(), memory: text.chars().collect() }
+    }
+
+    pub fn FindDiff(oldText: &dyn ITextDocument, newText: &dyn ITextDocument) -> (i32, i32, i32) {
+        let oldMemory = oldText.GetText(0, oldText.Length());
+        let newMemory = newText.GetText(0, newText.Length());
+        StringTextDocument::FindDiffMemory(oldMemory, newMemory)
+    }
+
+    pub fn FindDiffMemory(oldStr: &[char], newStr: &[char]) -> (i32, i32, i32) {
+        let mut prefix = 0usize;
+        while prefix < oldStr.len() && prefix < newStr.len() && oldStr[prefix] == newStr[prefix] {
+            prefix += 1;
+        }
+        let oldLen = oldStr.len() - prefix;
+        let newLen = newStr.len() - prefix;
+        let mut suffix = 0usize;
+        while suffix < oldLen && suffix < newLen && oldStr[oldStr.len() - 1 - suffix] == newStr[newStr.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        let removedLength = oldLen - suffix;
+        let insertedLength = newLen - suffix;
+        (prefix as i32, removedLength as i32, insertedLength as i32)
+    }
+}
+
+impl ITextDocument for StringTextDocument {
+    fn Length(&self) -> i32 {
+        self.memory.len() as i32
+    }
+    fn GetText(&self, start: i32, length: i32) -> &[char] {
+        &self.memory[start as usize..(start + length) as usize]
+    }
+    fn At(&self, index: i32) -> char {
+        self.memory[index as usize]
+    }
+    fn GetLineEnd(&self, offset: i32) -> i32 {
+        if offset < 0 {
+            return 0;
+        }
+        if offset >= self.memory.len() as i32 {
+            return self.memory.len() as i32;
+        }
+        for i in offset as usize..self.memory.len() {
+            let c = self.memory[i];
+            if c == '\r' || c == '\n' {
+                return i as i32;
+            }
+        }
+        self.memory.len() as i32
+    }
+    fn GetLineEnding(&self, offset: i32) -> i32 {
+        if offset < 0 || offset >= self.memory.len() as i32 {
+            return 0;
+        }
+        let end = self.GetLineEnd(offset);
+        end - offset
+    }
+}
+
+impl std::fmt::Display for StringTextDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// One expected-rule entry: both the static table data and the per-error
+/// payload.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct ExpectedRule {
+    pub RuleId: i32,
+    pub Description: String,
+    pub ElementName: String,
+}
+
+pub struct ParseError {
+    pub Message: String,
+    pub Offset: i32,
+    pub RecoveredOffset: Option<i32>,
+    pub ExpectedRules: Option<Vec<ExpectedRule>>,
+}
+
+impl Clone for ParseError {
+    fn clone(&self) -> Self {
+        ParseError {
+            Message: self.Message.clone(),
+            Offset: self.Offset,
+            RecoveredOffset: self.RecoveredOffset,
+            ExpectedRules: self.ExpectedRules.clone(),
+        }
+    }
+}
+
+impl Default for ParseError {
+    fn default() -> Self {
+        ParseError { Message: String::new(), Offset: 0, RecoveredOffset: None, ExpectedRules: None }
+    }
+}
+
+/// ParseResult is immutable once created (the C# mutates it only while
+/// building it), so memo entries share it by clone.
+pub struct ParseResult<T> {
+    pub Success: bool,
+    pub Node: Option<GreenNodeRef<T>>,
+    pub NewOffset: i32,
+    pub Error: Option<String>,
+    pub RuleId: i32,
+    /// None when the element parse produced no recovered errors: this is
+    /// created for every element parse, so an eager empty list is pure
+    /// garbage.
+    pub RecoveredErrors: Option<Vec<ParseError>>,
+    pub DependencyLimit: i32,
+}
+
+impl<T> Clone for ParseResult<T> {
+    fn clone(&self) -> Self {
+        ParseResult {
+            Success: self.Success,
+            Node: self.Node.clone(),
+            NewOffset: self.NewOffset,
+            Error: self.Error.clone(),
+            RuleId: self.RuleId,
+            RecoveredErrors: self.RecoveredErrors.clone(),
+            DependencyLimit: self.DependencyLimit,
+        }
+    }
+}
+
+impl<T> Default for ParseResult<T> {
+    fn default() -> Self {
+        ParseResult {
+            Success: false,
+            Node: None,
+            NewOffset: 0,
+            Error: None,
+            RuleId: 0,
+            RecoveredErrors: None,
+            DependencyLimit: 0,
+        }
+    }
+}
+
+impl<T: Copy> ParseResult<T> {
+    /// Root is the C# ParseResult.Root property. The C# caches the red tree on
+    /// the result; here the red tree is rebuilt on demand (the cache is only a
+    /// performance detail and a cloned memo entry would not share it anyway).
+    pub fn Root(&self) -> Option<RedNodeRef<T>> {
+        self.Node.as_ref().map(|node| CreateRedNode(node.clone(), None, 0))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NodeStructure {
+    Literal,
+    Token,
+    Eof,
+    ErrorNode,
+    ZeroOrMore,
+    OneOrMore,
+    Node,
+}
+
+/// GreenValue is the C# object Value: a string, a list of green children
+/// (with null slots, as the C# List<GreenNode> allows), a single green child
+/// (ReplaceInGreenTree's non-list branch) or nothing.
+pub enum GreenValue<T> {
+    None,
+    Text(String),
+    Children(Vec<Option<GreenNodeRef<T>>>),
+    Child(Option<GreenNodeRef<T>>),
+}
+
+impl<T> Clone for GreenValue<T> {
+    fn clone(&self) -> Self {
+        match self {
+            GreenValue::None => GreenValue::None,
+            GreenValue::Text(s) => GreenValue::Text(s.clone()),
+            GreenValue::Children(list) => GreenValue::Children(list.clone()),
+            GreenValue::Child(child) => GreenValue::Child(child.clone()),
+        }
+    }
+}
+
+impl<T> GreenValue<T> {
+    pub fn AsText(&self) -> Option<&str> {
+        match self {
+            GreenValue::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl<T> Default for GreenValue<T> {
+    fn default() -> Self {
+        GreenValue::None
+    }
+}
+
+static NEXT_GREEN_NODE_ID: AtomicI32 = AtomicI32::new(0);
+
+/// GreenNode is the shared green tree node. The C# abstract members
+/// TypeObject/CreateWith become the type_object field and a create_with
+/// function pointer wired by the generated constructor (the only concrete
+/// green node type is the generated one).
+pub struct GreenNode<T> {
+    pub id: i32,
+    pub structure: NodeStructure,
+    pub value: GreenValue<T>,
+    pub rule_id: i32,
+    pub width: i32,
+    pub type_object: T,
+    pub create_with: fn(T, NodeStructure, GreenValue<T>, i32, i32) -> GreenNodeRef<T>,
+}
+
+impl<T: Copy> GreenNode<T> {
+    pub fn new(
+        value: GreenValue<T>,
+        ruleId: i32,
+        width: i32,
+        typeObject: T,
+        structure: NodeStructure,
+        createWith: fn(T, NodeStructure, GreenValue<T>, i32, i32) -> GreenNodeRef<T>,
+    ) -> GreenNode<T> {
+        GreenNode {
+            id: NEXT_GREEN_NODE_ID.fetch_add(1, Ordering::SeqCst) + 1,
+            structure,
+            value,
+            rule_id: ruleId,
+            width,
+            type_object: typeObject,
+            create_with: createWith,
+        }
+    }
+
+    pub fn TypeObject(&self) -> T {
+        self.type_object
+    }
+
+    /// CreateWith is the C# abstract GreenNode.CreateWith(...).
+    pub fn CreateWith(&self, structure: NodeStructure, value: GreenValue<T>, width: i32) -> GreenNodeRef<T> {
+        (self.create_with)(self.type_object, structure, value, self.rule_id, width)
+    }
+
+}
+
+/// Methods that need the shared Rc handle (they may return the node itself)
+/// live on GreenNodeRef through this extension trait, so call sites keep the
+/// C# member names.
+pub trait GreenNodeRefExt<T> {
+    fn ReplaceChild(&self, oldChild: Option<&GreenNodeRef<T>>, newChild: Option<GreenNodeRef<T>>) -> GreenNodeRef<T>;
+    fn ReplaceChildAt(&self, index: i32, newChild: Option<GreenNodeRef<T>>) -> GreenNodeRef<T>;
+}
+
+impl<T: Copy> GreenNodeRefExt<T> for Rc<GreenNode<T>> {
+    fn ReplaceChild(&self, oldChild: Option<&GreenNodeRef<T>>, newChild: Option<GreenNodeRef<T>>) -> GreenNodeRef<T> {
+        if let GreenValue::Children(list) = &self.value {
+            let mut newList: Vec<Option<GreenNodeRef<T>>> = Vec::with_capacity(list.len());
+            let mut wDiff = 0;
+            let mut found = false;
+            for child in list {
+                let isOld = match (child, oldChild) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if !found && isOld {
+                    if newChild.is_some() {
+                        newList.push(newChild.clone());
+                    }
+                    let newWidth = newChild.as_ref().map(|n| n.width).unwrap_or(0);
+                    let oldWidth = oldChild.map(|n| n.width).unwrap_or(0);
+                    wDiff = newWidth - oldWidth;
+                    found = true;
+                } else {
+                    newList.push(child.clone());
+                }
+            }
+            if found {
+                return self.CreateWith(self.structure, GreenValue::Children(newList), self.width + wDiff);
+            }
+        }
+        self.clone()
+    }
+
+    fn ReplaceChildAt(&self, index: i32, newChild: Option<GreenNodeRef<T>>) -> GreenNodeRef<T> {
+        if let GreenValue::Children(list) = &self.value {
+            if index < 0 || index as usize >= list.len() {
+                return self.clone();
+            }
+            let mut newList = list.clone();
+            let oldChild = newList[index as usize].clone();
+            newList[index as usize] = newChild.clone();
+            let newWidth = newChild.as_ref().map(|n| n.width).unwrap_or(0);
+            let oldWidth = oldChild.as_ref().map(|n| n.width).unwrap_or(0);
+            return self.CreateWith(self.structure, GreenValue::Children(newList), self.width + (newWidth - oldWidth));
+        }
+        self.clone()
+    }
+}
+
+impl<T: Copy> GreenNode<T> {
+    pub fn EnsureTerminal(&self) -> &str {
+        match &self.value {
+            GreenValue::Text(s) => s,
+            _ => panic!("This operation is only valid on a terminal token."),
+        }
+    }
+
+    pub fn AsText(&self) -> &str {
+        self.EnsureTerminal()
+    }
+    pub fn AsLiteral(&self) -> &str {
+        self.EnsureTerminal()
+    }
+    pub fn AsInteger(&self) -> i32 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsFloat(&self) -> f32 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsByte(&self) -> u8 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsSByte(&self) -> i8 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsInt16(&self) -> i16 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsUInt16(&self) -> u16 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsInt32(&self) -> i32 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsUInt32(&self) -> u32 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsInt64(&self) -> i64 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsUInt64(&self) -> u64 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsSingle(&self) -> f32 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsDouble(&self) -> f64 {
+        self.EnsureTerminal().parse().unwrap()
+    }
+    pub fn AsBoolean(&self) -> bool {
+        self.EnsureTerminal().parse().unwrap()
+    }
+}
+
+/// GreenNodeKey is the intern-cache key. Equality and hashing mirror the C#
+/// struct: strings by value, child lists by child identity (ids), any other
+/// single node by identity.
+pub struct GreenNodeKey<T> {
+    pub Type: T,
+    pub Structure: NodeStructure,
+    pub Width: i32,
+    pub Value: GreenValue<T>,
+}
+
+impl<T> GreenNodeKey<T> {
+    pub fn new(nodeType: T, structure: NodeStructure, width: i32, value: GreenValue<T>) -> Self {
+        GreenNodeKey { Type: nodeType, Structure: structure, Width: width, Value: value }
+    }
+}
+
+pub fn GreenValueEquals<T>(a: &GreenValue<T>, b: &GreenValue<T>) -> bool {
+    match (a, b) {
+        (GreenValue::None, GreenValue::None) => true,
+        (GreenValue::Text(s1), GreenValue::Text(s2)) => s1 == s2,
+        (GreenValue::Children(l1), GreenValue::Children(l2)) => {
+            if l1.len() != l2.len() {
+                return false;
+            }
+            for (e1, e2) in l1.iter().zip(l2.iter()) {
+                match (e1, e2) {
+                    (None, None) => continue,
+                    (Some(a), Some(b)) => {
+                        if a.id != b.id {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        (GreenValue::Child(c1), GreenValue::Child(c2)) => match (c1, c2) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.id == b.id,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn HashGreenValue<T, H: Hasher>(value: &GreenValue<T>, state: &mut H) {
+    match value {
+        GreenValue::None => {}
+        GreenValue::Text(s) => s.hash(state),
+        GreenValue::Children(list) => {
+            for child in list {
+                match child {
+                    Some(c) => c.id.hash(state),
+                    None => 0i32.hash(state),
+                }
+            }
+        }
+        GreenValue::Child(child) => match child {
+            Some(c) => c.id.hash(state),
+            None => 0i32.hash(state),
+        },
+    }
+}
+
+impl<T: Copy + Eq + Hash> PartialEq for GreenNodeKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.Type == other.Type
+            && self.Structure == other.Structure
+            && self.Width == other.Width
+            && GreenValueEquals(&self.Value, &other.Value)
+    }
+}
+
+impl<T: Copy + Eq + Hash> Eq for GreenNodeKey<T> {}
+
+impl<T: Copy + Eq + Hash> Hash for GreenNodeKey<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.Type.hash(state);
+        self.Structure.hash(state);
+        self.Width.hash(state);
+        HashGreenValue(&self.Value, state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ParserExtensions: the static class ParserExtensions.
+// ---------------------------------------------------------------------------
+
+pub type CreateTerminalFunc<T> = fn(NodeStructure, &str, i32, i32) -> GreenNodeRef<T>;
+pub type DfaMatcher = fn(&dyn ITextDocument, i32) -> Option<String>;
+
+pub struct ParserExtensions;
+
+/// Folds one char the way .NET's OrdinalIgnoreCase comparison does (it
+/// compares uppercased UTF-16 code units).
+pub fn CharUpper(c: char) -> char {
+    c.to_uppercase().next().unwrap_or(c)
+}
+
+/// MemoryExtensions.Equals with StringComparison.Ordinal / OrdinalIgnoreCase.
+pub fn CharsEqual(a: &[char], b: &[char], ignoreCase: bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if ignoreCase {
+            if CharUpper(a[i]) != CharUpper(b[i]) {
+                return false;
+            }
+        } else if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn CharsToString(chars: &[char]) -> String {
+    chars.iter().collect()
+}
+
+impl ParserExtensions {
+    pub fn MatchLiteral(text: &dyn ITextDocument, offset: i32, literal: &str, literalLength: i32, ignoreCase: bool) -> bool {
+        if offset + literalLength > text.Length() {
+            return false;
+        }
+        let segment = text.GetText(offset, literalLength);
+        let lit: Vec<char> = literal.chars().collect();
+        CharsEqual(segment, &lit, ignoreCase)
+    }
+
+    pub fn MatchCharacter(text: &dyn ITextDocument, offset: i32, literal: char, ignoreCase: bool) -> bool {
+        if offset >= text.Length() {
+            return false;
+        }
+        let segment = text.GetText(offset, 1);
+        if ignoreCase {
+            return CharUpper(segment[0]) == CharUpper(literal);
+        }
+        segment[0] == literal
+    }
+
+    /// Keyword dispatch: a bit mask of alternatives whose literal prefix
+    /// extends the text at the offset. u64::MAX means "attempt everything"
+    /// (no trie, or nothing can be ruled out).
+    pub fn KeywordCandidates(
+        root: Option<&KeywordTrieNode>,
+        text: &dyn ITextDocument,
+        offset: i32,
+        triviaCanMatch: Option<fn(&dyn ITextDocument, i32) -> bool>,
+    ) -> u64 {
+        let root = match root {
+            Some(r) => r,
+            None => return u64::MAX,
+        };
+        let mut from = offset;
+        if let Some(canMatch) = triviaCanMatch {
+            if canMatch(text, offset) {
+                // Trivia sits between the offset and the token: probe after
+                // the whitespace run, unless a whitespace-led literal exists
+                // or trivia could start there too.
+                if root.HasWhitespaceLiteral {
+                    return u64::MAX;
+                }
+                let mut p = offset;
+                while p < text.Length() && text.At(p).is_whitespace() {
+                    p += 1;
+                }
+                if p == offset || canMatch(text, p) {
+                    return u64::MAX;
+                }
+                from = p;
+            }
+        }
+        let mut mask = root.AlwaysMask;
+        let mut node: Option<&KeywordTrieNode> = Some(root);
+        let mut i = from;
+        while i < text.Length() && node.is_some() {
+            let code = text.At(i).to_lowercase().next().unwrap_or(text.At(i)) as i32;
+            node = node.unwrap().Children.get(&code);
+            if let Some(n) = node {
+                for alt in &n.Alternatives {
+                    if *alt < 64 {
+                        mask |= 1u64 << *alt;
+                    }
+                }
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    pub fn MatchAndAddCharacter<T: Copy>(
+        text: &dyn ITextDocument,
+        parser: &dyn IParserRunner<T>,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        uniqueId: i32,
+        lit: char,
+        esc: &str,
+        ignoreCase: bool,
+        currentOffset: &mut i32,
+        hasCommitted: &mut bool,
+        localMaxOffset: &mut i32,
+        results: &mut Vec<Option<GreenNodeRef<T>>>,
+        lastStructuralResultsCount: i32,
+        panicked: &mut bool,
+        isRoot: bool,
+        ctx: &mut ParserContext,
+        expectedMsg: &str,
+    ) -> (bool, Option<ParseResult<T>>) {
+        if *panicked {
+            return (true, None);
+        }
+
+        *localMaxOffset = (*localMaxOffset).max(*currentOffset + 1);
+        if ParserExtensions::MatchCharacter(text, *currentOffset, lit, ignoreCase) {
+            let matchedText = if ignoreCase { CharsToString(text.GetText(*currentOffset, 1)) } else { esc.to_string() };
+            results.push(Some(createTerminal(NodeStructure::Literal, &matchedText, ruleId, 1)));
+            *currentOffset += 1;
+            *hasCommitted = true;
+            return (true, None);
+        }
+        ParserExtensions::TryRecover(
+            text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results,
+            lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx,
+        )
+    }
+
+    pub fn MatchAndAddLiteral<T: Copy>(
+        text: &dyn ITextDocument,
+        parser: &dyn IParserRunner<T>,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        uniqueId: i32,
+        lit: &str,
+        litLen: i32,
+        ignoreCase: bool,
+        currentOffset: &mut i32,
+        hasCommitted: &mut bool,
+        localMaxOffset: &mut i32,
+        results: &mut Vec<Option<GreenNodeRef<T>>>,
+        lastStructuralResultsCount: i32,
+        panicked: &mut bool,
+        isRoot: bool,
+        ctx: &mut ParserContext,
+        expectedMsg: &str,
+    ) -> (bool, Option<ParseResult<T>>) {
+        if *panicked {
+            return (true, None);
+        }
+
+        *localMaxOffset = (*localMaxOffset).max(*currentOffset + litLen);
+        if ParserExtensions::MatchLiteral(text, *currentOffset, lit, litLen, ignoreCase) {
+            let matchedText = if ignoreCase { CharsToString(text.GetText(*currentOffset, litLen)) } else { lit.to_string() };
+            results.push(Some(createTerminal(NodeStructure::Literal, &matchedText, ruleId, litLen)));
+            *currentOffset += litLen;
+            *hasCommitted = true;
+            return (true, None);
+        }
+        ParserExtensions::TryRecover(
+            text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results,
+            lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx,
+        )
+    }
+
+    pub fn MatchAndAddDfa<T: Copy>(
+        text: &dyn ITextDocument,
+        parser: &dyn IParserRunner<T>,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        uniqueId: i32,
+        dfaId: i32,
+        structure: NodeStructure,
+        matcher: DfaMatcher,
+        currentOffset: &mut i32,
+        hasCommitted: &mut bool,
+        localMaxOffset: &mut i32,
+        results: &mut Vec<Option<GreenNodeRef<T>>>,
+        lastStructuralResultsCount: i32,
+        panicked: &mut bool,
+        isRoot: bool,
+        ctx: &mut ParserContext,
+        expectedMsg: &str,
+    ) -> (bool, Option<ParseResult<T>>) {
+        if *panicked {
+            return (true, None);
+        }
+
+        let cacheKey: i64 = ((*currentOffset as i64) << 32) | (dfaId as u32 as i64);
+        let useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: Option<String>;
+        if useDfaCache {
+            if let Some(cached) = ctx.DfaCache.get(&cacheKey) {
+                mval = cached.clone();
+            } else {
+                let m = matcher(text, *currentOffset);
+                ctx.DfaCache.insert(cacheKey, m.clone());
+                mval = m;
+            }
+        } else {
+            mval = matcher(text, *currentOffset);
+        }
+
+        if let Some(m) = mval {
+            let len = m.chars().count() as i32;
+            results.push(Some(createTerminal(structure, &m, ruleId, len)));
+            *currentOffset += len;
+            *hasCommitted = true;
+            *localMaxOffset = (*localMaxOffset).max(*currentOffset);
+            return (true, None);
+        }
+        ParserExtensions::TryRecover(
+            text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results,
+            lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx,
+        )
+    }
+
+    pub fn MatchAndAddDfaStrict<T: Copy>(
+        text: &dyn ITextDocument,
+        parser: &dyn IParserRunner<T>,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        uniqueId: i32,
+        dfaId: i32,
+        matcher: DfaMatcher,
+        targetLiteral: &str,
+        ignoreCase: bool,
+        currentOffset: &mut i32,
+        hasCommitted: &mut bool,
+        localMaxOffset: &mut i32,
+        results: &mut Vec<Option<GreenNodeRef<T>>>,
+        lastStructuralResultsCount: i32,
+        panicked: &mut bool,
+        isRoot: bool,
+        ctx: &mut ParserContext,
+        expectedMsg: &str,
+    ) -> (bool, Option<ParseResult<T>>) {
+        if *panicked {
+            return (true, None);
+        }
+
+        let cacheKey: i64 = ((*currentOffset as i64) << 32) | (dfaId as u32 as i64);
+        let useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: Option<String>;
+        if useDfaCache {
+            if let Some(cached) = ctx.DfaCache.get(&cacheKey) {
+                mval = cached.clone();
+            } else {
+                let m = matcher(text, *currentOffset);
+                ctx.DfaCache.insert(cacheKey, m.clone());
+                mval = m;
+            }
+        } else {
+            mval = matcher(text, *currentOffset);
+        }
+
+        if let Some(m) = mval {
+            let target: Vec<char> = targetLiteral.chars().collect();
+            let matched: Vec<char> = m.chars().collect();
+            if CharsEqual(&matched, &target, ignoreCase) {
+                let len = m.chars().count() as i32;
+                results.push(Some(createTerminal(NodeStructure::Literal, &m, ruleId, len)));
+                *currentOffset += len;
+                *hasCommitted = true;
+                *localMaxOffset = (*localMaxOffset).max(*currentOffset);
+                return (true, None);
+            }
+        }
+        ParserExtensions::TryRecover(
+            text, parser, createTerminal, *currentOffset, ruleId, uniqueId, expectedMsg, localMaxOffset, results,
+            lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx,
+        )
+    }
+
+    pub fn ParseAndAddElement<T: Copy, F>(
+        text: &dyn ITextDocument,
+        parser: &dyn IParserRunner<T>,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        uniqueId: i32,
+        parseFunc: F,
+        memo: &mut dyn MemoIndex<T>,
+        currentOffset: &mut i32,
+        hasCommitted: &mut bool,
+        localMaxOffset: &mut i32,
+        results: &mut Vec<Option<GreenNodeRef<T>>>,
+        lastStructuralResultsCount: i32,
+        panicked: &mut bool,
+        isRoot: bool,
+        ctx: &mut ParserContext,
+        expectedMsg: &str,
+    ) -> (bool, Option<ParseResult<T>>)
+    where
+        F: Fn(&dyn ITextDocument, i32, &mut dyn MemoIndex<T>, &mut ParserContext) -> Option<ParseResult<T>>,
+    {
+        if *panicked {
+            return (true, None);
+        }
+
+        let res = parseFunc(text, *currentOffset, memo, ctx);
+        if let Some(r) = &res {
+            *localMaxOffset = (*localMaxOffset).max(r.DependencyLimit);
+            if r.Success {
+                if let Some(node) = &r.Node {
+                    if node.width > 0 || node.structure == NodeStructure::Eof {
+                        results.push(Some(node.clone()));
+                    }
+                }
+                *currentOffset = r.NewOffset;
+                *hasCommitted = true;
+                return (true, None);
+            }
+        }
+        let recoverMsg = match &res {
+            Some(r) => match &r.Error {
+                Some(e) => e.clone(),
+                None => expectedMsg.to_string(),
+            },
+            None => expectedMsg.to_string(),
+        };
+        ParserExtensions::TryRecover(
+            text, parser, createTerminal, *currentOffset, ruleId, uniqueId, &recoverMsg, localMaxOffset, results,
+            lastStructuralResultsCount, currentOffset, panicked, *hasCommitted || isRoot, ctx,
+        )
+    }
+
+    pub fn SpeculativeMatchCharacter<T: Copy>(
+        text: &dyn ITextDocument,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        lit: char,
+        esc: &str,
+        ignoreCase: bool,
+        currentOffset: i32,
+        localMaxOffset: &mut i32,
+        _ctx: &mut ParserContext,
+    ) -> (bool, Option<GreenNodeRef<T>>, i32) {
+        *localMaxOffset = (*localMaxOffset).max(currentOffset + 1);
+        if ParserExtensions::MatchCharacter(text, currentOffset, lit, ignoreCase) {
+            let matchedText = if ignoreCase { CharsToString(text.GetText(currentOffset, 1)) } else { esc.to_string() };
+            return (true, Some(createTerminal(NodeStructure::Literal, &matchedText, ruleId, 1)), currentOffset + 1);
+        }
+        (false, None, currentOffset)
+    }
+
+    pub fn SpeculativeMatchLiteral<T: Copy>(
+        text: &dyn ITextDocument,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        lit: &str,
+        litLen: i32,
+        ignoreCase: bool,
+        currentOffset: i32,
+        localMaxOffset: &mut i32,
+        _ctx: &mut ParserContext,
+    ) -> (bool, Option<GreenNodeRef<T>>, i32) {
+        *localMaxOffset = (*localMaxOffset).max(currentOffset + litLen);
+        if ParserExtensions::MatchLiteral(text, currentOffset, lit, litLen, ignoreCase) {
+            let matchedText = if ignoreCase { CharsToString(text.GetText(currentOffset, litLen)) } else { lit.to_string() };
+            return (true, Some(createTerminal(NodeStructure::Literal, &matchedText, ruleId, litLen)), currentOffset + litLen);
+        }
+        (false, None, currentOffset)
+    }
+
+    pub fn SpeculativeMatchDfa<T: Copy>(
+        text: &dyn ITextDocument,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        dfaId: i32,
+        matcher: DfaMatcher,
+        currentOffset: i32,
+        localMaxOffset: &mut i32,
+        ctx: &mut ParserContext,
+    ) -> (bool, Option<GreenNodeRef<T>>, i32) {
+        let cacheKey: i64 = ((currentOffset as i64) << 32) | (dfaId as u32 as i64);
+        let useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: Option<String>;
+        if useDfaCache {
+            if let Some(cached) = ctx.DfaCache.get(&cacheKey) {
+                mval = cached.clone();
+            } else {
+                let m = matcher(text, currentOffset);
+                ctx.DfaCache.insert(cacheKey, m.clone());
+                mval = m;
+            }
+        } else {
+            mval = matcher(text, currentOffset);
+        }
+
+        if let Some(m) = mval {
+            let len = m.chars().count() as i32;
+            let newOffset = currentOffset + len;
+            *localMaxOffset = (*localMaxOffset).max(newOffset);
+            return (true, Some(createTerminal(NodeStructure::Token, &m, ruleId, len)), newOffset);
+        }
+        *localMaxOffset = (*localMaxOffset).max(currentOffset + 1);
+        (false, None, currentOffset)
+    }
+
+    pub fn SpeculativeMatchDfaStrict<T: Copy>(
+        text: &dyn ITextDocument,
+        createTerminal: CreateTerminalFunc<T>,
+        ruleId: i32,
+        dfaId: i32,
+        matcher: DfaMatcher,
+        targetLiteral: &str,
+        ignoreCase: bool,
+        currentOffset: i32,
+        localMaxOffset: &mut i32,
+        ctx: &mut ParserContext,
+    ) -> (bool, Option<GreenNodeRef<T>>, i32) {
+        let cacheKey: i64 = ((currentOffset as i64) << 32) | (dfaId as u32 as i64);
+        let useDfaCache = ctx.Options.EnableDfaCache;
+        let mval: Option<String>;
+        if useDfaCache {
+            if let Some(cached) = ctx.DfaCache.get(&cacheKey) {
+                mval = cached.clone();
+            } else {
+                let m = matcher(text, currentOffset);
+                ctx.DfaCache.insert(cacheKey, m.clone());
+                mval = m;
+            }
+        } else {
+            mval = matcher(text, currentOffset);
+        }
+
+        if let Some(m) = mval {
+            let target: Vec<char> = targetLiteral.chars().collect();
+            let matched: Vec<char> = m.chars().collect();
+            if CharsEqual(&matched, &target, ignoreCase) {
+                let len = m.chars().count() as i32;
+                let newOffset = currentOffset + len;
+                *localMaxOffset = (*localMaxOffset).max(newOffset);
+                return (true, Some(createTerminal(NodeStructure::Literal, &m, ruleId, len)), newOffset);
+            }
+        }
+        *localMaxOffset = (*localMaxOffset).max(currentOffset + 1);
+        (false, None, currentOffset)
+    }
+
+    pub fn SpeculativeParseElement<T: Copy, F>(
+        text: &dyn ITextDocument,
+        _createTerminal: CreateTerminalFunc<T>,
+        _ruleId: i32,
+        parseFunc: F,
+        memo: &mut dyn MemoIndex<T>,
+        currentOffset: i32,
+        localMaxOffset: &mut i32,
+        ctx: &mut ParserContext,
+    ) -> (bool, Option<GreenNodeRef<T>>, i32)
+    where
+        F: Fn(&dyn ITextDocument, i32, &mut dyn MemoIndex<T>, &mut ParserContext) -> Option<ParseResult<T>>,
+    {
+        let res = parseFunc(text, currentOffset, memo, ctx);
+        if let Some(r) = &res {
+            *localMaxOffset = (*localMaxOffset).max(r.DependencyLimit);
+            if r.Success {
+                return (true, r.Node.clone(), r.NewOffset);
+            }
+        }
+        (false, None, currentOffset)
+    }
+
+    pub fn TryRecover<T: Copy>(
+        text: &dyn ITextDocument,
+        parser: &dyn IParserRunner<T>,
+        createTerminal: CreateTerminalFunc<T>,
+        failStartOffset: i32,
+        ruleId: i32,
+        uniqueId: i32,
+        errorMsg: &str,
+        localMaxOffset: &mut i32,
+        results: &mut Vec<Option<GreenNodeRef<T>>>,
+        _truncateResultsCount: i32,
+        currentOffsetRef: &mut i32,
+        panicked: &mut bool,
+        hasCommitted: bool,
+        ctx: &mut ParserContext,
+    ) -> (bool, Option<ParseResult<T>>) {
+        if ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery {
+            return (
+                false,
+                Some(ParseResult {
+                    Success: false,
+                    Error: Some(errorMsg.to_string()),
+                    NewOffset: failStartOffset,
+                    DependencyLimit: *localMaxOffset,
+                    RuleId: ruleId,
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let shouldRecover = hasCommitted || ctx.ForceRecover;
+
+        let mut recoveredOffset: i32 = -1;
+        let mut recoveredRuleId: i32 = -1;
+        // Sibling arrays never contain the rule itself, so no dedupe is needed
+        // for the initial fill; later stack-derived additions do overlap.
+        let mut candidateUniqueIds: Vec<i32> = Vec::new();
+        candidateUniqueIds.push(uniqueId);
+        if let Some(sibs) = parser.RuleNextSiblings().get(&uniqueId) {
+            for sibId in sibs {
+                candidateUniqueIds.push(*sibId);
+            }
+        }
+        if shouldRecover {
+            let stack = ctx.ActiveRuleStack.clone();
+            for sIdx in (0..stack.len()).rev() {
+                let parentId = stack[sIdx];
+                if parser.RuleIsLoop().contains(&parentId) && !candidateUniqueIds.contains(&parentId) {
+                    candidateUniqueIds.push(parentId);
+                }
+                if let Some(parentSibs) = parser.RuleNextSiblings().get(&parentId) {
+                    for sibId in parentSibs {
+                        if !candidateUniqueIds.contains(sibId) {
+                            candidateUniqueIds.push(*sibId);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+        let mut candidateRuleIds: Vec<i32> = Vec::with_capacity(candidateUniqueIds.len());
+        for uid in &candidateUniqueIds {
+            candidateRuleIds.push(*parser.RuleIdMapping().get(uid).unwrap_or(uid));
+        }
+
+        if shouldRecover && !candidateRuleIds.is_empty() {
+            let mut recoveryMemo = SpatialCSTIndex::new();
+            let mut candidateCtx = ParserContext::new();
+            candidateCtx.Options = ctx.Options.clone();
+            candidateCtx.CancellationToken = ctx.CancellationToken.clone();
+            candidateCtx.ActiveRuleStack = ctx.ActiveRuleStack.clone();
+            candidateCtx.IsRecoveringSkip = true;
+
+            let mut maxScanDep = failStartOffset;
+            let mut i = failStartOffset;
+            while i <= text.Length() {
+                for candId in &candidateRuleIds {
+                    let res = parser.ParseRule(*candId, text, i, &mut recoveryMemo, &mut candidateCtx);
+                    if let Some(r) = &res {
+                        if r.DependencyLimit > maxScanDep {
+                            maxScanDep = r.DependencyLimit;
+                        }
+                        if r.Success && r.Error.is_none() && (r.NewOffset > i || i == text.Length()) {
+                            recoveredOffset = i;
+                            recoveredRuleId = *candId;
+                            break;
+                        }
+                    }
+                }
+                if recoveredOffset != -1 {
+                    break;
+                }
+                i += 1;
+            }
+            *localMaxOffset = (*localMaxOffset).max(if recoveredOffset != -1 { maxScanDep } else { text.Length() });
+        }
+
+        if recoveredOffset != -1 {
+            let len = recoveredOffset - failStartOffset;
+
+            // Refine only from the failed rule and its statically known next siblings.
+            // Accumulated expected-path state depends on exploration history, which
+            // would make the message differ between parses of the same text.
+            let mut msgRuleIds: Vec<i32> = Vec::new();
+            msgRuleIds.push(uniqueId);
+            if let Some(msgSibs) = parser.RuleNextSiblings().get(&uniqueId) {
+                msgRuleIds.extend(msgSibs.iter().copied());
+            }
+            let mut msgDescriptions: Vec<String> = Vec::with_capacity(msgRuleIds.len());
+            for uid in &msgRuleIds {
+                if let Some(templates) = parser.RuleExpectations().get(uid) {
+                    for t in templates {
+                        if !t.Description.is_empty() && !msgDescriptions.contains(&t.Description) {
+                            msgDescriptions.push(t.Description.clone());
+                        }
+                    }
+                }
+            }
+
+            let mut elementName = "parser".to_string();
+            if let Some(ownTemplates) = parser.RuleExpectations().get(&uniqueId) {
+                if !ownTemplates.is_empty() && !ownTemplates[0].ElementName.is_empty() {
+                    elementName = ownTemplates[0].ElementName.clone();
+                }
+            }
+
+            let unexpected: String;
+            let messageDependencyEnd: i32;
+            if recoveredOffset > failStartOffset {
+                unexpected = CharsToString(text.GetText(failStartOffset, len)).trim().to_string();
+                messageDependencyEnd = recoveredOffset;
+            } else {
+                // Look ahead only as far as the next token instead of materializing
+                // the whole remaining document.
+                let mut scan = failStartOffset;
+                while scan < text.Length() && text.At(scan).is_whitespace() {
+                    scan += 1;
+                }
+                let tokenStart = scan;
+                while scan < text.Length() && !text.At(scan).is_whitespace() {
+                    scan += 1;
+                }
+                unexpected = if scan > tokenStart { CharsToString(text.GetText(tokenStart, scan - tokenStart)) } else { "EOF".to_string() };
+                messageDependencyEnd = scan;
+            }
+            // The message embeds this text, so the cached result must declare the
+            // dependency: an edit inside the quoted snippet would otherwise leave a
+            // stale message in a memoized error.
+            *localMaxOffset = (*localMaxOffset).max(messageDependencyEnd);
+
+            let mut refinedErrorMsg = errorMsg.to_string();
+            if msgDescriptions.len() > 1 {
+                refinedErrorMsg = format!("Expected one of: {}, got '{}'", msgDescriptions.join(", "), unexpected);
+            } else if msgDescriptions.len() == 1 {
+                let expectedDesc = &msgDescriptions[0];
+                let prefix = if expectedDesc.to_lowercase().starts_with("expected") { "" } else { "Expected " };
+                refinedErrorMsg = format!("{}{}, got '{}'", prefix, expectedDesc, unexpected);
+            }
+
+            // No absolute offsets in the node text: shared nodes are shifted on later
+            // edits but their embedded message cannot be, so offsets would go stale.
+            // The error node's position/width and the ParseError fields encode them.
+            let msg = format!("Syntax Error in {}: {}", elementName, refinedErrorMsg);
+            // Payload only: build it lazily so failed recovery scans pay nothing.
+            let mut expectedRules: Option<Vec<ExpectedRule>> = None;
+            if ctx.Options.PopulateExpectedRules {
+                let mut list: Vec<ExpectedRule> = Vec::new();
+                let mut expectedSeen: Vec<String> = Vec::new();
+                for uid in &candidateUniqueIds {
+                    if let Some(templates) = parser.RuleExpectations().get(uid) {
+                        for t in templates {
+                            let key = format!("{}|{}|{}", t.RuleId, t.Description, t.ElementName);
+                            if !expectedSeen.contains(&key) {
+                                expectedSeen.push(key);
+                                list.push(t.clone());
+                            }
+                        }
+                    }
+                }
+                expectedRules = Some(list);
+            }
+            ctx.RecoveredErrors.push(ParseError {
+                Message: msg.clone(),
+                Offset: failStartOffset,
+                RecoveredOffset: Some(recoveredOffset),
+                ExpectedRules: expectedRules,
+            });
+            let errNode = createTerminal(NodeStructure::ErrorNode, &msg, 0, recoveredOffset - failStartOffset);
+            results.push(Some(errNode));
+
+            if recoveredRuleId == ruleId {
+                let mut freshMemo = SpatialCSTIndex::new();
+                let res = parser.ParseRule(ruleId, text, recoveredOffset, &mut freshMemo, ctx);
+                if let Some(r) = &res {
+                    if r.Node.is_some() {
+                        results.push(r.Node.clone());
+                    }
+                }
+                *currentOffsetRef = match &res {
+                    Some(r) => r.NewOffset,
+                    None => recoveredOffset,
+                };
+                *panicked = false;
+                return (true, None);
+            }
+
+            *currentOffsetRef = recoveredOffset;
+            // Continue with the remaining rules of the element at the recovered
+            // offset instead of skipping them. The rule sequence is finite, so
+            // this always terminates.
+            *panicked = false;
+            return (true, None);
+        }
+
+        (
+            false,
+            Some(ParseResult {
+                Success: false,
+                Error: Some(errorMsg.to_string()),
+                NewOffset: failStartOffset,
+                DependencyLimit: *localMaxOffset,
+                RuleId: ruleId,
+                ..Default::default()
+            }),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memo index
+// ---------------------------------------------------------------------------
+
+pub struct CSTNode<T> {
+    pub RuleId: i32,
+    pub Start: i32,
+    pub End: i32,
+    pub DependencyLimit: i32,
+    pub Result: ParseResult<T>,
+}
+
+impl<T> Clone for CSTNode<T> {
+    fn clone(&self) -> Self {
+        CSTNode {
+            RuleId: self.RuleId,
+            Start: self.Start,
+            End: self.End,
+            DependencyLimit: self.DependencyLimit,
+            Result: self.Result.clone(),
+        }
+    }
+}
+
+/// MemoIndex is the read/write surface the parser uses. SpatialCSTIndex is
+/// the plain memo; TransactionalCSTIndex and TranslatedCSTIndex are views over
+/// it (the C# subclasses).
+pub trait MemoIndex<T> {
+    fn Has(&self, ruleId: i32, offset: i32) -> bool;
+    /// The C# TryGet returns the shared ParseResult; the immutable result is
+    /// cloned here (the green nodes it references stay shared).
+    fn TryGet(&mut self, ruleId: i32, offset: i32) -> Option<ParseResult<T>>;
+    fn Set(&mut self, ruleId: i32, offset: i32, result: ParseResult<T>);
+}
+
+pub struct SpatialCSTIndex<T> {
+    pub NodesByOffset: HashMap<i32, HashMap<i32, CSTNode<T>>>,
+    pub TotalNodes: i32,
+    pub LastDiscardedNodes: Vec<CSTNode<T>>,
+}
+
+impl<T> SpatialCSTIndex<T> {
+    pub fn new() -> Self {
+        SpatialCSTIndex { NodesByOffset: HashMap::new(), TotalNodes: 0, LastDiscardedNodes: Vec::new() }
+    }
+
+    pub fn Has(&self, ruleId: i32, offset: i32) -> bool {
+        match self.NodesByOffset.get(&offset) {
+            Some(ruleMap) => ruleMap.contains_key(&ruleId),
+            None => false,
+        }
+    }
+
+    pub fn Get(&self, ruleId: i32, offset: i32) -> Option<&ParseResult<T>> {
+        self.NodesByOffset.get(&offset).and_then(|ruleMap| ruleMap.get(&ruleId)).map(|node| &node.Result)
+    }
+
+    pub fn TryGet(&self, ruleId: i32, offset: i32) -> Option<&ParseResult<T>> {
+        self.Get(ruleId, offset)
+    }
+
+    pub fn Set(&mut self, ruleId: i32, offset: i32, result: ParseResult<T>) {
+        let dependencyLimit = result.DependencyLimit;
+        let end = result.NewOffset;
+        let node = CSTNode { RuleId: ruleId, Start: offset, End: end, DependencyLimit: dependencyLimit, Result: result };
+        let ruleMap = self.NodesByOffset.entry(offset).or_insert_with(HashMap::new);
+        if !ruleMap.contains_key(&ruleId) {
+            self.TotalNodes += 1;
+        }
+        ruleMap.insert(ruleId, node);
+    }
+
+    pub fn Clear(&mut self) {
+        self.NodesByOffset.clear();
+        self.TotalNodes = 0;
+        self.LastDiscardedNodes.clear();
+    }
+
+    pub fn EvictTainted(&mut self) {
+        let mut nextNodesByOffset: HashMap<i32, HashMap<i32, CSTNode<T>>> = HashMap::with_capacity(self.NodesByOffset.len());
+        let mut nextTotalNodes = 0;
+        for (offset, ruleMap) in self.NodesByOffset.iter() {
+            for (ruleId, node) in ruleMap.iter() {
+                let res = &node.Result;
+                let tainted = !res.Success
+                    || res.Error.is_some()
+                    || res.RecoveredErrors.as_ref().map(|e| !e.is_empty()).unwrap_or(false);
+                if tainted {
+                    continue;
+                }
+                nextNodesByOffset.entry(*offset).or_insert_with(|| HashMap::with_capacity(ruleMap.len())).insert(*ruleId, node.clone());
+                nextTotalNodes += 1;
+            }
+        }
+        self.NodesByOffset = nextNodesByOffset;
+        self.TotalNodes = nextTotalNodes;
+    }
+
+    pub fn ApplyEdit(&mut self, editOffset: i32, removedLength: i32, delta: i32) {
+        let mut nextNodesByOffset: HashMap<i32, HashMap<i32, CSTNode<T>>> = HashMap::with_capacity(self.NodesByOffset.len());
+        let mut nextTotalNodes = 0;
+        let mut discarded: Vec<CSTNode<T>> = Vec::new();
+        for (_startOffset, ruleMap) in self.NodesByOffset.iter() {
+            for (ruleId, node) in ruleMap.iter() {
+                let dependencyLimit = node.DependencyLimit;
+                // Case 1: Parse started before the edit point
+                if node.Start < editOffset {
+                    if dependencyLimit >= editOffset {
+                        discarded.push(node.clone());
+                        continue; // Overlaps with edit, discard
+                    }
+                    nextNodesByOffset.entry(node.Start).or_insert_with(|| HashMap::with_capacity(ruleMap.len())).insert(*ruleId, node.clone());
+                    nextTotalNodes += 1;
+                }
+                // Case 2: Parse started inside edited/deleted range
+                else if node.Start >= editOffset && node.Start < editOffset + removedLength {
+                    discarded.push(node.clone());
+                    continue; // Discard completely
+                }
+                // Case 3: Parse started after the edited/deleted range
+                else {
+                    let newStart = node.Start + delta;
+                    let newEnd = node.End + delta;
+                    let newDependencyLimit = node.DependencyLimit + delta;
+                    let recoveredErrors: Option<Vec<ParseError>> = match &node.Result.RecoveredErrors {
+                        Some(errs) => Some(
+                            errs.iter()
+                                .map(|err| ParseError { Message: err.Message.clone(), Offset: err.Offset + delta, ..Default::default() })
+                                .collect(),
+                        ),
+                        None => Some(Vec::new()),
+                    };
+                    let shiftedResult = ParseResult {
+                        Success: node.Result.Success,
+                        NewOffset: node.Result.NewOffset + delta,
+                        DependencyLimit: newDependencyLimit,
+                        Error: node.Result.Error.clone(),
+                        RuleId: node.Result.RuleId,
+                        Node: node.Result.Node.clone(), // Identity copy! O(1) shifting under Red-Green design!
+                        RecoveredErrors: recoveredErrors,
+                    };
+                    let shiftedNode = CSTNode {
+                        RuleId: *ruleId,
+                        Start: newStart,
+                        End: newEnd,
+                        DependencyLimit: newDependencyLimit,
+                        Result: shiftedResult,
+                    };
+                    nextNodesByOffset.entry(newStart).or_insert_with(|| HashMap::with_capacity(ruleMap.len())).insert(*ruleId, shiftedNode);
+                    nextTotalNodes += 1;
+                }
+            }
+        }
+        self.NodesByOffset = nextNodesByOffset;
+        self.TotalNodes = nextTotalNodes;
+        self.LastDiscardedNodes = discarded;
+    }
+}
+
+impl<T> Default for SpatialCSTIndex<T> {
+    fn default() -> Self {
+        SpatialCSTIndex::new()
+    }
+}
+
+impl<T> MemoIndex<T> for SpatialCSTIndex<T> {
+    fn Has(&self, ruleId: i32, offset: i32) -> bool {
+        SpatialCSTIndex::Has(self, ruleId, offset)
+    }
+    fn TryGet(&mut self, ruleId: i32, offset: i32) -> Option<ParseResult<T>> {
+        SpatialCSTIndex::TryGet(self, ruleId, offset).cloned()
+    }
+    fn Set(&mut self, ruleId: i32, offset: i32, result: ParseResult<T>) {
+        SpatialCSTIndex::Set(self, ruleId, offset, result)
+    }
+}
+
+/// Write-buffering view over a SpatialCSTIndex: reads fall through to the
+/// parent, writes stay local until Commit. Mirrors the TS TransactionalMemo so
+/// a failed convergence candidate cannot poison the memo shared with the
+/// fallback parse.
+pub struct TransactionalCSTIndex<T> {
+    pub local: SpatialCSTIndex<T>,
+    pub parent: Rc<RefCell<SpatialCSTIndex<T>>>,
+}
+
+impl<T> TransactionalCSTIndex<T> {
+    pub fn new(parent: Rc<RefCell<SpatialCSTIndex<T>>>) -> Self {
+        TransactionalCSTIndex { local: SpatialCSTIndex::new(), parent }
+    }
+
+    pub fn Commit(&mut self) {
+        let mut parent = self.parent.borrow_mut();
+        for (offset, ruleMap) in self.local.NodesByOffset.iter() {
+            for (ruleId, node) in ruleMap.iter() {
+                parent.Set(*ruleId, *offset, node.Result.clone());
+            }
+        }
+    }
+}
+
+impl<T> MemoIndex<T> for TransactionalCSTIndex<T> {
+    fn Has(&self, ruleId: i32, offset: i32) -> bool {
+        self.local.Has(ruleId, offset) || self.parent.borrow().Has(ruleId, offset)
+    }
+    fn TryGet(&mut self, ruleId: i32, offset: i32) -> Option<ParseResult<T>> {
+        if let Some(cached) = self.local.TryGet(ruleId, offset) {
+            return Some(cached.clone());
+        }
+        let parent = self.parent.borrow();
+        parent.TryGet(ruleId, offset).cloned()
+    }
+    fn Set(&mut self, ruleId: i32, offset: i32, result: ParseResult<T>) {
+        self.local.Set(ruleId, offset, result)
+    }
+}
+
+/// One queued edit kept by IncrementalParser: Offset is in sequence
+/// coordinates (relative to the document after the preceding queued edits),
+/// BaseStart/BaseEnd are the same span in the memo's coordinates.
+#[derive(Clone, Copy, Default)]
+pub struct PendingEdit {
+    pub Offset: i32,
+    pub RemovedLength: i32,
+    pub InsertedLength: i32,
+    pub BaseStart: i32,
+    pub BaseEnd: i32,
+}
+
+impl PendingEdit {
+    pub fn new(offset: i32, removedLength: i32, insertedLength: i32, baseStart: i32) -> Self {
+        PendingEdit {
+            Offset: offset,
+            RemovedLength: removedLength,
+            InsertedLength: insertedLength,
+            BaseStart: baseStart,
+            BaseEnd: baseStart + removedLength,
+        }
+    }
+    pub fn Delta(&self) -> i32 {
+        self.InsertedLength - self.RemovedLength
+    }
+}
+
+pub struct MemoOffsetMap;
+
+impl MemoOffsetMap {
+    /// Inverse-maps an offset through queued edits (newest first).
+    pub fn ToBase(pending: &[PendingEdit], offset: i32) -> i32 {
+        let mut o = offset;
+        for i in (0..pending.len()).rev() {
+            let p = pending[i];
+            if o >= p.Offset + p.InsertedLength {
+                o -= p.Delta();
+            } else if o > p.Offset {
+                o = p.Offset; // inside inserted text: clamp
+            }
+        }
+        o
+    }
+}
+
+/// Memo view used while edits are queued instead of applied: lookups
+/// translate current offsets back into the memo's coordinate space and are
+/// rejected when the entry could have observed edited text. Writes stay in
+/// this view and are discarded with it, so the shared memo is never poisoned
+/// by a candidate parse. Mirrors the TS TranslatedMemo.
+pub struct TranslatedCSTIndex<T> {
+    pub local: SpatialCSTIndex<T>,
+    pub inner: Rc<RefCell<SpatialCSTIndex<T>>>,
+    pub pending: Vec<PendingEdit>,
+}
+
+impl<T> TranslatedCSTIndex<T> {
+    pub fn new(inner: Rc<RefCell<SpatialCSTIndex<T>>>, pending: Vec<PendingEdit>) -> Self {
+        TranslatedCSTIndex { local: SpatialCSTIndex::new(), inner, pending }
+    }
+
+    fn IsInvalid(&self, start: i32, dependencyLimit: i32) -> bool {
+        for p in &self.pending {
+            if start < p.BaseStart {
+                if dependencyLimit >= p.BaseStart {
+                    return true;
+                }
+            } else if start < p.BaseEnd {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl<T> MemoIndex<T> for TranslatedCSTIndex<T> {
+    fn Has(&self, ruleId: i32, offset: i32) -> bool {
+        // The C# TranslatedCSTIndex overrides only TryGet; Has stays the base
+        // implementation over the local buffer.
+        self.local.Has(ruleId, offset)
+    }
+    fn TryGet(&mut self, ruleId: i32, offset: i32) -> Option<ParseResult<T>> {
+        if let Some(cached) = self.local.TryGet(ruleId, offset) {
+            return Some(cached.clone());
+        }
+
+        let baseOffset = MemoOffsetMap::ToBase(&self.pending, offset);
+        let entry = {
+            let inner = self.inner.borrow();
+            match inner.TryGet(ruleId, baseOffset) {
+                Some(e) => e.clone(),
+                None => return None,
+            }
+        };
+        if self.IsInvalid(baseOffset, entry.DependencyLimit) {
+            return None;
+        }
+
+        let mut shift = 0;
+        for p in &self.pending {
+            if p.BaseStart <= baseOffset {
+                shift += p.Delta();
+            }
+        }
+        // The mapping is ambiguous at edit boundaries: only serve the entry
+        // if it actually starts here in the current document.
+        if baseOffset + shift != offset {
+            return None;
+        }
+        if shift == 0 {
+            return Some(entry);
+        }
+        let recoveredErrors: Option<Vec<ParseError>> = entry.RecoveredErrors.as_ref().map(|errs| {
+            errs.iter()
+                .map(|err| ParseError {
+                    Message: err.Message.clone(),
+                    Offset: err.Offset + shift,
+                    RecoveredOffset: err.RecoveredOffset.map(|r| r + shift),
+                    ExpectedRules: None,
+                })
+                .collect()
+        });
+        Some(ParseResult {
+            Success: entry.Success,
+            Node: entry.Node.clone(),
+            NewOffset: entry.NewOffset + shift,
+            Error: entry.Error.clone(),
+            RuleId: entry.RuleId,
+            DependencyLimit: entry.DependencyLimit + shift,
+            RecoveredErrors: recoveredErrors,
+        })
+    }
+    fn Set(&mut self, ruleId: i32, offset: i32, result: ParseResult<T>) {
+        self.local.Set(ruleId, offset, result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser context and incremental parser
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IncrementalMode {
+    None = 0,
+    PackratMemo = 1,
+    Convergence = 2,
+    Both = 3,
+}
+
+#[derive(Clone)]
+pub struct ParserOptions {
+    /// Attempt to recover from syntax errors instead of failing the parse.
+    pub EnableRecovery: bool,
+    /// Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).
+    pub PopulateExpectedRules: bool,
+    /// Cache DFA matches by (offset, dfa) for the duration of a parse.
+    pub EnableDfaCache: bool,
+}
+
+impl Default for ParserOptions {
+    fn default() -> Self {
+        ParserOptions { EnableRecovery: true, PopulateExpectedRules: true, EnableDfaCache: true }
+    }
+}
+
+// __PROFILER_START__
+/// Timing node for ParserContext.Profile: one per element parse call.
+pub struct ProfilerNode {
+    pub Name: String,
+    pub Offset: i32,
+    pub StartTicks: i64,
+    pub DurationTicks: i64,
+    pub SelfTicks: i64,
+    pub CacheHit: bool,
+    pub Children: Vec<ProfilerNode>,
+    pub StartedAt: Option<std::time::Instant>,
+}
+
+impl ProfilerNode {
+    pub fn new() -> Self {
+        ProfilerNode {
+            Name: String::new(),
+            Offset: 0,
+            StartTicks: 0,
+            DurationTicks: 0,
+            SelfTicks: 0,
+            CacheHit: false,
+            Children: Vec::new(),
+            StartedAt: None,
+        }
+    }
+    pub fn DurationMs(&self) -> f64 {
+        self.DurationTicks as f64 / 1_000_000.0
+    }
+    pub fn SelfMs(&self) -> f64 {
+        self.SelfTicks as f64 / 1_000_000.0
+    }
+}
+
+impl Default for ProfilerNode {
+    fn default() -> Self {
+        ProfilerNode::new()
+    }
+}
+
+fn timestampNanos() -> i64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(std::time::Instant::now);
+    std::time::Instant::now().duration_since(epoch).as_nanos() as i64
+}
+// __PROFILER_END__
+
+/// Marks the panic that models OperationCanceledException.
+pub struct ParseCancelled;
+
+/// Cooperative cancellation token (System.Threading.CancellationToken).
+#[derive(Clone, Default)]
+pub struct CancellationToken {
+    pub cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl CancellationToken {
+    pub fn new(cancelled: Arc<AtomicBool>) -> Self {
+        CancellationToken { cancelled: Some(cancelled) }
+    }
+    pub fn IsCancellationRequested(&self) -> bool {
+        match &self.cancelled {
+            Some(flag) => flag.load(Ordering::SeqCst),
+            None => false,
+        }
+    }
+    pub fn ThrowIfCancellationRequested(&self) {
+        if self.IsCancellationRequested() {
+            std::panic::panic_any(ParseCancelled);
+        }
+    }
+}
+
+pub const CancellationTokenNone: CancellationToken = CancellationToken { cancelled: None };
+
+pub struct ParserContext {
+    /// Points at the shared defaults unless the owning IncrementalParser (or
+    /// a direct caller) assigns its own.
+    pub Options: ParserOptions,
+    // __PROFILER_START__
+    /// Collect per-element timing into ProfileRoot (see ProfilerNode).
+    pub Profile: bool,
+    pub ProfileRoot: Option<ProfilerNode>,
+    pub ProfileStack: Vec<ProfilerNode>,
+    // __PROFILER_END__
+    pub ActiveRuleStack: Vec<i32>,
+    pub MaxOffset: i32,
+    pub RecoveredErrors: Vec<ParseError>,
+    pub IsRecoveringSkip: bool,
+    /// True once any ancestor rule committed: mirrors forceRecover in the TS
+    /// engine so recovery can fire inside a child element too.
+    pub ForceRecover: bool,
+    pub DfaCache: HashMap<i64, Option<String>>,
+    /// Cooperative cancellation: the parse panics with ParseCancelled when
+    /// this token is cancelled. Checked at every element entry (see
+    /// CheckCancellation).
+    pub CancellationToken: CancellationToken,
+    /// Offset where cancellation was last observed (diagnostics).
+    pub CancelledAtOffset: i32,
+}
+
+impl ParserContext {
+    pub fn new() -> Self {
+        ParserContext {
+            Options: ParserOptions::default(),
+            // __PROFILER_START__
+            Profile: false,
+            ProfileRoot: None,
+            ProfileStack: Vec::new(),
+            // __PROFILER_END__
+            ActiveRuleStack: Vec::new(),
+            MaxOffset: -1,
+            RecoveredErrors: Vec::new(),
+            IsRecoveringSkip: false,
+            ForceRecover: false,
+            DfaCache: HashMap::new(),
+            CancellationToken: CancellationTokenNone,
+            CancelledAtOffset: -1,
+        }
+    }
+
+    // __PROFILER_START__
+    pub fn BeginProfile(&mut self, name: &str, offset: i32) {
+        let mut node = ProfilerNode::new();
+        node.Name = name.to_string();
+        node.Offset = offset;
+        node.StartTicks = timestampNanos();
+        node.StartedAt = Some(std::time::Instant::now());
+        self.ProfileStack.push(node);
+    }
+
+    pub fn EndProfile(&mut self) {
+        if let Some(mut node) = self.ProfileStack.pop() {
+            let elapsed = match node.StartedAt {
+                Some(start) => start.elapsed().as_nanos() as i64,
+                None => 0,
+            };
+            node.DurationTicks = elapsed;
+            let mut childrenTicks = 0;
+            for child in &node.Children {
+                childrenTicks += child.DurationTicks;
+            }
+            node.SelfTicks = (elapsed - childrenTicks).max(0);
+            node.StartedAt = None;
+            match self.ProfileStack.last_mut() {
+                Some(parent) => parent.Children.push(node),
+                None => self.ProfileRoot = Some(node),
+            }
+        }
+    }
+    // __PROFILER_END__
+
+    pub fn CheckCancellation(&mut self, offset: i32) {
+        // A default token returns false without touching any state.
+        if self.CancellationToken.IsCancellationRequested() {
+            self.CancelledAtOffset = offset;
+            self.CancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+}
+
+impl Default for ParserContext {
+    fn default() -> Self {
+        ParserContext::new()
+    }
+}
+
+/// One text change in sequence coordinates: each offset is relative to the
+/// document as it was after the preceding edits of the same batch.
+#[derive(Clone, Copy, Default)]
+pub struct TextEdit {
+    pub EditOffset: i32,
+    pub RemovedLength: i32,
+    pub InsertedLength: i32,
+}
+
+impl TextEdit {
+    pub fn new(editOffset: i32, removedLength: i32, insertedLength: i32) -> Self {
+        TextEdit { EditOffset: editOffset, RemovedLength: removedLength, InsertedLength: insertedLength }
+    }
+    pub fn Delta(&self) -> i32 {
+        self.InsertedLength - self.RemovedLength
+    }
+}
+
+/// IParserRunner is implemented by the generated parser.
+pub trait IParserRunner<T> {
+    fn RuleIdMapping(&self) -> &HashMap<i32, i32>;
+    fn RuleNextSiblings(&self) -> &HashMap<i32, Vec<i32>>;
+    fn RuleIsLoop(&self) -> &HashSet<i32>;
+    fn RuleExpectations(&self) -> &HashMap<i32, Vec<ExpectedRule>>;
+    /// Maps a GreenNode type (the generated NodeType enum) to the element id
+    /// it was produced by. GreenNode.RuleId is not identity - the node cache
+    /// omits it - so candidate selection must use the type.
+    fn TryGetElementRuleId(&self, typeObject: T) -> Option<i32>;
+
+    fn Parse(&self, text: &dyn ITextDocument, offset: i32, memo: &mut dyn MemoIndex<T>, ctx: &mut ParserContext) -> Option<ParseResult<T>>;
+    fn ParseRule(&self, ruleId: i32, text: &dyn ITextDocument, offset: i32, memo: &mut dyn MemoIndex<T>, ctx: &mut ParserContext) -> Option<ParseResult<T>>;
+}
+
+const MaxPendingMemoEdits: usize = 8;
+
+/// IncrementalParser keeps the memo and the last parse across edits.
+pub struct IncrementalParser<T> {
+    lastText: Option<Rc<dyn ITextDocument>>,
+    pub memo: Rc<RefCell<SpatialCSTIndex<T>>>,
+    lastResult: Option<ParseResult<T>>,
+    /// Offset where the last parse stopped failing, or -1 after a clean parse.
+    failedParseEnd: i32,
+    /// Edits queued by ApplyEdit, consumed by the next ParsePending. The text
+    /// they lead to is kept separately so lastText keeps describing the
+    /// document lastResult was produced from.
+    pendingEdits: Vec<TextEdit>,
+    pendingText: Option<Rc<dyn ITextDocument>>,
+    /// Edits recorded but not yet applied to the memo (see
+    /// TranslatedCSTIndex). Compaction applies them all at once, amortizing
+    /// the O(memo) rebuild.
+    pendingMemoEdits: Vec<PendingEdit>,
+    /// Memo strategy, mirroring the TS IncrementalMode.
+    pub Mode: IncrementalMode,
+    /// Options assigned to every ParserContext this parser creates.
+    pub Options: ParserOptions,
+    pub LastParseConverged: bool,
+    /// Cooperative cancellation for in-flight parses. When cancelled, Parse
+    /// panics with ParseCancelled and leaves the parser ready for the next
+    /// parse (the memo keeps only valid entries).
+    pub CancellationToken: CancellationToken,
+}
+
+impl<T: Copy + PartialEq> IncrementalParser<T> {
+    pub fn new() -> Self {
+        IncrementalParser {
+            lastText: None,
+            memo: Rc::new(RefCell::new(SpatialCSTIndex::new())),
+            lastResult: None,
+            failedParseEnd: -1,
+            pendingEdits: Vec::new(),
+            pendingText: None,
+            pendingMemoEdits: Vec::new(),
+            Mode: IncrementalMode::Both,
+            Options: ParserOptions::default(),
+            LastParseConverged: false,
+            CancellationToken: CancellationTokenNone,
+        }
+    }
+
+    pub fn Memo(&self) -> Rc<RefCell<SpatialCSTIndex<T>>> {
+        self.memo.clone()
+    }
+
+    pub fn LastText(&self) -> Option<Rc<dyn ITextDocument>> {
+        self.lastText.clone()
+    }
+
+    pub fn Clear(&mut self) {
+        self.lastText = None;
+        self.memo.borrow_mut().Clear();
+        self.lastResult = None;
+        self.failedParseEnd = -1;
+        self.pendingEdits.clear();
+        self.pendingText = None;
+        self.pendingMemoEdits.clear();
+        self.LastParseConverged = false;
+    }
+
+    /// Queue an edit. It is applied to the memo (and the document advances)
+    /// on the next ParsePending call, which runs the convergence check for the
+    /// whole queued batch. Do not mix with the Parse overloads that take
+    /// explicit edits.
+    pub fn ApplyEdit(&mut self, editOffset: i32, removedLength: i32, insertedLength: i32, newText: Rc<dyn ITextDocument>) {
+        self.pendingEdits.push(TextEdit::new(editOffset, removedLength, insertedLength));
+        self.pendingText = Some(newText);
+    }
+
+    /// Queue several edits at once; same pairing as ApplyEdit.
+    pub fn ApplyEdits(&mut self, edits: &[TextEdit], newText: Rc<dyn ITextDocument>) {
+        self.pendingEdits.extend_from_slice(edits);
+        self.pendingText = Some(newText);
+    }
+
+    fn EnsureNoPendingEdits(&self) {
+        if !self.pendingEdits.is_empty() {
+            panic!("ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.");
+        }
+    }
+
+    /// Records an edit in sequence coordinates without touching the memo.
+    fn QueueMemoEdit(&mut self, offset: i32, removedLength: i32, insertedLength: i32) {
+        let baseStart = MemoOffsetMap::ToBase(&self.pendingMemoEdits, offset);
+        self.pendingMemoEdits.push(PendingEdit::new(offset, removedLength, insertedLength, baseStart));
+    }
+
+    /// Applies every queued edit to the memo in one pass (the O(memo) rebuild).
+    fn CompactPendingMemoEdits(&mut self) {
+        if self.pendingMemoEdits.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(&mut self.pendingMemoEdits);
+        let mut memo = self.memo.borrow_mut();
+        for p in edits {
+            if p.RemovedLength > 0 || p.InsertedLength > 0 {
+                // Sequence offsets: each ApplyEdit leaves the index in the
+                // coordinate space the next queued edit was expressed in.
+                // BaseStart is only for TranslatedCSTIndex's validity checks.
+                memo.ApplyEdit(p.Offset, p.RemovedLength, p.Delta());
+            }
+        }
+    }
+
+    /// Drops the memo (non-persistent modes); queued edits describe it, so
+    /// they go too.
+    fn ResetMemo(&mut self) {
+        self.memo.borrow_mut().Clear();
+        self.pendingMemoEdits.clear();
+    }
+
+    /// ParseString is the C# Parse(IParserRunner, string) overload.
+    pub fn ParseString(&mut self, parser: &dyn IParserRunner<T>, newText: &str) -> Option<ParseResult<T>> {
+        self.EnsureNoPendingEdits();
+        let newTextStr: Rc<dyn ITextDocument> = Rc::new(StringTextDocument::new(newText));
+        if self.lastText.is_none() {
+            return self.ParseWithEdit(parser, newTextStr, 0, 0, 0);
+        }
+        let diff = StringTextDocument::FindDiff(self.lastText.as_ref().unwrap().as_ref(), newTextStr.as_ref());
+        self.ParseWithEdit(parser, newTextStr, diff.0, diff.1, diff.2)
+    }
+
+    /// ParseWithEdit is the C# Parse(IParserRunner, ITextDocument, int, int, int) overload.
+    pub fn ParseWithEdit(
+        &mut self,
+        parser: &dyn IParserRunner<T>,
+        newText: Rc<dyn ITextDocument>,
+        editOffset: i32,
+        removedLength: i32,
+        insertedLength: i32,
+    ) -> Option<ParseResult<T>> {
+        self.ParseEdits(parser, newText, &[TextEdit::new(editOffset, removedLength, insertedLength)])
+    }
+
+    /// Parses a batch of edits applied since the previous parse.
+    pub fn ParseEdits(
+        &mut self,
+        parser: &dyn IParserRunner<T>,
+        newText: Rc<dyn ITextDocument>,
+        edits: &[TextEdit],
+    ) -> Option<ParseResult<T>> {
+        let clonedText = newText.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ParseCore(parser, newText, edits)));
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                if payload.is::<ParseCancelled>() {
+                    // The parse stopped mid-way. The memo is already in the
+                    // new text's coordinates (queued edits are committed on
+                    // fallback), but the tree is incomplete: treat it as a
+                    // failed parse of the new text.
+                    self.lastText = Some(clonedText.clone());
+                    self.lastResult = None;
+                    self.failedParseEnd = clonedText.Length();
+                    self.LastParseConverged = false;
+                }
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    fn ParseCore(&mut self, parser: &dyn IParserRunner<T>, newText: Rc<dyn ITextDocument>, edits: &[TextEdit]) -> Option<ParseResult<T>> {
+        self.EnsureNoPendingEdits();
+        self.LastParseConverged = false;
+
+        // Baseline: full parse without the persistent memo (the memo is left untouched).
+        if self.Mode == IncrementalMode::None {
+            let mut noneCtx = ParserContext::new();
+            noneCtx.Options = self.Options.clone();
+            noneCtx.CancellationToken = self.CancellationToken.clone();
+            let noneRes = parser.Parse(newText.as_ref(), 0, &mut SpatialCSTIndex::new(), &mut noneCtx);
+            self.lastText = Some(newText);
+            self.lastResult = noneRes;
+            return self.lastResult.clone();
+        }
+
+        if self.lastText.is_none() {
+            let mut context = ParserContext::new();
+            context.Options = self.Options.clone();
+            context.CancellationToken = self.CancellationToken.clone();
+            let res = parser.Parse(newText.as_ref(), 0, &mut *self.memo.borrow_mut(), &mut context);
+            self.lastText = Some(newText);
+            self.lastResult = res;
+            let failed = match &self.lastResult {
+                None => true,
+                Some(res) => !res.Success
+                    || res.Error.is_some()
+                    || res.Node.is_none()
+                    || res.NewOffset < self.lastText.as_ref().unwrap().Length()
+                    || res.RecoveredErrors.as_ref().map(|e| !e.is_empty()).unwrap_or(false),
+            };
+            self.failedParseEnd = if failed { self.lastResult.as_ref().map(|r| r.NewOffset).unwrap_or(0) } else { -1 };
+            if self.Mode == IncrementalMode::Convergence {
+                self.ResetMemo();
+            }
+            return self.lastResult.clone();
+        }
+
+        // Capture completeness before the edits update the memo state.
+        let lastParseComplete = match (&self.lastResult, &self.lastText) {
+            (Some(res), Some(text)) => {
+                res.Success
+                    && res.Error.is_none()
+                    && res.RecoveredErrors.as_ref().map(|e| e.is_empty()).unwrap_or(true)
+                    && res.NewOffset == text.Length()
+            }
+            _ => false,
+        };
+
+        // Span of the changed text in the previous text's coordinates.
+        let mut editStart = 0;
+        let mut editEnd = 0;
+        let mut delta = 0;
+        if !edits.is_empty() {
+            let mut prefixDelta = 0;
+            editStart = i32::MAX;
+            editEnd = -1;
+            for edit in edits {
+                let oldOffset = edit.EditOffset - prefixDelta;
+                editStart = editStart.min(oldOffset);
+                editEnd = editEnd.max(oldOffset + edit.RemovedLength);
+                prefixDelta += edit.Delta();
+            }
+            delta = prefixDelta;
+
+            // Record the edits instead of applying them: the whole-memo
+            // rebuild is deferred and amortized (see CompactPendingMemoEdits).
+            for edit in edits {
+                if edit.RemovedLength > 0 || edit.InsertedLength > 0 {
+                    self.QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength);
+                }
+            }
+        }
+
+        // Applying queued edits to the whole memo is the expensive part, so
+        // it is deferred: once enough edits accumulate they are compacted
+        // in one pass.
+        if self.pendingMemoEdits.len() >= MaxPendingMemoEdits {
+            self.CompactPendingMemoEdits();
+        }
+
+        // Entries in the failed tail (or produced via recovery/failure) can
+        // under-report DependencyLimit or encode context-dependent truncation,
+        // and survive edits that do not overlap them. An edit at or before the
+        // failure point can repair that tail, so evict only tainted
+        // (error/recovered) memo entries while preserving valid prefix nodes;
+        // an edit after it cannot affect the failure, so everything stays cached.
+        if self.failedParseEnd >= 0 && editStart <= self.failedParseEnd {
+            self.memo.borrow_mut().EvictTainted();
+        }
+
+        // --- CONVERGENCE CHECK START ---
+        let performConvergenceCheck = self.Mode == IncrementalMode::Convergence || self.Mode == IncrementalMode::Both;
+        if performConvergenceCheck && self.lastResult.is_some() && self.lastResult.as_ref().unwrap().Node.is_some() && lastParseComplete {
+            let oldRoot = self.lastResult.as_ref().unwrap().Node.clone().unwrap();
+            if let Some((candidateElementId, candidateStart, candidateEnd)) = FindTreeCandidate(parser, &oldRoot, editStart, editEnd) {
+                let mut candidateCtx = ParserContext::new();
+                candidateCtx.Options = self.Options.clone();
+                candidateCtx.CancellationToken = self.CancellationToken.clone();
+
+                // Reads fall through to the persistent memo while writes stay
+                // local: a failed candidate must not poison the fallback full
+                // parse below. With queued memo edits the view also translates
+                // offsets; its writes are discarded with it.
+                let mut transaction: Option<TransactionalCSTIndex<T>> = None;
+                let mut translated: Option<TranslatedCSTIndex<T>> = None;
+                if !self.pendingMemoEdits.is_empty() {
+                    translated = Some(TranslatedCSTIndex::new(self.memo.clone(), self.pendingMemoEdits.clone()));
+                } else {
+                    transaction = Some(TransactionalCSTIndex::new(self.memo.clone()));
+                }
+                let candidateMemo: &mut dyn MemoIndex<T> = match (&mut translated, &mut transaction) {
+                    (Some(t), _) => t,
+                    (_, Some(tx)) => tx,
+                    _ => unreachable!(),
+                };
+                let result = parser.ParseRule(candidateElementId, newText.as_ref(), candidateStart, candidateMemo, &mut candidateCtx);
+                // A zero-width result is rejected: it can shrink trivia to
+                // nothing without re-checking the token boundary it was
+                // attached to (removing the space in "ZWrite On" made
+                // "ZWriteOn" parse cleanly).
+                let accepted = match &result {
+                    Some(r) => {
+                        r.Success
+                            && r.Error.is_none()
+                            && r.RecoveredErrors.as_ref().map(|e| e.is_empty()).unwrap_or(true)
+                            && r.NewOffset > candidateStart
+                            && r.NewOffset == candidateEnd + delta
+                    }
+                    None => false,
+                };
+                if accepted {
+                    let result = result.unwrap();
+                    let candidateType = result.Node.as_ref().map(|n| n.TypeObject());
+                    if let Some((replacedRoot, matched, _widthDelta)) =
+                        ReplaceInGreenTree(&oldRoot, 0, candidateStart, candidateEnd - candidateStart, candidateType, result.Node.clone())
+                    {
+                        if matched {
+                            if let Some(tx) = &mut transaction {
+                                tx.Commit();
+                            }
+                            let recoveredErrors: Option<Vec<ParseError>> = match &self.lastResult.as_ref().unwrap().RecoveredErrors {
+                                Some(errs) => Some(
+                                    errs.iter()
+                                        .map(|err| ParseError { Message: err.Message.clone(), Offset: err.Offset + delta, ..Default::default() })
+                                        .collect(),
+                                ),
+                                None => Some(Vec::new()),
+                            };
+                            let last = self.lastResult.as_ref().unwrap();
+                            let finalResult = ParseResult {
+                                Success: last.Success,
+                                NewOffset: last.NewOffset + delta,
+                                DependencyLimit: last.DependencyLimit + delta,
+                                Error: last.Error.clone(),
+                                RuleId: last.RuleId,
+                                Node: Some(replacedRoot),
+                                RecoveredErrors: recoveredErrors,
+                            };
+                            self.lastText = Some(newText);
+                            self.lastResult = Some(finalResult.clone());
+                            self.failedParseEnd = -1;
+                            self.LastParseConverged = true;
+                            if self.Mode == IncrementalMode::Convergence {
+                                self.ResetMemo();
+                            }
+                            return Some(finalResult);
+                        }
+                    }
+                }
+            }
+        }
+        // --- CONVERGENCE CHECK END ---
+
+        // Run regular incremental parsing, the nodes didn't converge.
+        // The memo must be in current coordinates before a full parse writes into it.
+        self.CompactPendingMemoEdits();
+        let mut ctx = ParserContext::new();
+        ctx.Options = self.Options.clone();
+        ctx.CancellationToken = self.CancellationToken.clone();
+        let nextRes = parser.Parse(newText.as_ref(), 0, &mut *self.memo.borrow_mut(), &mut ctx);
+        self.lastText = Some(newText);
+        self.lastResult = nextRes;
+        let failed = match &self.lastResult {
+            None => true,
+            Some(res) => {
+                !res.Success
+                    || res.Error.is_some()
+                    || res.Node.is_none()
+                    || res.NewOffset < self.lastText.as_ref().unwrap().Length()
+                    || res.RecoveredErrors.as_ref().map(|e| !e.is_empty()).unwrap_or(false)
+            }
+        };
+        self.failedParseEnd = if failed { self.lastResult.as_ref().map(|r| r.NewOffset).unwrap_or(0) } else { -1 };
+        if self.Mode == IncrementalMode::Convergence {
+            self.ResetMemo();
+        }
+        self.lastResult.clone()
+    }
+
+    /// ParsePending consumes edits queued with ApplyEdit through the
+    /// convergence path, or re-parses the current document when nothing is
+    /// queued (the C# Parse(IParserRunner) overload).
+    pub fn ParsePending(&mut self, parser: &dyn IParserRunner<T>) -> Option<ParseResult<T>> {
+        if !self.pendingEdits.is_empty() {
+            let edits = std::mem::take(&mut self.pendingEdits);
+            let text = self.pendingText.take().unwrap();
+            return self.ParseEdits(parser, text, &edits);
+        }
+        if self.lastText.is_none() {
+            panic!("No document has been parsed yet. Call Parse(parser, document) first.");
+        }
+        // A re-parse reads the memo from offset 0: it must be current.
+        self.CompactPendingMemoEdits();
+        let mut ctx = ParserContext::new();
+        ctx.Options = self.Options.clone();
+        ctx.CancellationToken = self.CancellationToken.clone();
+        let lastText = self.lastText.clone().unwrap();
+        let nextRes = parser.Parse(lastText.as_ref(), 0, &mut *self.memo.borrow_mut(), &mut ctx);
+        self.lastResult = nextRes;
+        self.lastResult.clone()
+    }
+}
+
+impl<T: Copy + PartialEq> Default for IncrementalParser<T> {
+    fn default() -> Self {
+        IncrementalParser::new()
+    }
+}
+
+/// Deepest tree node that fully contains the changed span and maps to an
+/// element.
+pub fn FindTreeCandidate<T: Copy>(
+    parser: &dyn IParserRunner<T>,
+    root: &GreenNodeRef<T>,
+    editStart: i32,
+    editEnd: i32,
+) -> Option<(i32, i32, i32)> {
+    let mut path: Vec<(GreenNodeRef<T>, i32)> = Vec::new();
+    let mut current: Option<GreenNodeRef<T>> = Some(root.clone());
+    let mut currentOffset = 0;
+
+    while let Some(node) = &current {
+        if !(editStart >= currentOffset && editStart <= currentOffset + node.width) {
+            break;
+        }
+        path.push((node.clone(), currentOffset));
+        let mut next: Option<GreenNodeRef<T>> = None;
+        let mut nextOffset = currentOffset;
+        match &node.value {
+            GreenValue::Children(children) => {
+                let mut childOffset = currentOffset;
+                for child in children {
+                    let child = match child {
+                        Some(c) => c,
+                        None => continue,
+                    };
+                    if editStart >= childOffset && editStart <= childOffset + child.width {
+                        next = Some(child.clone());
+                        nextOffset = childOffset;
+                        break;
+                    }
+                    childOffset += child.width;
+                }
+            }
+            GreenValue::Child(child) => {
+                next = child.clone();
+            }
+            _ => {}
+        }
+        current = next;
+        currentOffset = nextOffset;
+    }
+
+    for i in (0..path.len()).rev() {
+        let (node, nodeStart) = &path[i];
+        // Zero-width nodes are ambiguous replacement targets.
+        if node.width <= 0 {
+            continue;
+        }
+        // The node must fully contain the changed span, or the untouched
+        // suffix would start inside changed text.
+        if *nodeStart > editStart || *nodeStart + node.width < editEnd {
+            continue;
+        }
+        if let Some(elementId) = parser.TryGetElementRuleId(node.TypeObject()) {
+            return Some((elementId, *nodeStart, *nodeStart + node.width));
+        }
+    }
+    None
+}
+
+/// Rebuilds the path to one node; the C# out parameters become extra return
+/// values.
+pub fn ReplaceInGreenTree<T: Copy + PartialEq>(
+    node: &GreenNodeRef<T>,
+    currentOffset: i32,
+    targetStart: i32,
+    targetWidth: i32,
+    candidateType: Option<T>,
+    replacement: Option<GreenNodeRef<T>>,
+) -> Option<(GreenNodeRef<T>, bool, i32)> {
+    // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+    // structurally identical node created earlier; the node type is the stable identity.
+    let isMatch = currentOffset == targetStart
+        && node.width == targetWidth
+        && candidateType.is_some()
+        && Some(node.TypeObject()) == candidateType;
+
+    if isMatch {
+        let replacementWidth = replacement.as_ref().map(|r| r.width).unwrap_or(0);
+        return Some((replacement.unwrap(), true, replacementWidth - node.width));
+    }
+
+    if targetStart >= currentOffset + node.width || targetStart < currentOffset {
+        return Some((node.clone(), false, 0));
+    }
+
+    match &node.value {
+        GreenValue::Children(list) => {
+            let mut childOffset = currentOffset;
+            let mut newChildren: Vec<Option<GreenNodeRef<T>>> = Vec::new();
+            let mut matchedAny = false;
+            let mut accumulatedDelta = 0;
+
+            for childNode in list {
+                match childNode {
+                    Some(child) => {
+                        let (resNode, m, d) = ReplaceInGreenTree(child, childOffset, targetStart, targetWidth, candidateType, replacement.clone()).unwrap();
+                        newChildren.push(Some(resNode));
+                        if m {
+                            matchedAny = true;
+                            accumulatedDelta += d;
+                        }
+                        childOffset += child.width;
+                    }
+                    None => newChildren.push(None),
+                }
+            }
+
+            if matchedAny {
+                return Some((node.CreateWith(node.structure, GreenValue::Children(newChildren), node.width + accumulatedDelta), true, accumulatedDelta));
+            }
+        }
+        GreenValue::Child(child) => {
+            if let Some(child) = child {
+                let (resNode, m, d) = ReplaceInGreenTree(child, currentOffset, targetStart, targetWidth, candidateType, replacement).unwrap();
+                if m {
+                    return Some((node.CreateWith(node.structure, GreenValue::Child(Some(resNode)), node.width + d), true, d));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Some((node.clone(), false, 0))
+}
+
+// ---------------------------------------------------------------------------
+// Query engine
+// ---------------------------------------------------------------------------
+
+pub struct QueryCapture<T> {
+    pub Name: String,
+    pub Node: Option<RedNodeRef<T>>,
+}
+
+pub struct QueryMatch<T> {
+    pub PatternIndex: i32,
+    pub Captures: Vec<QueryCapture<T>>,
+    pub Node: Option<RedNodeRef<T>>,
+}
+
+impl<T> QueryMatch<T> {
+    pub fn new() -> Self {
+        QueryMatch { PatternIndex: 0, Captures: Vec::new(), Node: None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryPatternType {
+    Node,
+    Literal,
+    Wildcard,
+    Alternation,
+}
+
+pub struct QueryPattern {
+    pub Type: QueryPatternType,
+    pub NodeType: String,
+    pub LiteralValue: String,
+    pub Children: Vec<QueryPattern>,
+    pub Alternatives: Vec<QueryPattern>,
+    pub Capture: String,
+    pub Field: String,
+    /// '*', '+' or '?'; None is the C# char? null.
+    pub Quantifier: Option<char>,
+    pub IsDescendant: bool,
+    pub Predicates: Vec<QueryPredicate>,
+}
+
+impl QueryPattern {
+    pub fn new() -> Self {
+        QueryPattern {
+            Type: QueryPatternType::Node,
+            NodeType: String::new(),
+            LiteralValue: String::new(),
+            Children: Vec::new(),
+            Alternatives: Vec::new(),
+            Capture: String::new(),
+            Field: String::new(),
+            Quantifier: None,
+            IsDescendant: false,
+            Predicates: Vec::new(),
+        }
+    }
+}
+
+impl Default for QueryPattern {
+    fn default() -> Self {
+        QueryPattern::new()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryPredicateOperator {
+    /// Unrecognized operator: matches everything (legacy behavior).
+    Unknown = 0,
+    Eq,
+    NotEq,
+    Match,
+}
+
+pub struct QueryPredicate {
+    pub Operator: QueryPredicateOperator,
+    pub Capture: String,
+    pub Value: String,
+}
+
+impl QueryPredicate {
+    /// CompiledPattern is the C# lazily compiled Regex. The Rust runtime has
+    /// no regex engine (no external crates), so Match predicates cannot be
+    /// evaluated: None plays the role of an uncompilable pattern, which the
+    /// C# handles by failing the predicate.
+    pub fn CompiledPattern(&self) -> Option<&str> {
+        None
+    }
+}
+
+pub struct RelativeQueryCapture {
+    pub Name: String,
+    pub NodePath: Vec<i32>,
+}
+
+pub struct RelativeQueryMatch {
+    pub PatternIndex: i32,
+    pub NodePath: Vec<i32>,
+    pub Captures: Vec<RelativeQueryCapture>,
+}
+
+/// Resolves a field pattern to the red nodes bound to that label. The
+/// generated code supplies the resolver (the C# uses reflection over the
+/// strongly typed node properties).
+pub type FieldResolver<T> = fn(&RedNodeRef<T>, &str) -> Option<Vec<RedNodeRef<T>>>;
+
+pub struct CSTQuery<T> {
+    /// Query text; also the cache key (with the token names).
+    pub Source: String,
+    pub RuleTokenNames: HashMap<i32, String>,
+    pub Patterns: Vec<QueryPattern>,
+    pub fieldResolver: Option<FieldResolver<T>>,
+    cacheKey: Option<String>,
+}
+
+impl<T: Copy + Debug> CSTQuery<T> {
+    pub fn new(queryStr: &str, ruleTokenNames: HashMap<i32, String>) -> Self {
+        CSTQuery {
+            Source: queryStr.to_string(),
+            Patterns: ParseQuery(queryStr),
+            RuleTokenNames: ruleTokenNames,
+            fieldResolver: None,
+            cacheKey: None,
+        }
+    }
+
+    pub fn newWithResolver(queryStr: &str, ruleTokenNames: HashMap<i32, String>, fieldResolver: FieldResolver<T>) -> Self {
+        let mut query = CSTQuery::new(queryStr, ruleTokenNames);
+        query.fieldResolver = Some(fieldResolver);
+        query
+    }
+
+    /// Keyed by text (not instance) so a fresh CSTQuery per render still hits
+    /// the cache, and by token names since they affect matching.
+    fn GetCacheKey(&mut self) -> String {
+        if let Some(key) = &self.cacheKey {
+            return key.clone();
+        }
+        let mut sb = self.Source.clone();
+        if !self.RuleTokenNames.is_empty() {
+            sb.push('\0');
+            let mut keys: Vec<i32> = self.RuleTokenNames.keys().copied().collect();
+            keys.sort();
+            for k in keys {
+                sb.push_str(&k.to_string());
+                sb.push('=');
+                sb.push_str(&self.RuleTokenNames[&k]);
+                sb.push(';');
+            }
+        }
+        self.cacheKey = Some(sb.clone());
+        sb
+    }
+
+    pub fn GetMatchesForNode(&mut self, node: Option<RedNodeRef<T>>) -> Vec<RelativeQueryMatch> {
+        let node = match node {
+            Some(n) => n,
+            None => return Vec::new(),
+        };
+        // The C# caches matches per green node in a ConditionalWeakTable; the
+        // cache is a pure performance detail, so matches are recomputed here.
+        let mut localMatches: Vec<RelativeQueryMatch> = Vec::new();
+        let mut captures: Vec<QueryCapture<T>> = Vec::new();
+        for i in 0..self.Patterns.len() {
+            let pat = &self.Patterns[i];
+            captures.clear();
+            if ExecutePatternMatch(Some(node.clone()), pat, &mut captures, &self.RuleTokenNames) {
+                let mut caps: Vec<RelativeQueryCapture> = Vec::with_capacity(captures.len());
+                for c in &captures {
+                    let relPath = GetPathFromRoot(c.Node.clone(), node.clone());
+                    caps.push(RelativeQueryCapture { Name: c.Name.clone(), NodePath: relPath });
+                }
+                localMatches.push(RelativeQueryMatch { PatternIndex: i as i32, NodePath: Vec::new(), Captures: caps });
+            }
+        }
+        let children = node.Children().to_vec();
+        for idx in 0..children.len() {
+            let child = children[idx].clone();
+            let childMatches = self.GetMatchesForNode(Some(child));
+            for m in childMatches {
+                let mut shiftedPath = vec![idx as i32];
+                shiftedPath.extend(m.NodePath.iter().copied());
+                let mut shiftedCaps: Vec<RelativeQueryCapture> = Vec::new();
+                for c in &m.Captures {
+                    let mut shiftedCapPath = vec![idx as i32];
+                    shiftedCapPath.extend(c.NodePath.iter().copied());
+                    shiftedCaps.push(RelativeQueryCapture { Name: c.Name.clone(), NodePath: shiftedCapPath });
+                }
+                localMatches.push(RelativeQueryMatch { PatternIndex: m.PatternIndex, NodePath: shiftedPath, Captures: shiftedCaps });
+            }
+        }
+        localMatches
+    }
+
+    /// Appends matches to `into` when given (merging several queries into one
+    /// list costs no extra lists), otherwise returns a new list.
+    pub fn Run(&mut self, ast: Option<RedNodeRef<T>>) -> Vec<QueryMatch<T>> {
+        self.RunInto(ast, Vec::new())
+    }
+
+    pub fn RunInto(&mut self, ast: Option<RedNodeRef<T>>, mut into: Vec<QueryMatch<T>>) -> Vec<QueryMatch<T>> {
+        let ast = match ast {
+            Some(a) => a,
+            None => return into,
+        };
+        let cached = self.GetMatchesForNode(Some(ast.clone()));
+        for rel in cached {
+            let matchNode = ResolveNodePath(ast.clone(), &rel.NodePath);
+            let mut caps: Vec<QueryCapture<T>> = Vec::with_capacity(rel.Captures.len());
+            for cap in &rel.Captures {
+                caps.push(QueryCapture { Name: cap.Name.clone(), Node: ResolveNodePath(ast.clone(), &cap.NodePath) });
+            }
+            into.push(QueryMatch { PatternIndex: rel.PatternIndex, Node: matchNode, Captures: caps });
+        }
+        into
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TokenType {
+    LPAREN,
+    RPAREN,
+    LBRACKET,
+    RBRACKET,
+    STRING,
+    IDENTIFIER,
+    CAPTURE,
+    FIELD,
+    QUANTIFIER,
+    WILDCARD,
+    PREDICATE,
+}
+
+struct QueryToken {
+    Type: TokenType,
+    Value: String,
+}
+
+fn TokenizeQuery(queryStr: &str) -> Vec<QueryToken> {
+    let chars: Vec<char> = queryStr.chars().collect();
+    let mut tokens: Vec<QueryToken> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '(' {
+            tokens.push(QueryToken { Type: TokenType::LPAREN, Value: "(".to_string() });
+            i += 1;
+            continue;
+        }
+        if chars[i] == ')' {
+            tokens.push(QueryToken { Type: TokenType::RPAREN, Value: ")".to_string() });
+            i += 1;
+            continue;
+        }
+        if chars[i] == '[' {
+            tokens.push(QueryToken { Type: TokenType::LBRACKET, Value: "[".to_string() });
+            i += 1;
+            continue;
+        }
+        if chars[i] == ']' {
+            tokens.push(QueryToken { Type: TokenType::RBRACKET, Value: "]".to_string() });
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1] == '.' {
+            tokens.push(QueryToken { Type: TokenType::IDENTIFIER, Value: "..".to_string() });
+            i += 2;
+            continue;
+        }
+        if chars[i] == '+' || chars[i] == '?' {
+            tokens.push(QueryToken { Type: TokenType::QUANTIFIER, Value: chars[i].to_string() });
+            i += 1;
+            continue;
+        }
+        if chars[i] == '*' {
+            tokens.push(QueryToken { Type: TokenType::WILDCARD, Value: "*".to_string() });
+            i += 1;
+            continue;
+        }
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            i += 1;
+            let mut val = String::new();
+            while i < chars.len() && chars[i] != quote {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    val.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    val.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            tokens.push(QueryToken { Type: TokenType::STRING, Value: val });
+            continue;
+        }
+        if chars[i] == '@' {
+            i += 1;
+            let mut val = String::new();
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
+                val.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(QueryToken { Type: TokenType::CAPTURE, Value: val });
+            continue;
+        }
+        if chars[i] == ';' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' || chars[i] == '.' || chars[i] == '#')
+        {
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == '?' {
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == ':' {
+            tokens.push(QueryToken { Type: TokenType::FIELD, Value: chars[start..i].iter().collect() });
+            i += 1;
+            continue;
+        }
+        let chunk: String = chars[start..i].iter().collect();
+        if chunk.is_empty() {
+            i += 1;
+            continue;
+        }
+        if chunk == "_" {
+            tokens.push(QueryToken { Type: TokenType::WILDCARD, Value: "_".to_string() });
+        } else if chunk.starts_with('#') {
+            tokens.push(QueryToken { Type: TokenType::PREDICATE, Value: chunk });
+        } else {
+            tokens.push(QueryToken { Type: TokenType::IDENTIFIER, Value: chunk });
+        }
+    }
+    tokens
+}
+
+fn ParsePattern(tokens: &[QueryToken], index: &mut usize) -> Option<QueryPattern> {
+    if *index >= tokens.len() {
+        return None;
+    }
+    let mut pattern: Option<QueryPattern> = None;
+    let mut field = String::new();
+    if tokens[*index].Type == TokenType::FIELD {
+        field = tokens[*index].Value.clone();
+        *index += 1;
+    }
+    if *index >= tokens.len() {
+        return None;
+    }
+    let token = &tokens[*index];
+    if token.Type == TokenType::WILDCARD {
+        pattern = Some(QueryPattern::new());
+        pattern.as_mut().unwrap().Type = QueryPatternType::Wildcard;
+        *index += 1;
+    } else if token.Type == TokenType::STRING {
+        pattern = Some(QueryPattern::new());
+        let p = pattern.as_mut().unwrap();
+        p.Type = QueryPatternType::Literal;
+        p.LiteralValue = token.Value.clone();
+        *index += 1;
+    } else if token.Type == TokenType::IDENTIFIER {
+        pattern = Some(QueryPattern::new());
+        let p = pattern.as_mut().unwrap();
+        p.Type = QueryPatternType::Node;
+        p.NodeType = token.Value.clone();
+        *index += 1;
+    } else if token.Type == TokenType::LBRACKET {
+        *index += 1;
+        let mut alts: Vec<QueryPattern> = Vec::new();
+        while *index < tokens.len() && tokens[*index].Type != TokenType::RBRACKET {
+            match ParsePattern(tokens, index) {
+                Some(alt) => alts.push(alt),
+                None => *index += 1,
+            }
+        }
+        if *index < tokens.len() {
+            *index += 1;
+        }
+        pattern = Some(QueryPattern::new());
+        let p = pattern.as_mut().unwrap();
+        p.Type = QueryPatternType::Alternation;
+        p.Alternatives = alts;
+    } else if token.Type == TokenType::LPAREN {
+        *index += 1;
+        if *index >= tokens.len() {
+            return None;
+        }
+        let nextToken = &tokens[*index];
+        if nextToken.Type == TokenType::IDENTIFIER || nextToken.Type == TokenType::WILDCARD {
+            let mut nodeType = nextToken.Value.clone();
+            let mut patternType = QueryPatternType::Node;
+            if nextToken.Value == "_" || nextToken.Value == "*" {
+                nodeType = String::new();
+                patternType = QueryPatternType::Wildcard;
+            }
+            *index += 1;
+            let mut children: Vec<QueryPattern> = Vec::new();
+            let mut predicates: Vec<QueryPredicate> = Vec::new();
+            let mut innerCapture = String::new();
+            let mut nextIsDescendant = false;
+            while *index < tokens.len() && tokens[*index].Type != TokenType::RPAREN {
+                if tokens[*index].Type == TokenType::LPAREN && *index + 1 < tokens.len() && tokens[*index + 1].Type == TokenType::PREDICATE {
+                    *index += 2;
+                    let op = tokens[*index - 1].Value.clone();
+                    let mut cap = String::new();
+                    let mut val = String::new();
+                    while *index < tokens.len() && tokens[*index].Type != TokenType::RPAREN {
+                        if tokens[*index].Type == TokenType::CAPTURE {
+                            cap = tokens[*index].Value.clone();
+                            *index += 1;
+                        } else if tokens[*index].Type == TokenType::STRING {
+                            val = tokens[*index].Value.clone();
+                            *index += 1;
+                        } else {
+                            *index += 1;
+                        }
+                    }
+                    if *index < tokens.len() {
+                        *index += 1;
+                    }
+                    predicates.push(QueryPredicate { Operator: ParsePredicateOperator(&op), Capture: cap, Value: val });
+                } else if tokens[*index].Type == TokenType::CAPTURE {
+                    innerCapture = tokens[*index].Value.clone();
+                    *index += 1;
+                } else if tokens[*index].Type == TokenType::IDENTIFIER && tokens[*index].Value == ".." {
+                    nextIsDescendant = true;
+                    *index += 1;
+                } else {
+                    match ParsePattern(tokens, index) {
+                        Some(mut child) => {
+                            if nextIsDescendant {
+                                child.IsDescendant = true;
+                                nextIsDescendant = false;
+                            }
+                            children.push(child);
+                        }
+                        None => *index += 1,
+                    }
+                }
+            }
+            if *index < tokens.len() {
+                *index += 1;
+            }
+            pattern = Some(QueryPattern::new());
+            let p = pattern.as_mut().unwrap();
+            p.Type = patternType;
+            p.NodeType = nodeType;
+            p.Children = children;
+            p.Predicates = predicates;
+            if !innerCapture.is_empty() {
+                p.Capture = innerCapture;
+            }
+        } else {
+            pattern = ParsePattern(tokens, index);
+            if let Some(p) = pattern.as_mut() {
+                while *index < tokens.len() && tokens[*index].Type != TokenType::RPAREN {
+                    if tokens[*index].Type == TokenType::LPAREN && *index + 1 < tokens.len() && tokens[*index + 1].Type == TokenType::PREDICATE {
+                        *index += 2;
+                        let op = tokens[*index - 1].Value.clone();
+                        let mut cap = String::new();
+                        let mut val = String::new();
+                        while *index < tokens.len() && tokens[*index].Type != TokenType::RPAREN {
+                            if tokens[*index].Type == TokenType::CAPTURE {
+                                cap = tokens[*index].Value.clone();
+                                *index += 1;
+                            } else if tokens[*index].Type == TokenType::STRING {
+                                val = tokens[*index].Value.clone();
+                                *index += 1;
+                            } else {
+                                *index += 1;
+                            }
+                        }
+                        if *index < tokens.len() {
+                            *index += 1;
+                        }
+                        p.Predicates.push(QueryPredicate { Operator: ParsePredicateOperator(&op), Capture: cap, Value: val });
+                    } else {
+                        *index += 1;
+                    }
+                }
+                if *index < tokens.len() {
+                    *index += 1;
+                }
+            }
+        }
+    } else {
+        *index += 1;
+    }
+    let mut pattern = pattern?;
+    if !field.is_empty() {
+        pattern.Field = field;
+    }
+    while *index < tokens.len() {
+        let postToken = &tokens[*index];
+        if postToken.Type == TokenType::QUANTIFIER || (postToken.Type == TokenType::WILDCARD && postToken.Value == "*") {
+            pattern.Quantifier = postToken.Value.chars().next();
+            *index += 1;
+        } else if postToken.Type == TokenType::CAPTURE {
+            pattern.Capture = postToken.Value.clone();
+            *index += 1;
+        } else {
+            break;
+        }
+    }
+    Some(pattern)
+}
+
+pub fn ParseQuery(queryStr: &str) -> Vec<QueryPattern> {
+    let tokens = TokenizeQuery(queryStr);
+    let mut patterns: Vec<QueryPattern> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        match ParsePattern(&tokens, &mut index) {
+            Some(pat) => patterns.push(pat),
+            None => index += 1,
+        }
+    }
+    patterns
+}
+
+fn GetPathFromRoot<T: Copy>(node: Option<RedNodeRef<T>>, root: RedNodeRef<T>) -> Vec<i32> {
+    let mut path: Vec<i32> = Vec::new();
+    let mut curr = match node {
+        Some(n) => n,
+        None => return path,
+    };
+    while !Rc::ptr_eq(&curr, &root) {
+        let parent = match curr.Parent.as_ref().and_then(|w| w.upgrade()) {
+            Some(p) => p,
+            None => break,
+        };
+        match parent.Children().iter().position(|c| Rc::ptr_eq(c, &curr)) {
+            Some(index) => path.push(index as i32),
+            None => break,
+        }
+        curr = parent;
+    }
+    path.reverse();
+    path
+}
+
+fn ResolveNodePath<T: Copy>(root: RedNodeRef<T>, path: &[i32]) -> Option<RedNodeRef<T>> {
+    let mut current = root;
+    for idx in path {
+        let children = current.Children().to_vec();
+        if (*idx as usize) < children.len() {
+            current = children[*idx as usize].clone();
+        } else {
+            break;
+        }
+    }
+    Some(current)
+}
+
+fn ParsePredicateOperator(op: &str) -> QueryPredicateOperator {
+    match op {
+        "#eq?" => QueryPredicateOperator::Eq,
+        "#not-eq?" => QueryPredicateOperator::NotEq,
+        "#match?" => QueryPredicateOperator::Match,
+        _ => QueryPredicateOperator::Unknown,
+    }
+}
+
+fn EvaluatePredicates<T: Copy>(pat: &QueryPattern, captures: &CaptureStack<T>, startIndex: usize) -> bool {
+    if pat.Predicates.is_empty() {
+        return true;
+    }
+    for pred in &pat.Predicates {
+        for i in startIndex..captures.Count() {
+            let cap = captures.Get(i);
+            if cap.Name != pred.Capture {
+                continue;
+            }
+            let val = GetNodeText(cap.Node.clone());
+            match pred.Operator {
+                QueryPredicateOperator::Eq => {
+                    if val != pred.Value {
+                        return false;
+                    }
+                }
+                QueryPredicateOperator::NotEq => {
+                    if val == pred.Value {
+                        return false;
+                    }
+                }
+                QueryPredicateOperator::Match => {
+                    // No regex engine in the Rust runtime: the pattern can
+                    // never be compiled, so the predicate fails (the C# also
+                    // fails on an invalid pattern).
+                    let _ = &pred.CompiledPattern();
+                    return false;
+                }
+                QueryPredicateOperator::Unknown => {}
+            }
+        }
+    }
+    true
+}
+
+fn GetNodeText<T: Copy>(n: Option<RedNodeRef<T>>) -> String {
+    match n {
+        None => String::new(),
+        Some(node) => node.Value().to_string(),
+    }
+}
+
+pub struct CandInfo<T> {
+    pub Node: RedNodeRef<T>,
+    pub IsDirect: bool,
+}
+
+/// Pre-order walk over structural nodes, materialized on demand. Matching
+/// only needs candidates up to the position it is testing, so a failed
+/// pattern at a shallow node no longer walks its whole subtree.
+pub struct CandidateCursor<T> {
+    items: Vec<CandInfo<T>>,
+    stack: Vec<CandidateFrame<T>>,
+    exhausted: bool,
+}
+
+struct CandidateFrame<T> {
+    Nodes: Vec<RedNodeRef<T>>,
+    Index: usize,
+    IsDirect: bool,
+}
+
+impl<T: Copy> CandidateCursor<T> {
+    pub fn new(nodes: Vec<RedNodeRef<T>>) -> Self {
+        CandidateCursor {
+            items: Vec::new(),
+            stack: vec![CandidateFrame { Nodes: nodes, Index: 0, IsDirect: true }],
+            exhausted: false,
+        }
+    }
+
+    /// Materializes up to index; false when the stream is shorter.
+    pub fn Ensure(&mut self, index: usize) -> bool {
+        while self.items.len() <= index && !self.exhausted {
+            self.Step();
+        }
+        index < self.items.len()
+    }
+
+    pub fn Get(&self, index: usize) -> &CandInfo<T> {
+        &self.items[index]
+    }
+
+    fn IsWrapper(n: &RedNodeRef<T>) -> bool {
+        n.Green.structure == NodeStructure::ZeroOrMore || n.Green.structure == NodeStructure::OneOrMore
+    }
+
+    fn Step(&mut self) {
+        while !self.stack.is_empty() {
+            let top = self.stack.len() - 1;
+            if self.stack[top].Index >= self.stack[top].Nodes.len() {
+                self.stack.pop();
+                continue;
+            }
+            let node = self.stack[top].Nodes[self.stack[top].Index].clone();
+            self.stack[top].Index += 1;
+            let isDirect = self.stack[top].IsDirect;
+            if Self::IsWrapper(&node) {
+                // Flatten wrappers in place instead of recursing into them.
+                let children = node.Children().to_vec();
+                self.stack.push(CandidateFrame { Nodes: children, Index: 0, IsDirect: isDirect });
+                continue;
+            }
+            let children = node.Children().to_vec();
+            self.items.push(CandInfo { Node: node, IsDirect: isDirect });
+            self.stack.push(CandidateFrame { Nodes: children, Index: 0, IsDirect: false });
+            return;
+        }
+        self.exhausted = true;
+    }
+}
+
+pub fn GetPreOrderCandidates<T: Copy>(nodes: Vec<RedNodeRef<T>>) -> Vec<CandInfo<T>> {
+    let mut cursor = CandidateCursor::new(nodes);
+    let mut result: Vec<CandInfo<T>> = Vec::new();
+    let mut i = 0;
+    while cursor.Ensure(i) {
+        result.push(CandInfo { Node: cursor.Get(i).Node.clone(), IsDirect: cursor.Get(i).IsDirect });
+        i += 1;
+    }
+    result
+}
+
+/// Capture stack mutated in place: backtracking truncates it back to a saved
+/// mark instead of copying the capture list for every candidate.
+pub struct CaptureStack<T> {
+    items: Vec<QueryCapture<T>>,
+}
+
+impl<T> CaptureStack<T> {
+    pub fn new() -> Self {
+        CaptureStack { items: Vec::new() }
+    }
+    pub fn Count(&self) -> usize {
+        self.items.len()
+    }
+    pub fn Get(&self, index: usize) -> &QueryCapture<T> {
+        &self.items[index]
+    }
+    pub fn Mark(&self) -> usize {
+        self.items.len()
+    }
+    pub fn Push(&mut self, capture: QueryCapture<T>) {
+        self.items.push(capture);
+    }
+    pub fn Rollback(&mut self, mark: usize) {
+        if self.items.len() > mark {
+            self.items.truncate(mark);
+        }
+    }
+    pub fn AppendTo(&self, target: &mut Vec<QueryCapture<T>>) {
+        for item in &self.items {
+            target.push(QueryCapture { Name: item.Name.clone(), Node: item.Node.clone() });
+        }
+    }
+}
+
+impl<T> Default for CaptureStack<T> {
+    fn default() -> Self {
+        CaptureStack::new()
+    }
+}
+
+/// Normalizing names allocates, and the same handful of names is checked
+/// against every node, so the C# memoizes them; the memo is a performance
+/// detail and is skipped here.
+pub fn NormalizeQueryName(name: &str) -> String {
+    name.to_lowercase().replace('_', "")
+}
+
+fn MatchChildren<T: Copy + Debug>(
+    parent: &RedNodeRef<T>,
+    candidates: &mut CandidateCursor<T>,
+    childPatterns: &[QueryPattern],
+    childIdx: usize,
+    nodeIdx: usize,
+    captures: &mut CaptureStack<T>,
+    ruleTokenNames: &HashMap<i32, String>,
+    fieldResolver: Option<FieldResolver<T>>,
+    repeating: bool,
+) -> bool {
+    if childIdx >= childPatterns.len() {
+        return true;
+    }
+    let pat = &childPatterns[childIdx];
+    // Inside a repeat the pattern behaves like '*': zero or more.
+    let q = if repeating { Some('*') } else { pat.Quantifier };
+    let isDescendantPat = pat.IsDescendant;
+    if !pat.Field.is_empty() {
+        let targetVals = match fieldResolver {
+            Some(resolver) => resolver(parent, &pat.Field),
+            None => None,
+        };
+        if let Some(targetVals) = targetVals {
+            for tn in targetVals {
+                let mark = captures.Mark();
+                if MatchPattern(Some(tn), pat, captures, ruleTokenNames)
+                    && MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames, fieldResolver, false)
+                {
+                    return true;
+                }
+                captures.Rollback(mark);
+            }
+        }
+        // A '*' or '?' quantifier implies the field is optional.
+        if q == Some('*') || q == Some('?') {
+            return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames, fieldResolver, false);
+        }
+        return false;
+    }
+    let mut i = nodeIdx;
+    while candidates.Ensure(i) {
+        let candNode = candidates.Get(i).Node.clone();
+        let candDirect = candidates.Get(i).IsDirect;
+        i += 1;
+        if !isDescendantPat && !candDirect {
+            continue;
+        }
+        let mark = captures.Mark();
+        if MatchPattern(Some(candNode), pat, captures, ruleTokenNames) {
+            if q == Some('*') || q == Some('+') {
+                // Greedily repeat, then fall through to the next pattern once
+                // the repeat is exhausted.
+                if MatchChildren(parent, candidates, childPatterns, childIdx, i, captures, ruleTokenNames, fieldResolver, true) {
+                    return true;
+                }
+            } else if MatchChildren(parent, candidates, childPatterns, childIdx + 1, i, captures, ruleTokenNames, fieldResolver, false) {
+                return true;
+            }
+        }
+        captures.Rollback(mark);
+    }
+    if q == Some('*') || q == Some('?') {
+        return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames, fieldResolver, false);
+    }
+    false
+}
+
+/// Matches one pattern against one node. Atomic: on failure the capture stack
+/// is rolled back to where it was before the call.
+fn MatchPattern<T: Copy + Debug>(node: Option<RedNodeRef<T>>, pat: &QueryPattern, stack: &mut CaptureStack<T>, ruleTokenNames: &HashMap<i32, String>) -> bool {
+    let start = stack.Mark();
+    if MatchPatternInner(node, pat, stack, ruleTokenNames) {
+        return true;
+    }
+    stack.Rollback(start);
+    false
+}
+
+fn MatchPatternInner<T: Copy + Debug>(node: Option<RedNodeRef<T>>, pat: &QueryPattern, stack: &mut CaptureStack<T>, ruleTokenNames: &HashMap<i32, String>) -> bool {
+    if node.is_none() && pat.Type != QueryPatternType::Wildcard {
+        return false;
+    }
+    let start = stack.Mark();
+    if pat.Type == QueryPatternType::Wildcard {
+        if !pat.Capture.is_empty() {
+            stack.Push(QueryCapture { Name: pat.Capture.clone(), Node: node });
+        }
+        return EvaluatePredicates(pat, stack, start);
+    }
+    let node = match node {
+        Some(n) => n,
+        None => return false,
+    };
+    if pat.Type == QueryPatternType::Literal {
+        let textVal = node.Value();
+        if textVal == pat.LiteralValue {
+            if !pat.Capture.is_empty() {
+                stack.Push(QueryCapture { Name: pat.Capture.clone(), Node: Some(node) });
+            }
+            return EvaluatePredicates(pat, stack, start);
+        }
+        return false;
+    }
+    if pat.Type == QueryPatternType::Alternation {
+        for alt in &pat.Alternatives {
+            if MatchPattern(Some(node.clone()), alt, stack, ruleTokenNames) {
+                if !pat.Capture.is_empty() {
+                    stack.Push(QueryCapture { Name: pat.Capture.clone(), Node: Some(node) });
+                }
+                return EvaluatePredicates(pat, stack, start);
+            }
+        }
+        return false;
+    }
+    if pat.Type == QueryPatternType::Node {
+        if !pat.NodeType.is_empty() && pat.NodeType != "_" {
+            let target = NormalizeQueryName(&pat.NodeType);
+            // The C# reads node.GetType().Name here; the flattened Rust red
+            // tree has one node type, so only the NodeType and rule-token
+            // names can match.
+            let currentType = NormalizeQueryName("RedNode").replace("node", "");
+            let nodeTypeName = NormalizeQueryName(&format!("{:?}", node.TypeObject()));
+            let mut ruleTokenName = String::new();
+            if let Some(rName) = ruleTokenNames.get(&node.RuleId()) {
+                ruleTokenName = NormalizeQueryName(rName);
+            }
+            if currentType != target && nodeTypeName != target && ruleTokenName != target {
+                return false;
+            }
+        }
+        if !pat.Children.is_empty() {
+            let mut candidates = CandidateCursor::new(node.Children().to_vec());
+            if !MatchChildren(&node, &mut candidates, &pat.Children, 0, 0, stack, ruleTokenNames, None, false) {
+                return false;
+            }
+        }
+        if !pat.Capture.is_empty() {
+            stack.Push(QueryCapture { Name: pat.Capture.clone(), Node: Some(node) });
+        }
+        return EvaluatePredicates(pat, stack, start);
+    }
+    false
+}
+
+pub fn ExecutePatternMatch<T: Copy + Debug>(node: Option<RedNodeRef<T>>, pat: &QueryPattern, captures: &mut Vec<QueryCapture<T>>, ruleTokenNames: &HashMap<i32, String>) -> bool {
+    let mut stack: CaptureStack<T> = CaptureStack::new();
+    if !MatchPattern(node, pat, &mut stack, ruleTokenNames) {
+        return false;
+    }
+    stack.AppendTo(captures);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Red tree
+// ---------------------------------------------------------------------------
+
+pub enum RedValue<T> {
+    Text(String),
+    Children(Vec<RedNodeRef<T>>),
+}
+
+/// RedNodeData is the C# RedNode base. The C# hierarchy (RedNode ->
+/// SyntaxRedNode -> typed nodes) is flattened: this struct is the single node
+/// type and the generated typed node classes are wrapper structs over a
+/// RedNodeRef. Parent is Weak because the parent/child links form cycles;
+/// Children is materialized lazily through a OnceCell.
+pub struct RedNodeData<T> {
+    pub Green: GreenNodeRef<T>,
+    pub Parent: Option<Weak<RedNodeData<T>>>,
+    pub Offset: i32,
+    valueCache: OnceCell<RedValue<T>>,
+}
+
+impl<T: Copy> RedNodeData<T> {
+    pub fn new(green: GreenNodeRef<T>, parent: Option<RedNodeRef<T>>, offset: i32) -> RedNodeRef<T> {
+        Rc::new(RedNodeData {
+            Green: green,
+            Parent: parent.as_ref().map(Rc::downgrade),
+            Offset: offset,
+            valueCache: OnceCell::new(),
+        })
+    }
+
+    pub fn RuleId(&self) -> i32 {
+        self.Green.rule_id
+    }
+    pub fn Start(&self) -> i32 {
+        self.Offset
+    }
+    pub fn End(&self) -> i32 {
+        self.Offset + self.Green.width
+    }
+    pub fn TypeObject(&self) -> T {
+        self.Green.TypeObject()
+    }
+
+    pub fn Value(&self) -> &str {
+        match &self.Green.value {
+            GreenValue::Text(s) => s,
+            _ => "",
+        }
+    }
+
+}
+
+/// Methods that need the shared Rc handle (children materialization creates
+/// child nodes pointing back to it) live on RedNodeRef through this extension
+/// trait, so call sites keep the C# member names.
+pub trait RedNodeRefExt<T> {
+    fn Children(&self) -> &[RedNodeRef<T>];
+    fn ReplaceNode(&self, oldNode: Option<&RedNodeRef<T>>, newNode: Option<RedNodeRef<T>>) -> Option<RedNodeRef<T>>;
+    fn DescendantNodes(&self) -> Vec<RedNodeRef<T>>;
+    fn DescendantNodesAndSelf(&self) -> Vec<RedNodeRef<T>>;
+}
+
+impl<T: Copy> RedNodeRefExt<T> for Rc<RedNodeData<T>> {
+    fn Children(&self) -> &[RedNodeRef<T>] {
+        if !matches!(self.Green.value, GreenValue::Children(_)) {
+            return &[];
+        }
+        match RedNodeData::ChildrenValue(self) {
+            RedValue::Children(list) => list,
+            RedValue::Text(_) => &[],
+        }
+    }
+
+    fn ReplaceNode(&self, oldNode: Option<&RedNodeRef<T>>, newNode: Option<RedNodeRef<T>>) -> Option<RedNodeRef<T>> {
+        let oldNode = match oldNode {
+            Some(n) => n,
+            None => panic!("ArgumentNullException: oldNode"),
+        };
+        if Rc::ptr_eq(self, oldNode) {
+            return newNode;
+        }
+        let mut path: Vec<RedNodeRef<T>> = Vec::new();
+        let mut curr = Some(oldNode.clone());
+        while let Some(c) = &curr {
+            if Rc::ptr_eq(c, self) {
+                break;
+            }
+            path.push(c.clone());
+            curr = c.Parent.as_ref().and_then(|w| w.upgrade());
+        }
+        let reachedRoot = match &curr {
+            Some(c) => Rc::ptr_eq(c, self),
+            None => false,
+        };
+        if !reachedRoot {
+            return Some(self.clone());
+        }
+        let mut currentNewGreen: Option<GreenNodeRef<T>> = newNode.map(|n| n.Green.clone());
+        for i in 0..path.len() {
+            let childNode = path[i].clone();
+            let ancestor = match childNode.Parent.as_ref().and_then(|w| w.upgrade()) {
+                Some(a) => a,
+                None => break,
+            };
+            if let GreenValue::Children(greenList) = &ancestor.Green.value {
+                let redIndex = ancestor.Children().iter().position(|c| Rc::ptr_eq(c, &childNode));
+                let mut greenIndex: Option<usize> = None;
+                let mut nonNullCount = 0usize;
+                if let Some(redIndex) = redIndex {
+                    for g in 0..greenList.len() {
+                        if greenList[g].is_some() {
+                            if nonNullCount == redIndex {
+                                greenIndex = Some(g);
+                                break;
+                            }
+                            nonNullCount += 1;
+                        }
+                    }
+                }
+                currentNewGreen = match greenIndex {
+                    Some(g) => Some(ancestor.Green.ReplaceChildAt(g as i32, currentNewGreen.clone())),
+                    None => Some(ancestor.Green.ReplaceChild(Some(&childNode.Green), currentNewGreen.clone())),
+                };
+            } else {
+                currentNewGreen = Some(ancestor.Green.clone());
+            }
+        }
+        currentNewGreen.map(|g| CreateRedNode(g, None, 0))
+    }
+
+    /// Eager version of the C# iterator: returns descendants in document order.
+    fn DescendantNodes(&self) -> Vec<RedNodeRef<T>> {
+        let mut result: Vec<RedNodeRef<T>> = Vec::new();
+        for child in self.Children() {
+            result.push(child.clone());
+            for desc in child.DescendantNodes() {
+                result.push(desc);
+            }
+        }
+        result
+    }
+
+    fn DescendantNodesAndSelf(&self) -> Vec<RedNodeRef<T>> {
+        let mut result: Vec<RedNodeRef<T>> = vec![self.clone()];
+        result.extend(self.DescendantNodes());
+        result
+    }
+}
+
+impl<T: Copy> RedNodeData<T> {
+    fn ChildrenValue(node: &Rc<RedNodeData<T>>) -> &RedValue<T> {
+        node.valueCache.get_or_init(|| match &node.Green.value {
+            GreenValue::Text(s) => RedValue::Text(s.clone()),
+            GreenValue::Children(greenChildren) => {
+                let mut currentOffset = node.Offset;
+                let mut redChildren: Vec<RedNodeRef<T>> = Vec::new();
+                for childGreen in greenChildren {
+                    if let Some(childGreen) = childGreen {
+                        redChildren.push(RedNodeData::new(childGreen.clone(), Some(node.clone()), currentOffset));
+                        currentOffset += childGreen.width;
+                    }
+                }
+                RedValue::Children(redChildren)
+            }
+            _ => RedValue::Text(String::new()),
+        })
+    }
+
+    pub fn AsText(&self) -> &str {
+        self.Green.AsText()
+    }
+    pub fn AsLiteral(&self) -> &str {
+        self.Green.AsLiteral()
+    }
+    pub fn AsInteger(&self) -> i32 {
+        self.Green.AsInteger()
+    }
+    pub fn AsFloat(&self) -> f32 {
+        self.Green.AsFloat()
+    }
+    pub fn AsByte(&self) -> u8 {
+        self.Green.AsByte()
+    }
+    pub fn AsSByte(&self) -> i8 {
+        self.Green.AsSByte()
+    }
+    pub fn AsInt16(&self) -> i16 {
+        self.Green.AsInt16()
+    }
+    pub fn AsUInt16(&self) -> u16 {
+        self.Green.AsUInt16()
+    }
+    pub fn AsInt32(&self) -> i32 {
+        self.Green.AsInt32()
+    }
+    pub fn AsUInt32(&self) -> u32 {
+        self.Green.AsUInt32()
+    }
+    pub fn AsInt64(&self) -> i64 {
+        self.Green.AsInt64()
+    }
+    pub fn AsUInt64(&self) -> u64 {
+        self.Green.AsUInt64()
+    }
+    pub fn AsSingle(&self) -> f32 {
+        self.Green.AsSingle()
+    }
+    pub fn AsDouble(&self) -> f64 {
+        self.Green.AsDouble()
+    }
+    pub fn AsBoolean(&self) -> bool {
+        self.Green.AsBoolean()
+    }
+}
+
+pub fn CreateRedNode<T: Copy>(green: GreenNodeRef<T>, parent: Option<RedNodeRef<T>>, offset: i32) -> RedNodeRef<T> {
+    RedNodeData::new(green, parent, offset)
+}
+
