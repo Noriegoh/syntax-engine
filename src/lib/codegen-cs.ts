@@ -1,4 +1,4 @@
-import { SyntaxElement, unwrapToken, NamedRegExp } from './syntax-element';
+import { SyntaxElement, unwrapToken, NamedRegExp, RuleHelper } from './syntax-element';
 import csharpCoreTemplate from './csharp-core.txt?raw';
 import { 
   sanitize, 
@@ -376,16 +376,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
       if (rule.ignored) continue;
 
       // Determine parameter details if this rule is a parameter
-      const isParam = (
-        rule.type === 'element' ||
-        rule.type === 'optional' ||
-        rule.type === 'choice' ||
-        rule.type === 'zeroOrMore' ||
-        rule.type === 'oneOrMore' ||
-        rule.type === 'separatedBy' ||
-        rule.type === 'regex' ||
-        ((rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') && rule.label)
-      );
+      const isParam = RuleHelper.isParam(rule);
 
       if (!isParam) continue;
 
@@ -422,7 +413,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
       let csharpType = "RedNode";
       let isList = false;
 
-      if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type === 'separatedBy') {
+      if (RuleHelper.isLoop(rule)) {
         isList = true;
         const leafValue = rule.type === 'separatedBy' ? (rule.value ? rule.value.item : null) : rule.value;
         if (leafValue instanceof SyntaxElement) {
@@ -439,7 +430,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
       } else {
         if (rule.primitiveType) {
           csharpType = getCSharpPrimitiveType(rule.primitiveType);
-        } else if (rule.type === 'element' || rule.type === 'optional' || rule.type === 'assert') {
+        } else if (RuleHelper.isDirectElementRule(rule)) {
           const leafValue = rule.type === 'assert' ? rule.value : rule.value;
           if (leafValue instanceof SyntaxElement) {
             csharpType = sanitize(leafValue.name) + "Node";
@@ -448,7 +439,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
       }
 
       // If it's a regex rule or literalMatch with a label and no primitiveType, make it a string parameter
-      if ((rule.type === 'regex' || rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') && !rule.primitiveType) {
+      if (RuleHelper.yieldsStringParam(rule)) {
         csharpType = "string";
       }
 
@@ -456,7 +447,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
       let decl = "";
       if (isList) {
         decl = `List<${csharpType}> ${paramName} = null`;
-      } else if (rule.type === 'optional' || rule.type === 'choice') {
+      } else if (RuleHelper.isNullableParam(rule)) {
         decl = `${csharpType} ${paramName} = null`;
       } else if (csharpType === "string" || csharpType === "RedNode" || csharpType.endsWith("Node")) {
         decl = `${csharpType} ${paramName} = null`;
@@ -475,14 +466,14 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
     for (const rule of el.rules) {
       if (rule.ignored) continue;
 
-      if (rule.type === 'literal' || rule.type === 'caseInsensitiveLiteral' || rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') {
+      if (RuleHelper.isLiteral(rule)) {
         capacityTerms.push("1");
       } else {
         const param = paramsList.find(p => p.rule === rule);
         if (param) {
           const paramName = param.name;
           const csharpType = param.type;
-          if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore') {
+          if (RuleHelper.isSimpleRepetition(rule)) {
             capacityTerms.push(`(${paramName} != null ? ${paramName}.Count : 0)`);
           } else if (rule.type === 'separatedBy') {
             capacityTerms.push(`(${paramName} != null ? ${paramName}.Count * 2 : 0)`);
@@ -513,7 +504,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
         const param = paramsList.find(p => p.rule === rule);
         if (param) {
           const paramName = param.name;
-          if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore') {
+          if (RuleHelper.isSimpleRepetition(rule)) {
             bodyStatements.push(`            if (${paramName} != null)`);
             bodyStatements.push(`            {`);
             bodyStatements.push(`                foreach (var item in ${paramName})`);
@@ -702,7 +693,7 @@ ${enumsCode}${visibleElements.map(el => {
         let isList = false;
         
         // Determine type based on rule content
-        if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type === 'separatedBy') {
+        if (RuleHelper.isLoop(rule)) {
           isList = true;
           const leafValue = rule.type === 'separatedBy' ? rule.value.item : rule.value;
           if (leafValue instanceof SyntaxElement) {
@@ -720,7 +711,7 @@ ${enumsCode}${visibleElements.map(el => {
               csharpType = "RedNode";
             }
           }
-        } else if (rule.type === 'element' || rule.type === 'optional' || rule.type === 'assert') {
+        } else if (RuleHelper.isDirectElementRule(rule)) {
           const leafValue = rule.type === 'assert' ? rule.value : rule.value;
           if (leafValue instanceof SyntaxElement) {
             csharpType = sanitize(leafValue.name) + "Node";
@@ -753,13 +744,7 @@ ${enumsCode}${visibleElements.map(el => {
               }
             }
           }
-        } else if (
-          rule.type === 'optional' ||
-          rule.type === 'leadingTrivia' ||
-          rule.type === 'trailingTrivia' ||
-          rule.type === 'zeroOrMore' ||
-          rule.type === 'oneOrMore'
-        ) {
+        } else if (RuleHelper.takesElementChildren(rule)) {
           if (rule.value instanceof SyntaxElement) {
             if (!rule.value.isHiddenElement) {
               childrenNodeTypes.add(sanitize(rule.value.name));
@@ -975,7 +960,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
       }
 
       // 2. Loop rules
-      const isLoop = rule.type === 'oneOrMore' || rule.type === 'zeroOrMore' || rule.type === 'separatedBy';
+      const isLoop = RuleHelper.isLoop(rule);
       if (isLoop) {
         loopRulesSet.add(uId);
       }
@@ -2030,8 +2015,7 @@ ${choiceChecks.join("\n")}
       let inner = codeBlock;
       let forceOpen = "";
       let forceClose = "";
-      if (rule.type === 'choice' || rule.type === 'optional' || rule.type === 'leadingTrivia' ||
-          rule.type === 'trailingTrivia' || rule.type === 'zeroOrMore' || rule.type === 'separatedBy') {
+      if (RuleHelper.resetsForceRecover(rule)) {
         forceOpen = `bool savedForce_${uniqueId} = ctx.ForceRecover;\n            ctx.ForceRecover = false;`;
         forceClose = `ctx.ForceRecover = savedForce_${uniqueId};`;
       } else if (rule.type === 'oneOrMore') {
@@ -2149,7 +2133,7 @@ ${ruleBlocks}
       ruleCasesList.push(`                case ${rule.id}: if (${dfaMethodName}(text, offset, out string mval_${rule.id})) return new ParseResult { Success = true, NewOffset = offset + mval_${rule.id}.Length }; return null;`);
     } else if (rule.type === 'eof') {
       ruleCasesList.push(`                case ${rule.id}: if (offset == text.Length) return new ParseResult { Success = true, NewOffset = offset }; return null;`);
-    } else if (rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type === 'optional') {
+    } else if (RuleHelper.canServeAsRecoverySync(rule)) {
       // A loop can serve as a recovery sync point: it matches when any of its
       // items matches. Single-element loops dispatch directly; multi-item loops
       // try each element item in order.
@@ -2162,7 +2146,7 @@ ${ruleBlocks}
       }
       // A loop iteration only counts when it advances, so a sync candidate from a
       // loop must advance too (an optional rule may legitimately match nothing).
-      const needsProgress = rule.type === 'zeroOrMore' || rule.type === 'oneOrMore';
+      const needsProgress = RuleHelper.isLoop(rule);
       const progressCheck = (varName: string) => needsProgress ? ` && ${varName}.NewOffset > offset` : '';
       if (uniqueItems.length === 1) {
         const resVar = `res_${rule.id}`;

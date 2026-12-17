@@ -179,6 +179,69 @@ export class RuleHelper {
     return rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type == "separatedBy";
   }
 
+  // ---------------------------------------------------------------------
+  // Classification predicates. Code generators (and anything else walking
+  // rules) must use these instead of comparing rule.type by hand: a new rule
+  // type is then classified once, here, rather than in every target.
+  // ---------------------------------------------------------------------
+
+  public static isChoice(rule: Rule): boolean {
+    return rule.type === 'choice';
+  }
+
+  /** element | optional | assert: rules whose value is one element. */
+  public static isDirectElementRule(rule: Rule): boolean {
+    return rule.type === 'element' || rule.type === 'optional' || rule.type === 'assert';
+  }
+
+  /** zeroOrMore | oneOrMore: flat repetition (separatedBy interleaves separators). */
+  public static isSimpleRepetition(rule: Rule): boolean {
+    return rule.type === 'zeroOrMore' || rule.type === 'oneOrMore';
+  }
+
+  /** Rules that contribute a factory-method parameter. */
+  public static isParam(rule: Rule): boolean {
+    return (
+      rule.type === 'element' ||
+      rule.type === 'optional' ||
+      rule.type === 'choice' ||
+      rule.type === 'zeroOrMore' ||
+      rule.type === 'oneOrMore' ||
+      rule.type === 'separatedBy' ||
+      rule.type === 'regex' ||
+      ((rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') && !!rule.label)
+    );
+  }
+
+  /** Parameters that default to null: optional and choice (plus reference types). */
+  public static isNullableParam(rule: Rule): boolean {
+    return rule.type === 'optional' || rule.type === 'choice';
+  }
+
+  /** Parameters typed as their matched text. */
+  public static yieldsStringParam(rule: Rule): boolean {
+    return (rule.type === 'regex' || rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') && !rule.primitiveType;
+  }
+
+  /** Rules that may hold an element (or array of elements) as children, beyond
+   *  the element/choice cases handled separately. */
+  public static takesElementChildren(rule: Rule): boolean {
+    return rule.type === 'optional' || rule.type === 'leadingTrivia' || rule.type === 'trailingTrivia'
+      || rule.type === 'zeroOrMore' || rule.type === 'oneOrMore';
+  }
+
+  /** Rules that reset ctx.ForceRecover when entered (oneOrMore resets per
+   *  iteration instead, so it is excluded). Mirrors the TS engine. */
+  public static resetsForceRecover(rule: Rule): boolean {
+    return rule.type === 'choice' || rule.type === 'optional' || rule.type === 'leadingTrivia'
+      || rule.type === 'trailingTrivia' || rule.type === 'zeroOrMore' || rule.type === 'separatedBy';
+  }
+
+  /** Rules a recovery scan may synchronize on in ParseRule. */
+  public static canServeAsRecoverySync(rule: Rule): boolean {
+    return rule.type === 'zeroOrMore' || rule.type === 'oneOrMore' || rule.type === 'optional';
+  }
+
   public static hasArrayValue(rule: Rule): boolean {
     return (rule.type === 'choice' || rule.type === 'zeroOrMore' || rule.type === 'oneOrMore') && Array.isArray(rule.value);
   }
