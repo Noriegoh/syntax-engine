@@ -814,15 +814,17 @@ ${generateNodeVisitorAndRewriter(visibleElements, rootName)}
 }
 export class CSharpCodeGenerator extends BaseCodeGenerator {
   private namespaceName: string;
+  private includeProfiler: boolean;
 
-  constructor(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine") {
+  constructor(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine", includeProfiler: boolean = false) {
     super(rootElement);
     this.namespaceName = namespaceName;
+    this.includeProfiler = includeProfiler;
   }
 
   public generate(): string {
-    const coreCode = generateCoreCSharpCode("SyntaxEngine.Core");
-    const parserCode = generateParserAndNodeCSharpCode(this.rootElement, this.namespaceName);
+    const coreCode = generateCoreCSharpCode("SyntaxEngine.Core", this.includeProfiler);
+    const parserCode = generateParserAndNodeCSharpCode(this.rootElement, this.namespaceName, this.includeProfiler);
     const astCode = generateStronglyTypedNodeClasses(this.rootElement, this.namespaceName);
 
     // Strip usings from parserCode and astCode
@@ -863,8 +865,8 @@ ${cleanNode}
 /**
  * Generates the complete, self-contained C# code string in Allman style.
  */
-export function generateFullCSharp(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine"): string {
-  const generator = new CSharpCodeGenerator(rootElement, namespaceName);
+export function generateFullCSharp(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine", includeProfiler: boolean = false): string {
+  const generator = new CSharpCodeGenerator(rootElement, namespaceName, includeProfiler);
   return generator.generate();
 }
 /**
@@ -882,18 +884,20 @@ export function generateModularCSharp(
   rootElement: SyntaxElement,
   options: {
     namespace?: string;
+    includeProfiler?: boolean;
   } = {}
 ): GeneratedFile[] {
   const ns = options.namespace || "SyntaxEngine";
+  const includeProfiler = options.includeProfiler ?? false;
   const rootName = sanitize(rootElement.name);
   const files: GeneratedFile[] = [];
   // 1. Core classes file
   files.push({
     name: "SyntaxEngine.Core.cs",
-    content: generateCoreCSharpCode("SyntaxEngine.Core")
+    content: generateCoreCSharpCode("SyntaxEngine.Core", includeProfiler)
   });
   // 2. Parser specific file combined with strongly-typed AST nodes
-  const parserCode = generateParserAndNodeCSharpCode(rootElement, ns);
+  const parserCode = generateParserAndNodeCSharpCode(rootElement, ns, includeProfiler);
   const astCode = generateStronglyTypedNodeClasses(rootElement, ns);
 
   const cleanNode = astCode
@@ -919,15 +923,23 @@ ${suffix}`;
 }
 /**
  * Generates core classes independently definitions for modular use.
+ * The profiler members are omitted unless includeProfiler is set: they are a
+ * debugging aid with a per-element-parse cost in the hot path.
  */
-export function generateCoreCSharpCode(namespaceName: string = "SyntaxEngine.Core"): string {
-  return csharpCoreTemplate
-    .replace('__NAMESPACE_NAME__', "SyntaxEngine.Core");
+export function generateCoreCSharpCode(namespaceName: string = "SyntaxEngine.Core", includeProfiler: boolean = false): string {
+  let template = csharpCoreTemplate;
+  if (!includeProfiler) {
+    template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
+  } else {
+    // The markers are generation-only; never emit them.
+    template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
+  }
+  return template.replace('__NAMESPACE_NAME__', namespaceName);
 }
 /**
  * Generates the specific Parser and and supporting AST Node structure.
  */
-export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine"): string {
+export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine", includeProfiler: boolean = false): string {
   currentRuleTokenNames = [];
   const elements = collectElements(rootElement);
   let uniqueIdCounter = 1;
@@ -2038,7 +2050,10 @@ ${choiceChecks.join("\n")}
             }`;
     }).join("\n");
     const instantiator = `SyntaxGreenNode.Create(NodeType.${elName}, NodeStructure.Node, results, ruleId, currentOffset - offset)`;
-    return `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+    // With the profiler disabled the wrapper disappears entirely: Parse${elName}
+    // *is* the core method, so the hot path pays neither the call nor the branch.
+    const methodOpener = includeProfiler
+      ? `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
             // Cooperative cancellation: one token read per element attempt.
             ctx.CheckCancellation(offset);
@@ -2051,7 +2066,13 @@ ${choiceChecks.join("\n")}
         }
         private ParseResult Parse${elName}Core(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
-            int ruleId = ${el.id};
+            int ruleId = ${el.id};`
+      : `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
+            // Cooperative cancellation: one token read per element attempt.
+            ctx.CheckCancellation(offset);
+            int ruleId = ${el.id};`;
+    return `${methodOpener}
             if (memo.TryGet(ruleId, offset, out var cached))
             {
                 if(cached != null)
@@ -2068,8 +2089,8 @@ ${choiceChecks.join("\n")}
                                 ctx.RecoveredErrors.Add(err);
                             }
                         }
-                    }
-                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;
+                    }${includeProfiler ? `
+                    if (ctx.Profile) ctx.ProfileStack[ctx.ProfileStack.Count - 1].CacheHit = true;` : ''}
                     return cached;
                 }
             }

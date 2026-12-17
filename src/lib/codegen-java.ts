@@ -977,17 +977,19 @@ export function generateModularJava(
   rootElement: SyntaxElement,
   options: {
     package?: string;
+    includeProfiler?: boolean;
   } = {}
 ): GeneratedFile[] {
   const pkg = options.package || "syntaxengine";
+  const includeProfiler = options.includeProfiler ?? false;
   const files: GeneratedFile[] = [];
   // 1. Core classes file
   files.push({
     name: "SyntaxEngineCore.java",
-    content: generateCoreJavaCode(pkg)
+    content: generateCoreJavaCode(pkg, includeProfiler)
   });
   // 2. Parser specific file, split into one file per public top-level type
-  const parserCode = generateParserAndNodeJavaCode(rootElement, pkg);
+  const parserCode = generateParserAndNodeJavaCode(rootElement, pkg, includeProfiler);
   files.push(...splitJavaCompilationUnit(parserCode));
   // 3. Strongly-typed AST nodes, enums, factory and visitors
   const astCode = generateStronglyTypedNodeClasses(rootElement, pkg);
@@ -997,15 +999,21 @@ export function generateModularJava(
 /**
  * Generates core classes independently definitions for modular use.
  */
-export function generateCoreJavaCode(packageName: string = "syntaxengine"): string {
-  return javaCoreTemplate
-    .replace('__PACKAGE_NAME__', packageName);
+export function generateCoreJavaCode(packageName: string = "syntaxengine", includeProfiler: boolean = false): string {
+  let template = javaCoreTemplate;
+  if (!includeProfiler) {
+    template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
+  } else {
+    // The markers are generation-only; never emit them.
+    template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
+  }
+  return template.replace(/__PACKAGE_NAME__/g, packageName);
 }
 
 /**
  * Generates the specific Parser and and supporting AST Node structure.
  */
-export function generateParserAndNodeJavaCode(rootElement: SyntaxElement, packageName: string = "syntaxengine"): string {
+export function generateParserAndNodeJavaCode(rootElement: SyntaxElement, packageName: string = "syntaxengine", includeProfiler: boolean = false): string {
   currentRuleTokenNames = [];
   const elements = collectElements(rootElement);
   let uniqueIdCounter = 1;
@@ -2128,7 +2136,10 @@ ${choiceChecks.join("\n")}
             }`;
     }).join("\n");
     const instantiator = `SyntaxGreenNode.Create(NodeType.${elName}, NodeStructure.Node, results, ruleId, currentOffset.value - offset)`;
-    return `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+    // With the profiler disabled the wrapper disappears entirely: ParseX *is*
+    // the core method, so the hot path pays neither the call nor the branch.
+    const methodOpener = includeProfiler
+      ? `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
             // Cooperative cancellation: one token read per element attempt.
             ctx.CheckCancellation(offset);
@@ -2140,7 +2151,13 @@ ${choiceChecks.join("\n")}
         }
         private ParseResult Parse${elName}Core(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
         {
-            int ruleId = ${el.id};
+            int ruleId = ${el.id};`
+      : `        public ParseResult Parse${elName}(ITextDocument text, int offset, SpatialCSTIndex memo, ParserContext ctx)
+        {
+            // Cooperative cancellation: one token read per element attempt.
+            ctx.CheckCancellation(offset);
+            int ruleId = ${el.id};`;
+    return `${methodOpener}
             ParseResultRef cached = new ParseResultRef();
             if (memo.TryGet(ruleId, offset, cached))
             {
@@ -2158,8 +2175,8 @@ ${choiceChecks.join("\n")}
                                 ctx.RecoveredErrors.add(err);
                             }
                         }
-                    }
-                    if (ctx.Profile) ctx.ProfileStack.get(ctx.ProfileStack.size() - 1).CacheHit = true;
+                    }${includeProfiler ? `
+                    if (ctx.Profile) ctx.ProfileStack.get(ctx.ProfileStack.size() - 1).CacheHit = true;` : ''}
                     return cached.value;
                 }
             }

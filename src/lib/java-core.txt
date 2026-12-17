@@ -1563,6 +1563,7 @@ public final class SyntaxEngineCore
         /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
         public boolean EnableDfaCache = true;
     }
+    // __PROFILER_START__
     /// <summary>Timing node for ParserContext.Profile: one per element parse call.</summary>
     public static class ProfilerNode
     {
@@ -1577,11 +1578,13 @@ public final class SyntaxEngineCore
         public double getDurationMs() { return DurationTicks * 1000.0 / 1_000_000_000.0; }
         public double getSelfMs() { return SelfTicks * 1000.0 / 1_000_000_000.0; }
     }
+    // __PROFILER_END__
     public static class ParserContext
     {
         /// <summary>Points at the shared defaults unless the owning
         /// IncrementalParser (or a direct caller) assigns its own.</summary>
         public ParserOptions Options = ParserOptions.Default;
+        // __PROFILER_START__
         /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
         public boolean Profile;
         public ProfilerNode ProfileRoot;
@@ -1606,6 +1609,7 @@ public final class SyntaxEngineCore
             node.SelfTicks = Math.max(0, elapsed - childrenTicks);
             ProfileStack.remove(ProfileStack.size() - 1);
         }
+        // __PROFILER_END__
         public List<Integer> ActiveRuleStack = new ArrayList<>();
         public int MaxOffset = -1;
         public List<ParseError> RecoveredErrors = new ArrayList<>();

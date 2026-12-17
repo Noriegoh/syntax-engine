@@ -171,6 +171,17 @@ approximate and methodology-dependent.
 5. Keep generated output a build artifact; never hand-edit it.
 6. Update this guide, `AGENTS.md` and `DESIGN-NOTES.md` with new caveats.
 
+## Profiler
+
+The per-element profiler (`ParserContext.Profile` + `ProfilerNode`, consumed
+by `--profile`) is a generation-time option, off by default:
+`generateFullCSharp(root, ns, true)` / `generateModularJava(root, { includeProfiler: true })`.
+When off, the `Parse<Element>` wrapper and the runtime profiler members are
+not emitted at all (marker regions in the runtime templates), so the hot path
+pays neither the call nor the branch. The dev harnesses (`tests/test_csharp_generation.js`,
+`tests/test_java_shader.ts`) generate with it on; the workbench export uses
+the default.
+
 ## Verification commands
 
 ```powershell

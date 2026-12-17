@@ -18,7 +18,10 @@ async function main() {
     root.autoInjectLoopBoundaries();
     console.log("Successfully loaded root element:", root.name);
 
-    const csCode = generateFullCSharp(root, "SyntaxEngine");
+    // The dev harness enables the profiler so the conformance tool's
+    // --profile/--bench modes keep working; the workbench export uses the
+    // default (off).
+    const csCode = generateFullCSharp(root, "SyntaxEngine", true);
     console.log("Generated C# code contains " + csCode.split('\n').length + " lines.");
     fs.writeFileSync('generated.cs', csCode);
     

@@ -1396,6 +1396,7 @@ namespace __NAMESPACE_NAME__
         /// <summary>Cache DFA matches by (offset, dfa) for the duration of a parse.</summary>
         public bool EnableDfaCache { get; set; } = true;
     }
+    // __PROFILER_START__
     /// <summary>Timing node for ParserContext.Profile: one per element parse call.</summary>
     public class ProfilerNode
     {
@@ -1409,11 +1410,13 @@ namespace __NAMESPACE_NAME__
         public double DurationMs => DurationTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         public double SelfMs => SelfTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     }
+    // __PROFILER_END__
     public class ParserContext
     {
         /// <summary>Points at the shared defaults unless the owning
         /// IncrementalParser (or a direct caller) assigns its own.</summary>
         public ParserOptions Options { get; set; } = ParserOptions.Default;
+        // __PROFILER_START__
         /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
         public bool Profile { get; set; }
         public ProfilerNode ProfileRoot { get; set; }
@@ -1435,6 +1438,7 @@ namespace __NAMESPACE_NAME__
             node.SelfTicks = Math.Max(0, elapsed - childrenTicks);
             ProfileStack.RemoveAt(ProfileStack.Count - 1);
         }
+        // __PROFILER_END__
         public List<int> ActiveRuleStack { get; set; } = new List<int>();
         public int MaxOffset { get; set; } = -1;
         public List<ParseError> RecoveredErrors { get; set; } = new List<ParseError>();

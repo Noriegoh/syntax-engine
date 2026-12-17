@@ -1,4 +1,4 @@
-﻿import fs from 'fs';
+import fs from 'fs';
 import { execSync } from 'child_process';
 
 const jdk = process.argv[2];
@@ -19,7 +19,8 @@ const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8'
 SyntaxElement.Reset();
 const root = eval('(function(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex) {\\n' + grammarCode + '\\n    return typeof root !== "undefined" ? root : null;\\n  })')(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex);
 root.autoInjectLoopBoundaries();
-const files = generateModularJava(root, 'syntaxengine');
+// Profiler on so the Java output matches the committed baseline harness behavior.
+const files = generateModularJava(root, { package: 'syntaxengine', includeProfiler: true });
 fs.rmSync('conformance/java/src', { recursive: true, force: true });
 fs.mkdirSync('conformance/java/src/syntaxengine', { recursive: true });
 for (const f of files) {
