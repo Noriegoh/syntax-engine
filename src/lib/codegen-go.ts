@@ -13,7 +13,9 @@ import {
   hasLazyQuantifier,
   getRuleComment,
   getRecoveryErrorExpr,
-  getIsValidNodeExpr
+  getIsValidNodeExpr,
+  DfaRegistry,
+  GrammarAnalysis
 } from './codegen-core';
 import { isSimpleCaseInsensitiveRegex } from './utils';
 
@@ -1184,70 +1186,29 @@ ${cleanNode}
 export function generateParserAndNodeGoCode(rootElement: SyntaxElement, packageName: string = "syntaxengine", includeProfiler: boolean = false): string {
   currentRuleTokenNames = [];
   const elements = collectElements(rootElement);
-  let uniqueIdCounter = 1;
-  elements.forEach(el => {
-    el.rules.forEach(rule => {
-      rule.uniqueId = uniqueIdCounter++;
-    });
-  });
   const rootName = sanitize(rootElement.name);
   const regexFields: string[] = [];
   const speculativeRegexes: string[] = [];
 
-  const rules = elements.flatMap(el => el.rules);
-  const nextSiblingsMap = new Map<number, Set<number>>();
-  const loopRulesSet = new Set<number>();
-  const ruleIdMappingEntries: string[] = [];
-  const ruleExpectationEntries: string[] = [];
+  // Grammar analysis (shared across targets).
+  const analysis = new GrammarAnalysis(elements);
+  const rules = analysis.rules;
 
-  elements.forEach(el => {
-    el.rules.forEach((rule, idx) => {
-      const uId = rule.uniqueId ?? rule.id;
-      ruleIdMappingEntries.push(`\t${uId}: ${rule.id}`);
-
-      // 1. Next siblings
-      const sibs = (rule.nextSiblingRules && rule.nextSiblingRules.length > 0) ? rule.nextSiblingRules : el.rules.slice(idx + 1);
-      const sibIds = sibs.filter(r => r && r.type !== 'leadingTrivia' && r.type !== 'trailingTrivia').map(r => r.uniqueId ?? r.id);
-      if (sibIds.length > 0) {
-        if (!nextSiblingsMap.has(uId)) {
-          nextSiblingsMap.set(uId, new Set<number>());
-        }
-        const sibSet = nextSiblingsMap.get(uId)!;
-        sibIds.forEach(id => sibSet.add(id));
-      }
-
-      // 2. Loop rules
-      const isLoop = RuleHelper.isLoop(rule);
-      if (isLoop) {
-        loopRulesSet.add(uId);
-      }
-
-      // 3. Expected rule descriptions, mirroring recordRulesExpectations in the TS engine
-      const descriptions: string[] = [];
-      if (rule.type === 'choice' && Array.isArray(rule.value)) {
-        for (const pat of rule.value) descriptions.push(SyntaxElement.getPatternDescription(pat));
-      } else if (rule.type === 'separatedBy' && rule.value) {
-        if (rule.value.item) descriptions.push(SyntaxElement.getPatternDescription(rule.value.item));
-        if (rule.value.separator) descriptions.push(SyntaxElement.getPatternDescription(rule.value.separator));
-      } else if (rule.value !== undefined && rule.value !== null) {
-        descriptions.push(SyntaxElement.getPatternDescription(rule.value));
-      }
-      const templates = descriptions.map(d =>
-        `{RuleId: ${rule.id}, Description: "${escapeString(d)}", ElementName: "${escapeString(el.name)}"}`
-      );
-      ruleExpectationEntries.push(`\t${uId}: {${templates.join(", ")}}`);
-    });
-  });
-
-  const ruleNextSiblingsMapping = Array.from(nextSiblingsMap.entries()).map(([uId, sibSet]) => {
+  const ruleNextSiblingsMapping = Array.from(analysis.nextSiblings.entries()).map(([uId, sibSet]) => {
     const sortedSibIds = Array.from(sibSet);
     return `\t${uId}: {${sortedSibIds.join(', ')}}`;
-  }).join(",\n") + (nextSiblingsMap.size > 0 ? "," : "");
+  }).join(",\n") + (analysis.nextSiblings.size > 0 ? "," : "");
 
-  const ruleIsLoopList = Array.from(loopRulesSet).map(uId => `\t${uId}: {}`).join(",\n") + (loopRulesSet.size > 0 ? "," : "");
+  const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `\t${uId}: {}`).join(",\n") + (analysis.loopRules.size > 0 ? "," : "");
 
-  const ruleIdMapping = ruleIdMappingEntries.join(",\n") + (ruleIdMappingEntries.length > 0 ? "," : "");
-  const ruleExpectationsMapping = ruleExpectationEntries.join(",\n") + (ruleExpectationEntries.length > 0 ? "," : "");
+  const ruleIdMapping = analysis.ruleIdMapping.map(m => `\t${m.uniqueId}: ${m.ruleId}`).join(",\n")
+    + (analysis.ruleIdMapping.length > 0 ? "," : "");
+  const ruleExpectationsMapping = analysis.expectations.map(e => {
+    const templates = e.descriptions.map(d =>
+      `{RuleId: ${e.rule.id}, Description: "${escapeString(d)}", ElementName: "${escapeString(e.elementName)}"}`
+    );
+    return `\t${e.uniqueId}: {${templates.join(", ")}}`;
+  }).join(",\n") + (analysis.expectations.length > 0 ? "," : "");
 
   function getNodeTypeExpr(varName: string)
   {
@@ -1273,101 +1234,28 @@ export function generateParserAndNodeGoCode(rootElement: SyntaxElement, packageN
 }`;
   }
 
-  const patternToDfaMethodName = new Map<string, string>();
-  const patternToDfaId = new Map<string, number>();
-  let dfaCount = 0;
-  function getDfaId(p: RegExp): number {
-    const key = `${p.source}///${p.flags}`;
-    if (!patternToDfaId.has(key)) {
-      patternToDfaId.set(key, dfaCount++);
-    }
-    return patternToDfaId.get(key)!;
-  }
-  // Pre-scan all RegExps to group by pattern key and assign beautiful shared names
-  const patternToRuleIds = new Map<string, { regex: RegExp; types: Set<'Rule' | 'Spec'>; ruleIds: Set<number>; overrideName?: string }>();
-  function registerPattern(p: RegExp, ruleId: number, type: 'Rule' | 'Spec') {
-    const key = `${p.source}///${p.flags}`;
-    let match = patternToRuleIds.get(key);
-    if (!match) {
-      match = { regex: p, types: new Set(), ruleIds: new Set() };
-      patternToRuleIds.set(key, match);
-    }
-    match.types.add(type);
-    match.ruleIds.add(ruleId);
-    
-    let overrideName: string | undefined;
-    if (p instanceof NamedRegExp) {
-      overrideName = p.overrideName;
-    } else if (p && (p as any).overrideName) {
-      overrideName = (p as any).overrideName;
-    }
-    if (overrideName && !match.overrideName) {
-      match.overrideName = overrideName;
-    }
-  }
+  // DFA pattern registry (shared across targets).
+  const dfaRegistry = new DfaRegistry();
+  const getDfaId = (p: RegExp): number => dfaRegistry.getDfaId(p);
 
-  function scanPattern(pattern: any, ruleId: number, type: 'Rule' | 'Spec') {
-    if (!pattern) return;
-    if (pattern instanceof RegExp) {
-      if (!isSimpleCaseInsensitiveRegex(pattern)) {
-        registerPattern(pattern, ruleId, type);
-      }
-    } else if (typeof pattern === 'object') {
-      if ('__isTokenMarker' in pattern) {
-        scanPattern(pattern.pattern, ruleId, type);
-      } else if ('literal' in pattern && 'pattern' in pattern) {
-        // The LiteralMatch path always goes through the DFA matcher, so a
-        // simple case-insensitive pattern still needs a generated DFA method -
-        // even though simple patterns are inlined elsewhere and skipped below.
-        if (pattern.pattern instanceof RegExp && isSimpleCaseInsensitiveRegex(pattern.pattern)) {
-          registerPattern(pattern.pattern, ruleId, type);
-        } else {
-          scanPattern(pattern.pattern, ruleId, type);
-        }
-      } else if (Array.isArray(pattern)) {
-        for (const p of pattern) {
-          scanPattern(p, ruleId, type);
-        }
-      } else if ('item' in pattern || 'separator' in pattern) {
-        scanPattern(pattern.item, ruleId, type);
-        scanPattern(pattern.separator, ruleId, type);
-      }
-    }
-  }
-
-  // Scan default trivia RegExp patterns
-  if (SyntaxElement.defaultLeadingTrivia instanceof RegExp) {
-    scanPattern(SyntaxElement.defaultLeadingTrivia, 0, 'Spec');
-  }
-  if (SyntaxElement.defaultTrailingTrivia instanceof RegExp) {
-    scanPattern(SyntaxElement.defaultTrailingTrivia, 0, 'Spec');
-  }
-
-  // Scan all elements and their rules to find regexes recursively
   for (const el of elements) {
     for (const rule of el.rules) {
-      const ruleId = rule.id;
       if (rule.tokenName) {
-        currentRuleTokenNames.push({ ruleId, tokenName: rule.tokenName });
-      }
-      if (rule.type === 'regex') {
-        scanPattern(rule.value, ruleId, 'Rule');
-      } else if (rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') {
-        scanPattern(rule.value.pattern, ruleId, 'Rule');
-      } else {
-        scanPattern(rule.value, ruleId, 'Spec');
+        currentRuleTokenNames.push({ ruleId: rule.id, tokenName: rule.tokenName });
       }
     }
   }
+  dfaRegistry.scanGrammar(elements);
+
   // Generate names and Go code for each unique pattern
-  for (const [key, match] of patternToRuleIds.entries()) {
+  for (const [key, match] of dfaRegistry.registeredPatterns.entries()) {
     let name: string;
     if (match.overrideName) {
       name = `MatchDFA_${sanitize(match.overrideName)}`;
     } else {
       name = `MatchDFA_${getRegexGeneratedId(match.regex)}`;
     }
-    patternToDfaMethodName.set(key, name);
+    dfaRegistry.setDfaMethodName(key, name);
     const fallbackRuleId = Array.from(match.ruleIds)[0] || 0;
     const primaryType = match.types.has('Rule') ? 'Rule' : 'Spec';
     const dfaMethod = generateDFAGoMethod(name, match.regex, fallbackRuleId, primaryType);
@@ -1378,9 +1266,7 @@ export function generateParserAndNodeGoCode(rootElement: SyntaxElement, packageN
     }
   }
   function getOrCreateDfaMethod(p: RegExp, type: 'Rule' | 'Spec', fallbackRuleId: number): string {
-    const key = `${p.source}///${p.flags}`;
-    const name = patternToDfaMethodName.get(key);
-    return name || `MatchDFA_${type}_${fallbackRuleId}`;
+    return dfaRegistry.getDfaMethodName(p) || `MatchDFA_${type}_${fallbackRuleId}`;
   }
 
   // ---- Keyword dispatch (mirrors SyntaxElement.keywordCandidates) ----------
@@ -1442,7 +1328,7 @@ export function generateParserAndNodeGoCode(rootElement: SyntaxElement, packageN
             lines.push(`\tif MatchLiteral(text, offset, "${escapeString(p.source)}", ${runeLength(p.source)}, true) {
 		return true
 	}`);
-          } else if (patternToDfaMethodName.has(`${p.source}///${p.flags}`)) {
+          } else if (dfaRegistry.hasDfaMethod(p)) {
             const fn = getOrCreateDfaMethod(p, 'Spec', 0);
             lines.push(`\tif _, ok := ${fn}(text, offset); ok {
 		return true

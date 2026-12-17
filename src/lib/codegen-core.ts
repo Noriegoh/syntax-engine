@@ -1,5 +1,6 @@
 import regexpTree from 'regexp-tree';
-import { SyntaxElement } from './syntax-element';
+import { SyntaxElement, RuleHelper, Rule, NamedRegExp } from './syntax-element';
+import { isSimpleCaseInsensitiveRegex } from './utils';
 
 /**
  * Normalizes a string to be a safe C# or TS identifier.
@@ -890,4 +891,189 @@ export function charRangeExpr(r: { start: number; end: number }): string | null 
   return r.start === end
     ? `c == ${formatChar(r.start)}`
     : `(c >= ${formatChar(r.start)} && c <= ${formatChar(end)})`;
+}
+// ===========================================================================
+// Shared grammar analysis (used by every codegen target)
+// ===========================================================================
+
+export type DfaPatternType = 'Rule' | 'Spec';
+
+export interface RegisteredDfaPattern {
+  regex: RegExp;
+  types: Set<DfaPatternType>;
+  ruleIds: Set<number>;
+  overrideName?: string;
+}
+
+/**
+ * Registry of regex patterns seen in a grammar, shared by all targets.
+ *
+ * `scanPattern` walks a pattern value and registers every regex that needs a
+ * generated DFA matcher (simple case-insensitive regexes are inlined by the
+ * normal matching paths, except inside LiteralMatch where the DFA matcher is
+ * always used). Each target then names the registered patterns and emits its
+ * own DFA code.
+ */
+export class DfaRegistry {
+  private readonly patternToDfaId = new Map<string, number>();
+  private readonly patternToRuleIds = new Map<string, RegisteredDfaPattern>();
+  private readonly patternToDfaMethodName = new Map<string, string>();
+  private dfaCount = 0;
+
+  static key(p: RegExp): string {
+    return `${p.source}///${p.flags}`;
+  }
+
+  getDfaId(p: RegExp): number {
+    const key = DfaRegistry.key(p);
+    if (!this.patternToDfaId.has(key)) {
+      this.patternToDfaId.set(key, this.dfaCount++);
+    }
+    return this.patternToDfaId.get(key)!;
+  }
+
+  registerPattern(p: RegExp, ruleId: number, type: DfaPatternType): void {
+    const key = DfaRegistry.key(p);
+    let match = this.patternToRuleIds.get(key);
+    if (!match) {
+      match = { regex: p, types: new Set(), ruleIds: new Set() };
+      this.patternToRuleIds.set(key, match);
+    }
+    match.types.add(type);
+    match.ruleIds.add(ruleId);
+
+    let overrideName: string | undefined;
+    if (p instanceof NamedRegExp) {
+      overrideName = p.overrideName;
+    } else if (p && (p as any).overrideName) {
+      overrideName = (p as any).overrideName;
+    }
+    if (overrideName && !match.overrideName) {
+      match.overrideName = overrideName;
+    }
+  }
+
+  scanPattern(pattern: any, ruleId: number, type: DfaPatternType): void {
+    if (!pattern) return;
+    if (pattern instanceof RegExp) {
+      if (!isSimpleCaseInsensitiveRegex(pattern)) {
+        this.registerPattern(pattern, ruleId, type);
+      }
+    } else if (typeof pattern === 'object') {
+      if ('__isTokenMarker' in pattern) {
+        this.scanPattern(pattern.pattern, ruleId, type);
+      } else if ('literal' in pattern && 'pattern' in pattern) {
+        // The LiteralMatch path always goes through the DFA matcher, so a
+        // simple case-insensitive pattern still needs a generated DFA method -
+        // even though simple patterns are inlined elsewhere and skipped above.
+        if (pattern.pattern instanceof RegExp && isSimpleCaseInsensitiveRegex(pattern.pattern)) {
+          this.registerPattern(pattern.pattern, ruleId, type);
+        } else {
+          this.scanPattern(pattern.pattern, ruleId, type);
+        }
+      } else if (Array.isArray(pattern)) {
+        for (const p of pattern) this.scanPattern(p, ruleId, type);
+      } else if ('item' in pattern || 'separator' in pattern) {
+        this.scanPattern(pattern.item, ruleId, type);
+        this.scanPattern(pattern.separator, ruleId, type);
+      }
+    }
+  }
+
+  /** Scans the default trivia patterns and every rule of every element. */
+  scanGrammar(elements: SyntaxElement[]): void {
+    if (SyntaxElement.defaultLeadingTrivia instanceof RegExp) this.scanPattern(SyntaxElement.defaultLeadingTrivia, 0, 'Spec');
+    if (SyntaxElement.defaultTrailingTrivia instanceof RegExp) this.scanPattern(SyntaxElement.defaultTrailingTrivia, 0, 'Spec');
+    for (const el of elements) {
+      for (const rule of el.rules) {
+        const ruleId = rule.id;
+        if (rule.type === 'regex') {
+          this.scanPattern(rule.value, ruleId, 'Rule');
+        } else if (rule.type === 'literalMatch' || rule.type === 'caseInsensitiveLiteralMatch') {
+          this.scanPattern(rule.value.pattern, ruleId, 'Rule');
+        } else {
+          this.scanPattern(rule.value, ruleId, 'Spec');
+        }
+      }
+    }
+  }
+
+  get registeredPatterns(): Map<string, RegisteredDfaPattern> {
+    return this.patternToRuleIds;
+  }
+
+  setDfaMethodName(key: string, name: string): void {
+    this.patternToDfaMethodName.set(key, name);
+  }
+
+  getDfaMethodName(p: RegExp): string | undefined {
+    return this.patternToDfaMethodName.get(DfaRegistry.key(p));
+  }
+
+  hasDfaMethod(p: RegExp): boolean {
+    return this.patternToDfaMethodName.has(DfaRegistry.key(p));
+  }
+}
+
+export interface GrammarExpectation {
+  uniqueId: number;
+  rule: Rule;
+  elementName: string;
+  descriptions: string[];
+}
+
+/**
+ * Whole-grammar analysis shared by every target: assigns rule uniqueIds, then
+ * derives the flat rule list, next-sibling sets, loop rules, uniqueId -> ruleId
+ * mapping and the expected-rule descriptions (mirroring recordRulesExpectations
+ * in the TS engine). Targets only format these into their own syntax.
+ */
+export class GrammarAnalysis {
+  public readonly rules: Rule[];
+  public readonly nextSiblings = new Map<number, Set<number>>();
+  public readonly loopRules = new Set<number>();
+  public readonly ruleIdMapping: { uniqueId: number; ruleId: number }[] = [];
+  public readonly expectations: GrammarExpectation[] = [];
+
+  constructor(elements: SyntaxElement[]) {
+    let uniqueIdCounter = 1;
+    for (const el of elements) {
+      for (const rule of el.rules) {
+        rule.uniqueId = uniqueIdCounter++;
+      }
+    }
+
+    this.rules = elements.flatMap(el => el.rules);
+
+    for (const el of elements) {
+      el.rules.forEach((rule, idx) => {
+        const uId = rule.uniqueId ?? rule.id;
+        this.ruleIdMapping.push({ uniqueId: uId, ruleId: rule.id });
+
+        // 1. Next siblings
+        const sibs = (rule.nextSiblingRules && rule.nextSiblingRules.length > 0) ? rule.nextSiblingRules : el.rules.slice(idx + 1);
+        const sibIds = sibs.filter(r => r && !RuleHelper.isTrivia(r)).map(r => r.uniqueId ?? r.id);
+        if (sibIds.length > 0) {
+          if (!this.nextSiblings.has(uId)) this.nextSiblings.set(uId, new Set());
+          const sibSet = this.nextSiblings.get(uId)!;
+          for (const id of sibIds) sibSet.add(id);
+        }
+
+        // 2. Loop rules
+        if (RuleHelper.isLoop(rule)) this.loopRules.add(uId);
+
+        // 3. Expected rule descriptions
+        const descriptions: string[] = [];
+        if (rule.type === 'choice' && Array.isArray(rule.value)) {
+          for (const pat of rule.value) descriptions.push(SyntaxElement.getPatternDescription(pat));
+        } else if (rule.type === 'separatedBy' && rule.value) {
+          if (rule.value.item) descriptions.push(SyntaxElement.getPatternDescription(rule.value.item));
+          if (rule.value.separator) descriptions.push(SyntaxElement.getPatternDescription(rule.value.separator));
+        } else if (rule.value !== undefined && rule.value !== null) {
+          descriptions.push(SyntaxElement.getPatternDescription(rule.value));
+        }
+        this.expectations.push({ uniqueId: uId, rule, elementName: el.name, descriptions });
+      });
+    }
+  }
 }
