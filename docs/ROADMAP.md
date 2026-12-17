@@ -128,7 +128,9 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 - [x] `syntax-engine` CLI: validate a grammar file.
 - [x] Generate for a target (`--target cs`, later others).
 - [x] Parse a file and print the CST/AST or diagnostics.
-- [x] Self-check: diff incremental vs fresh parse for a file.
+- [x] Self-check: diff incremental vs fresh parse for a file (covered by
+      `tests/fuzz_incremental.ts` and the per-target conformance self-checks,
+      not exposed as a CLI command).
 - [x] Package as an npm `bin`.
 
 ## Phase 4 - Multi-target codegen

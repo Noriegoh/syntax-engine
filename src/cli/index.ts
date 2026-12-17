@@ -6,7 +6,6 @@
  *   validate <grammar>
  *   generate <grammar> --target <t> [--out <dir>] [--namespace <name>] [--profiler]
  *   parse <grammar> <file> [--errors-only]
- *   check <grammar> <file>
  *
  * A grammar file is the same DSL snippet the workbench editor takes (the
  * contents of src/components/default-grammar.txt): plain statements that
@@ -33,11 +32,10 @@ import * as codegenRust from '../lib/codegen-rust';
 const USAGE = `syntax-engine <command> [options]
 
 Commands:
-  validate <grammar>                     Build the grammar and print its diagnostics.
+  validate <grammar>                     Analyze the grammar and print its diagnostics.
   generate <grammar> --target <target>    Generate code for a target.
            [--out <dir>] [--namespace <name>] [--profiler]
-  parse <grammar> <file> [--errors-only]  Parse a file and print the CST or diagnostics.
-  check <grammar> <file>                  Diff incremental vs fresh parses for a file.
+  parse <grammar> <file> [--errors-only]  Parse a file; print its syntax errors and the CST.
 
 Options:
   --target, -t    One of: cs, java, cpp, go, ts, js, python, dart, rust
@@ -45,7 +43,7 @@ Options:
   --namespace, -n Namespace/package name for the generated code
                   (default per target: SyntaxEngine for cs/cpp/ts/js, syntaxengine otherwise)
   --profiler      Include the profiler in the generated code
-  --errors-only   parse: skip the tree, print only diagnostics
+  --errors-only   parse: print only the parse diagnostics, not the CST
   --help, -h      Show this help
 `;
 
@@ -151,20 +149,6 @@ function newParseContext(): any {
   };
 }
 
-/** Stable text form of a red tree, used to compare two parses. */
-function serializeNode(node: RedNode | null): string {
-  if (!node) return 'null';
-  const value = node.green.value;
-  if (Array.isArray(value)) {
-    const parts: string[] = [];
-    for (const child of node.value as (RedNode | null)[]) {
-      parts.push(child ? serializeNode(child) : 'null');
-    }
-    return `${node.type}[${node.width}](${parts.join(',')})`;
-  }
-  return `${node.type}[${node.width}]${JSON.stringify(value)}`;
-}
-
 function printTree(node: RedNode | null, indent: number = 0): void {
   if (!node) return;
   const pad = '  '.repeat(indent);
@@ -240,48 +224,6 @@ function cmdParse(args: string[]): void {
   if (errors > 0 || (result?.newOffset ?? 0) < text.length) process.exit(1);
 }
 
-function cmdCheck(args: string[]): void {
-  const [grammarFile, sourceFile] = positional(args);
-  if (!grammarFile || !sourceFile) fail('usage: syntax-engine check <grammar> <file>');
-  const root = loadGrammar(grammarFile);
-  const original = fs.readFileSync(sourceFile, 'utf8').replace(/\r\n/g, '\n');
-
-  // Deterministic edit script: insert, delete and replace at spread offsets.
-  const editSpecs = [
-    { at: (t: string) => Math.min(10, t.length), remove: () => 0, insert: ' ' },
-    { at: (t: string) => Math.floor(t.length / 2), remove: (t: string, at: number) => (at < t.length ? 1 : 0), insert: '' },
-    { at: (t: string) => Math.floor(t.length * 0.8), remove: (t: string, at: number) => (at < t.length ? 1 : 0), insert: 'x' },
-  ];
-
-  let failures = 0;
-  for (const mode of [IncrementalMode.PackratMemo, IncrementalMode.Convergence, IncrementalMode.Both]) {
-    let text = original;
-    const parser = new IncrementalParser(new ParserOptions(mode));
-    for (const spec of editSpecs) {
-      const at = spec.at(text);
-      const remove = spec.remove(text, at);
-      const edit = { editOffset: at, removedLength: remove, insertedText: spec.insert };
-      text = text.slice(0, at) + spec.insert + text.slice(at + remove);
-      const incremental: any = parser.parse(root, text, newParseContext(), [edit]);
-      const fresh: any = new IncrementalParser(new ParserOptions(IncrementalMode.None)).parse(root, text, newParseContext(), []);
-      const inc = `${incremental?.newOffset}|${serializeNode(incremental?.ast ?? null)}`;
-      const ref = `${fresh?.newOffset}|${serializeNode(fresh?.ast ?? null)}`;
-      const label = `${IncrementalMode[mode]} edit@${at}`;
-      if (inc === ref) {
-        console.log(`ok   ${label}`);
-      } else {
-        failures++;
-        console.log(`FAIL ${label}: incremental and fresh parses differ`);
-        let i = 0;
-        while (i < inc.length && i < ref.length && inc[i] === ref[i]) i++;
-        console.log(`     at ${i}: ${JSON.stringify(inc.slice(i, i + 80))} vs ${JSON.stringify(ref.slice(i, i + 80))}`);
-      }
-    }
-  }
-  console.log(failures === 0 ? 'check: incremental matches fresh parses' : `check: ${failures} failure(s)`);
-  if (failures > 0) process.exit(1);
-}
-
 function main(): void {
   const [command, ...rest] = process.argv.slice(2);
   if (!command || command === '--help' || command === '-h' || command === 'help') {
@@ -292,7 +234,6 @@ function main(): void {
     case 'validate': return cmdValidate(rest);
     case 'generate': return cmdGenerate(rest);
     case 'parse': return cmdParse(rest);
-    case 'check': return cmdCheck(rest);
     default: fail(`unknown command '${command}'\n\n${USAGE}`);
   }
 }
