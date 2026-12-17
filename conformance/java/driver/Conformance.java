@@ -3,7 +3,7 @@ package syntaxengine;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.List;
-import syntaxengine.SyntaxEngineCore.*;
+import syntaxengine.core.SyntaxEngineCore.*;
 
 /** Java conformance driver (hand-written, not generated).
  *  --dump &lt;file&gt; prints the normalized parse like the C# harness. */

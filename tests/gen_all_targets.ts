@@ -9,6 +9,7 @@
  * Usage: npx tsx tests/gen_all_targets.ts [--compile]
  */
 import fs from 'fs';
+import path from 'path';
 import { execSync } from 'child_process';
 import { createHash } from 'crypto';
 import {
@@ -35,6 +36,27 @@ function nodeVariant(emitter: string, template: string): string {
 
 function hash(content: string): string {
   return createHash('md5').update(content).digest('hex').toUpperCase().slice(0, 12);
+}
+
+/** Writes generated files under base, creating each file's subdirectories. */
+function writeGeneratedFiles(base: string, files: { name: string; content: string }[]): void {
+  fs.rmSync(base, { recursive: true, force: true });
+  for (const f of files) {
+    const full = `${base}/${f.name}`;
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, f.content);
+  }
+}
+
+/** All files with the given extension under dir, recursively. */
+function collectFiles(dir: string, ext: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) out.push(...collectFiles(full, ext));
+    else if (entry.name.endsWith(ext)) out.push(full);
+  }
+  return out;
 }
 
 const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');
@@ -64,9 +86,7 @@ async function main() {
     variants.push(javaNode);
     const java = await import(`../src/lib/${javaNode.split('/').pop()!.replace('.ts', '')}.js`);
     const javaFiles = java.generateModularJava(buildRoot(), { package: 'syntaxengine', includeProfiler: true });
-    fs.rmSync('conformance/java/src', { recursive: true, force: true });
-    fs.mkdirSync('conformance/java/src/syntaxengine', { recursive: true });
-    for (const f of javaFiles) fs.writeFileSync('conformance/java/src/syntaxengine/' + f.name, f.content);
+    writeGeneratedFiles('conformance/java/src', javaFiles);
     const javaHash = createHash('md5').update(javaFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Java  ${javaHash} (${javaFiles.length} files)`);
 
@@ -86,9 +106,7 @@ async function main() {
     variants.push(goNode);
     const go = await import(`../src/lib/${goNode.split('/').pop()!.replace('.ts', '')}.js`);
     const goFiles = go.generateModularGo(buildRoot(), { package: 'syntaxengine' });
-    fs.rmSync('conformance/go/src', { recursive: true, force: true });
-    fs.mkdirSync('conformance/go/src', { recursive: true });
-    for (const f of goFiles) fs.writeFileSync('conformance/go/src/' + f.name, f.content);
+    writeGeneratedFiles('conformance/go/src', goFiles);
     const goHash = createHash('md5').update(goFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Go    ${goHash} (${goFiles.length} files)`);
 
@@ -158,7 +176,7 @@ async function main() {
   if (compile) {
     if (!jdk) throw new Error('JDK_HOME is required for --compile');
     console.log('\nCompiling...');
-    const javaSources = fs.readdirSync('conformance/java/src/syntaxengine').filter(f => f.endsWith('.java')).map(f => 'conformance/java/src/syntaxengine/' + f);
+    const javaSources = collectFiles('conformance/java/src', '.java');
     execSync(`"${jdk}\\bin\\javac.exe" -d conformance/java/out ${javaSources.join(' ')} conformance/java/driver/Conformance.java 2>&1`, { shell: 'cmd.exe' });
     console.log('javac ok');
     execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\conformance\\cpp && cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\\cpp_check.exe"`, { stdio: 'inherit' });

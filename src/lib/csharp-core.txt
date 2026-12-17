@@ -2,7 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
-namespace __NAMESPACE_NAME__
+
+namespace SyntaxEngine.Core
 {
     public interface ITextDocument
     {

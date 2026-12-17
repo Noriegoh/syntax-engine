@@ -1,4 +1,5 @@
 import fs from 'fs';
+import path from 'path';
 import { execSync } from 'child_process';
 
 const jdk = process.argv[2];
@@ -22,9 +23,10 @@ root.autoInjectLoopBoundaries();
 // Profiler on so the Java output matches the committed baseline harness behavior.
 const files = generateModularJava(root, { package: 'syntaxengine', includeProfiler: true });
 fs.rmSync('conformance/java/src', { recursive: true, force: true });
-fs.mkdirSync('conformance/java/src/syntaxengine', { recursive: true });
 for (const f of files) {
-  fs.writeFileSync('conformance/java/src/syntaxengine/' + f.name, f.content);
+  const full = 'conformance/java/src/' + f.name;
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, f.content);
 }
 console.log('generated', files.length, 'files');
 `;

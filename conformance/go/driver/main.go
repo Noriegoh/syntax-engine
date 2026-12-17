@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	syntaxengine "syntaxengine"
+	. "syntaxengine/core"
 )
 
 func escape(s string) string {
@@ -37,7 +38,7 @@ func escape(s string) string {
 	return b.String()
 }
 
-func dumpNode(n *syntaxengine.GreenNode, b *strings.Builder) {
+func dumpNode(n *GreenNode, b *strings.Builder) {
 	if n == nil {
 		b.WriteString("null")
 		return
@@ -45,7 +46,7 @@ func dumpNode(n *syntaxengine.GreenNode, b *strings.Builder) {
 	fmt.Fprintf(b, "{\"t\":\"%s\",\"w\":%d,\"v\":", escape(fmt.Sprint(n.TypeObject())), n.Width)
 	if s, ok := n.Value.(string); ok {
 		// Error node text is normalized away: TS and C# messages differ.
-		if n.Structure == syntaxengine.NodeStructureErrorNode {
+		if n.Structure == NodeStructureErrorNode {
 			b.WriteString("null")
 		} else {
 			b.WriteString("\"" + escape(s) + "\"")
@@ -54,7 +55,7 @@ func dumpNode(n *syntaxengine.GreenNode, b *strings.Builder) {
 		b.WriteString("null")
 	}
 	b.WriteString(",\"c\":[")
-	if children, ok := n.Value.([]*syntaxengine.GreenNode); ok {
+	if children, ok := n.Value.([]*GreenNode); ok {
 		first := true
 		for _, c := range children {
 			if c == nil {
@@ -84,7 +85,7 @@ func main() {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 
 	parser := &syntaxengine.ShaderBodyParser{}
-	res := parser.Parse(syntaxengine.NewStringTextDocument(text), 0, syntaxengine.NewSpatialCSTIndex(), syntaxengine.NewParserContext())
+	res := parser.Parse(NewStringTextDocument(text), 0, NewSpatialCSTIndex(), NewParserContext())
 
 	var b strings.Builder
 	newOffset := -1

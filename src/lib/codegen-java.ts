@@ -712,7 +712,7 @@ export function generateStronglyTypedNodeClasses(rootElement: SyntaxElement, pac
 
 import java.util.*;
 import java.util.stream.*;
-import ${packageName}.SyntaxEngineCore.*;
+import syntaxengine.core.SyntaxEngineCore.*;
 
 ${enumsCode}${visibleElements.map(el => {
     const elName = sanitize(el.name);
@@ -973,7 +973,7 @@ export function generateModularJava(
   // 1. Core classes file
   files.push({
     name: "SyntaxEngineCore.java",
-    content: generateCoreJavaCode(pkg, includeProfiler)
+    content: generateCoreJavaCode(includeProfiler)
   });
   // 2. Parser specific file, split into one file per public top-level type
   const parserCode = generateParserAndNodeJavaCode(rootElement, pkg, includeProfiler);
@@ -985,8 +985,10 @@ export function generateModularJava(
 }
 /**
  * Generates core classes independently definitions for modular use.
+ * The core always lives in the syntaxengine.core package so one core
+ * library can be shared by parsers generated from different grammars.
  */
-export function generateCoreJavaCode(packageName: string = "syntaxengine", includeProfiler: boolean = false): string {
+export function generateCoreJavaCode(includeProfiler: boolean = false): string {
   let template = javaCoreTemplate;
   if (!includeProfiler) {
     template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
@@ -994,7 +996,7 @@ export function generateCoreJavaCode(packageName: string = "syntaxengine", inclu
     // The markers are generation-only; never emit them.
     template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
   }
-  return template.replace(/__PACKAGE_NAME__/g, packageName);
+  return template;
 }
 
 /**
@@ -2165,7 +2167,7 @@ import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.function.*;
 import java.util.regex.*;
-import ${packageName}.SyntaxEngineCore.*;
+import syntaxengine.core.SyntaxEngineCore.*;
 
     public enum NodeType
     {

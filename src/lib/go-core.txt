@@ -1,9 +1,11 @@
-// Package __PACKAGE_NAME__ is the Go port of the hand-written C# parser runtime
+// Package core is the Go port of the hand-written C# parser runtime
 // template (csharp-core.txt). The port keeps the C# types, members, order,
 // comments and control flow; this header lists the mechanical mappings.
 //
 // Porting conventions:
-//   - namespace __NAMESPACE_NAME__ becomes package __PACKAGE_NAME__.
+//   - The core always lives in its own package, core, so one core can be
+//     shared by parsers generated from different grammars (the import path is
+//     chosen by the consumer; the generated parser dot-imports it).
 //   - Every class becomes a struct built by a New* constructor; C# class
 //     references become Go pointers. Abstract bases become embeddable structs.
 //   - C# relies on virtual dispatch through a base reference in GreenNode
@@ -34,7 +36,7 @@
 //     compiler hints only).
 //   - Go methods cannot have type parameters, so RedNode.FindChild<T> and
 //     FindChildren<T> become package-level generic functions.
-package __PACKAGE_NAME__
+package core
 
 import (
 	"errors"
@@ -1044,6 +1046,13 @@ func (n *GreenNode) CreateWith(structure NodeStructure, value any, width int) *G
 // CreateRedNode is the C# abstract RedNode CreateRedNode(...).
 func (n *GreenNode) CreateRedNode(parent *RedNode, offset int) *RedNode {
 	return n.createRedNode(parent, offset)
+}
+
+// SetCreateHooks wires the CreateWith/CreateRedNode dispatch slots. The
+// generated parser lives in another package and cannot assign them directly.
+func (n *GreenNode) SetCreateHooks(createWith func(structure NodeStructure, value any, width int) *GreenNode, createRedNode func(parent *RedNode, offset int) *RedNode) {
+	n.createWith = createWith
+	n.createRedNode = createRedNode
 }
 
 func (n *GreenNode) ReplaceChild(oldChild *GreenNode, newChild *GreenNode) *GreenNode {

@@ -810,7 +810,7 @@ export class CSharpCodeGenerator extends BaseCodeGenerator {
   }
 
   public generate(): string {
-    const coreCode = generateCoreCSharpCode("SyntaxEngine.Core", this.includeProfiler);
+    const coreCode = generateCoreCSharpCode(this.includeProfiler);
     const parserCode = generateParserAndNodeCSharpCode(this.rootElement, this.namespaceName, this.includeProfiler);
     const astCode = generateStronglyTypedNodeClasses(this.rootElement, this.namespaceName);
 
@@ -881,7 +881,7 @@ export function generateModularCSharp(
   // 1. Core classes file
   files.push({
     name: "SyntaxEngine.Core.cs",
-    content: generateCoreCSharpCode("SyntaxEngine.Core", includeProfiler)
+    content: generateCoreCSharpCode(includeProfiler)
   });
   // 2. Parser specific file combined with strongly-typed AST nodes
   const parserCode = generateParserAndNodeCSharpCode(rootElement, ns, includeProfiler);
@@ -910,10 +910,12 @@ ${suffix}`;
 }
 /**
  * Generates core classes independently definitions for modular use.
+ * The core always lives in the SyntaxEngine.Core namespace so one core
+ * library can be shared by parsers generated from different grammars.
  * The profiler members are omitted unless includeProfiler is set: they are a
  * debugging aid with a per-element-parse cost in the hot path.
  */
-export function generateCoreCSharpCode(namespaceName: string = "SyntaxEngine.Core", includeProfiler: boolean = false): string {
+export function generateCoreCSharpCode(includeProfiler: boolean = false): string {
   let template = csharpCoreTemplate;
   if (!includeProfiler) {
     template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
@@ -921,7 +923,7 @@ export function generateCoreCSharpCode(namespaceName: string = "SyntaxEngine.Cor
     // The markers are generation-only; never emit them.
     template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
   }
-  return template.replace('__NAMESPACE_NAME__', namespaceName);
+  return template;
 }
 /**
  * Generates the specific Parser and and supporting AST Node structure.

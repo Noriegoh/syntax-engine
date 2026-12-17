@@ -1076,10 +1076,11 @@ function detectGoImports(code: string): string[] {
   return result;
 }
 
-function goImportBlock(imports: string[]): string {
+function goImportBlock(imports: string[], dotImports: string[] = []): string {
   const unique = Array.from(new Set(imports)).sort();
-  if (unique.length === 0) return '';
-  return `import (\n${unique.map(i => `\t"${i}"`).join('\n')}\n)\n\n`;
+  if (unique.length === 0 && dotImports.length === 0) return '';
+  const lines = [...unique.map(i => `\t"${i}"`), ...Array.from(new Set(dotImports)).sort().map(i => `\t. "${i}"`)];
+  return `import (\n${lines.join('\n')}\n)\n\n`;
 }
 
 /**
@@ -1090,17 +1091,20 @@ export function generateModularGo(
   rootElement: SyntaxElement,
   options: {
     package?: string;
+    /** Import path of the shared core package (default: `<package>/core`). */
+    coreImportPath?: string;
     includeProfiler?: boolean;
   } = {}
 ): GeneratedFile[] {
   const pkg = options.package || "syntaxengine";
+  const coreImportPath = options.coreImportPath || `${pkg}/core`;
   const includeProfiler = options.includeProfiler ?? false;
   const rootName = sanitize(rootElement.name);
   const files: GeneratedFile[] = [];
-  // 1. Core classes file
+  // 1. Core classes file: its own package so it can be shared across parsers.
   files.push({
-    name: "syntaxengine_core.go",
-    content: generateCoreGoCode(pkg, includeProfiler)
+    name: "core/syntaxengine_core.go",
+    content: generateCoreGoCode(includeProfiler)
   });
   // 2. Parser specific file combined with strongly-typed AST nodes
   const parserCode = generateParserAndNodeGoCode(rootElement, pkg, includeProfiler);
@@ -1118,9 +1122,11 @@ ${cleanNode.trim()}
 // #endregion
 `;
 
+  // Dot import: the parser body refers to core types unqualified, exactly as
+  // it did when core and parser shared one package.
   const combinedParserContent = `package ${pkg}
 
-${goImportBlock(detectGoImports(combinedBody))}${combinedBody}`;
+${goImportBlock(detectGoImports(combinedBody), [coreImportPath])}${combinedBody}`;
 
   files.push({
     name: `${rootName}_parser.go`,
@@ -1130,10 +1136,12 @@ ${goImportBlock(detectGoImports(combinedBody))}${combinedBody}`;
 }
 /**
  * Generates core classes independently definitions for modular use.
+ * The core always lives in package core so one core library can be shared by
+ * parsers generated from different grammars.
  * The profiler members are omitted unless includeProfiler is set: they are a
  * debugging aid with a per-element-parse cost in the hot path.
  */
-export function generateCoreGoCode(packageName: string = "syntaxengine", includeProfiler: boolean = false): string {
+export function generateCoreGoCode(includeProfiler: boolean = false): string {
   let template = goCoreTemplate;
   if (!includeProfiler) {
     template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
@@ -1141,9 +1149,7 @@ export function generateCoreGoCode(packageName: string = "syntaxengine", include
     // The markers are generation-only; never emit them.
     template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
   }
-  // __NAMESPACE_NAME__ only survives in the template's header comment; the
-  // Go package clause is __PACKAGE_NAME__.
-  return template.replace(/__PACKAGE_NAME__/g, packageName).replace(/__NAMESPACE_NAME__/g, packageName);
+  return template;
 }
 
 export class GoCodeGenerator extends BaseCodeGenerator {
@@ -1157,9 +1163,14 @@ export class GoCodeGenerator extends BaseCodeGenerator {
   }
 
   public generate(): string {
-    const coreCode = generateCoreGoCode(this.packageName, this.includeProfiler);
+    const coreCode = generateCoreGoCode(this.includeProfiler);
     const parserCode = generateParserAndNodeGoCode(this.rootElement, this.packageName, this.includeProfiler);
     const astCode = generateStronglyTypedNodeClasses(this.rootElement, this.packageName);
+
+    // Single-file variant: the core loses its package clause and joins the
+    // parser's package (this output is monolithic, not shareable). Its import
+    // block is kept because it covers the parser body too.
+    const coreBody = coreCode.replace(/^package core[ \t]*\r?\n/m, '');
 
     // Strip the package clause and imports from parserCode and astCode: the
     // core template already carries them at the top of the single file.
@@ -1169,7 +1180,8 @@ export class GoCodeGenerator extends BaseCodeGenerator {
 
     // Go has one package file header, so the generated sections are appended
     // after the core declarations instead of being wrapped in a namespace.
-    return `${coreCode}
+    return `package ${this.packageName}
+${coreBody}
 
 // #region Specific Grammar Parser and Red Nodes
 ${cleanParser}
@@ -2375,12 +2387,13 @@ ${attempts}
 
 func newSyntaxGreenNodeUncached(nodeType NodeType, structure NodeStructure, value any, ruleId int, width int) *SyntaxGreenNode {
 	n := &SyntaxGreenNode{GreenNodeGeneric: *NewGreenNodeGeneric(value, ruleId, width, nodeType, structure)}
-	n.createWith = func(structure NodeStructure, value any, width int) *GreenNode {
-		return NewSyntaxGreenNode(nodeType, structure, value, ruleId, width)
-	}
-	n.createRedNode = func(parent *RedNode, offset int) *RedNode {
-		return CreateRedNodeForNodeType(nodeType, &n.GreenNode, parent, offset)
-	}
+	n.SetCreateHooks(
+		func(structure NodeStructure, value any, width int) *GreenNode {
+			return NewSyntaxGreenNode(nodeType, structure, value, ruleId, width)
+		},
+		func(parent *RedNode, offset int) *RedNode {
+			return CreateRedNodeForNodeType(nodeType, &n.GreenNode, parent, offset)
+		})
 	return n
 }`;
 

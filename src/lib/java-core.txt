@@ -1,4 +1,4 @@
-package __PACKAGE_NAME__;
+package syntaxengine.core;
 
 import java.lang.reflect.Field;
 import java.util.AbstractMap;
