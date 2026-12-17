@@ -135,6 +135,22 @@ async function main() {
     for (const f of rustFiles) fs.writeFileSync('conformance/rust/src/generated/' + f.name, f.content);
     const rustHash = createHash('md5').update(rustFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Rust  ${rustHash} (${rustFiles.length} files)`);
+
+    // JavaScript: the TypeScript output transpiled. codegen-js.ts imports the
+    // TS emitter, so its node variant must point at the TS node variant.
+    const jsOut = 'src/lib/codegen-js-node.ts';
+    fs.writeFileSync(jsOut, fs.readFileSync('src/lib/codegen-js.ts', 'utf8').replace("from './codegen-ts'", "from './codegen-ts-node'"));
+    variants.push(jsOut);
+    const js = await import(`../src/lib/${jsOut.split('/').pop()!.replace('.ts', '')}.js`);
+    const jsFiles = js.generateModularJS(buildRoot(), { namespace: 'SyntaxEngine' });
+    fs.rmSync('conformance/js/generated', { recursive: true, force: true });
+    fs.mkdirSync('conformance/js/generated', { recursive: true });
+    for (const f of jsFiles) fs.writeFileSync('conformance/js/generated/' + f.name, f.content);
+    // The driver is single-sourced from the TS driver and transpiled too.
+    fs.mkdirSync('conformance/js/driver', { recursive: true });
+    fs.writeFileSync('conformance/js/driver/main.js', js.transpileTSFile('main.ts', fs.readFileSync('conformance/ts/driver/main.ts', 'utf8')));
+    const jsHash = createHash('md5').update(jsFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
+    console.log(`JS    ${jsHash} (${jsFiles.length} files)`);
   } finally {
     for (const v of variants) if (fs.existsSync(v)) fs.unlinkSync(v);
   }
@@ -170,6 +186,11 @@ async function main() {
     console.log('dart analyze ok');
     execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\conformance\\rust && cargo build 2>&1"`, { stdio: 'inherit' });
     console.log('cargo ok');
+    for (const f of fs.readdirSync('conformance/js/generated')) {
+      execSync(`node --check conformance/js/generated/${f}`, { stdio: 'inherit' });
+    }
+    execSync('node --check conformance/js/driver/main.js', { stdio: 'inherit' });
+    console.log('node --check ok');
 
     // Cross-target dump comparison: every target must produce the same tree,
     // offsets and recovered offsets as the C# engine (the TS-verified reference).
@@ -187,6 +208,7 @@ async function main() {
         ['Python', execSync(`python conformance/python/driver/main.py --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
         ['Dart', execSync(`"${dartSdk}\\bin\\dart.exe" run conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
         ['Rust', execSync(`conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['JS', execSync(`node conformance/js/driver/main.js --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
       ];
       for (const [target, raw] of runners) {
         const other = JSON.parse(raw);

@@ -30,3 +30,5 @@ conformance/dart/generated/
 conformance/rust/src/generated/
 conformance/rust/target/
 conformance/rust/full_mode_smoke.rs
+conformance/js/generated/
+conformance/js/driver/main.js

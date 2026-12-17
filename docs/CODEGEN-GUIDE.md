@@ -22,10 +22,14 @@ generates every target and compares each `--dump` output against C#.
 | Python 3 | `python-core.txt` | `codegen-python.ts` | `conformance/python/` |
 | Dart | `dart-core.txt` | `codegen-dart.ts` | `conformance/dart/` |
 | Rust | `rust-core.txt` | `codegen-rust.ts` | `conformance/rust/` |
+| JavaScript | (transpiled from TS) | `codegen-js.ts` | `conformance/js/` |
 
-JavaScript is planned as a transpile of the TypeScript output (one emitter,
-not two): the TS emitter keeps output `isolatedModules`-safe so per-file
-transpilation is lossless.
+JavaScript is produced by transpiling the TypeScript output per module
+(`codegen-js.ts` uses the TypeScript compiler's `transpileModule`), so there is
+one emitter, not two. The TS emitter must stay `isolatedModules`-safe: ESM
+imports with explicit `.js` extensions, no const enums, namespaces or
+decorators. `codegen-js.ts` is tooling-only (it imports the TypeScript
+compiler); the workbench never imports it.
 
 
 ## File map
