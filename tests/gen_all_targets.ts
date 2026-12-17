@@ -102,10 +102,65 @@ async function main() {
     console.log('javac ok');
     execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\conformance\\cpp && cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\\cpp_check.exe"`, { stdio: 'inherit' });
     console.log('MSVC ok');
+    fs.mkdirSync('conformance/go/src/driver', { recursive: true });
+    fs.copyFileSync('conformance/go/driver/main.go', 'conformance/go/src/driver/main.go');
     fs.writeFileSync('conformance/go/src/go.mod', 'module syntaxengine\n\ngo 1.23\n');
-    execSync('go build ./...', { cwd: 'conformance/go/src', stdio: 'inherit' });
+    execSync('go build -o driver/conformance.exe ./driver', { cwd: 'conformance/go/src', stdio: 'inherit' });
     console.log('go build ok');
+
+    // Cross-target dump comparison: every target must produce the same tree,
+    // offsets and recovered offsets as the C# engine (the TS-verified reference).
+    console.log('\nComparing --dump output against C#...');
+    const inputs = fs.readdirSync('conformance/inputs').filter(f => f.endsWith('.txt')).sort();
+    let mismatches = 0;
+    for (const file of inputs) {
+      const input = `conformance/inputs/${file}`;
+      const cs = JSON.parse(execSync(`dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+      const runners: [string, string][] = [
+        ['Java', execSync(`"${jdk}\\bin\\java.exe" -cp conformance/java/out syntaxengine.Conformance --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['C++', execSync(`conformance\\cpp\\build\\cpp_check.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Go', execSync(`conformance\\go\\src\\driver\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+      ];
+      for (const [target, raw] of runners) {
+        const other = JSON.parse(raw);
+        const diff = compareDumps(cs, other);
+        if (diff) {
+          mismatches++;
+          console.log(`FAIL ${target} ${file}: ${diff}`);
+        } else {
+          console.log(`ok   ${target} ${file}`);
+        }
+      }
+    }
+    console.log(mismatches === 0 ? 'cross-target dumps: all match C#' : `cross-target dumps: ${mismatches} mismatch(es)`);
+    if (mismatches > 0) process.exitCode = 1;
   }
+}
+
+/**
+ * Same normalization as the C# harness: grammar element names are kept (the
+ * meaningful structural identity), internal node names collapse to 'node' or
+ * 'leaf', null child slots are dropped and error-node text is ignored.
+ */
+function compareDumps(a: any, b: any): string | null {
+  const norm = (n: any): any => {
+    if (!n) return null;
+    const isElem = /^[A-Z][a-zA-Z0-9]*$/.test(n.t) && n.t !== 'None' && n.t !== 'String';
+    return { t: isElem ? n.t.toLowerCase() : (n.c && n.c.length ? 'node' : 'leaf'), w: n.w, v: n.v, c: (n.c ?? []).map(norm) };
+  };
+  const walk = (x: any, y: any, path: string): string | null => {
+    if (x == null || y == null) return x === y ? null : `${path}: ${JSON.stringify(x)?.slice(0, 80)} vs ${JSON.stringify(y)?.slice(0, 80)}`;
+    if (x.t !== y.t || x.w !== y.w || x.v !== y.v) return `${path}: ${JSON.stringify(x).slice(0, 100)} vs ${JSON.stringify(y).slice(0, 100)}`;
+    if (x.c.length !== y.c.length) return `${path}: child count ${x.c.length} vs ${y.c.length}`;
+    for (let i = 0; i < x.c.length; i++) {
+      const d = walk(x.c[i], y.c[i], `${path}/${i}`);
+      if (d) return d;
+    }
+    return null;
+  };
+  if (a.newOffset !== b.newOffset) return `newOffset ${a.newOffset} vs ${b.newOffset}`;
+  if (JSON.stringify(a.recovered) !== JSON.stringify(b.recovered)) return `recovered ${JSON.stringify(a.recovered)} vs ${JSON.stringify(b.recovered)}`;
+  return walk(norm(a.tree), norm(b.tree), 'root');
 }
 
 main().catch(e => { console.error(e); process.exit(1); });

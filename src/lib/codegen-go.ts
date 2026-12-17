@@ -2480,6 +2480,19 @@ const (
 	${customNodeTypes.map(n => `NodeType${n}`).join('\n\t')}
 )
 
+// String returns the member name. Query patterns match nodes by name
+// (fmt.Sprint(TypeObject)), so the numeric enum must render as its name.
+func (t NodeType) String() string {
+	switch t {
+	case NodeTypeNone:
+		return "None"
+${customNodeTypes.map(n => `	case NodeType${n}:
+		return "${n}"`).join('\n')}
+	default:
+		return "Unknown"
+	}
+}
+
 type SyntaxRedNode struct {
 	*RedNode
 }
