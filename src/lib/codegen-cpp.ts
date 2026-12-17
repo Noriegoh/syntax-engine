@@ -1103,7 +1103,14 @@ export function generateParserAndNodeCppCode(rootElement: SyntaxElement, namespa
       if ('__isTokenMarker' in pattern) {
         scanPattern(pattern.pattern, ruleId, type);
       } else if ('literal' in pattern && 'pattern' in pattern) {
-        scanPattern(pattern.pattern, ruleId, type);
+        // The LiteralMatch path always goes through the DFA matcher, so a
+        // simple case-insensitive pattern still needs a generated DFA method -
+        // even though simple patterns are inlined elsewhere and skipped below.
+        if (pattern.pattern instanceof RegExp && isSimpleCaseInsensitiveRegex(pattern.pattern)) {
+          registerPattern(pattern.pattern, ruleId, type);
+        } else {
+          scanPattern(pattern.pattern, ruleId, type);
+        }
       } else if (Array.isArray(pattern)) {
         for (const p of pattern) {
           scanPattern(p, ruleId, type);
