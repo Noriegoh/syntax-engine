@@ -41,11 +41,11 @@ must be checked for the mirror of that change.
 1. **Green node identity is content, not rule id.** The cache key excludes
    `ruleId`, so never dispatch on it. Match by the element type name
    (`TypeObject` in C#). See `AGENTS.md`.
-2. **Element ids and rule ids are separate spaces.** `ParseRule(int)` serves
-   both the recovery scan (rule ids) and convergence/re-parse (element ids).
-   Element cases are offset by `RuleIdSpace.ElementCaseBase` (1,000,000);
-   rule cases are deduplicated separately. If ids ever approach the base,
-   split into two switches.
+2. **Element ids and rule ids share one space.** `ParseRule(int)` serves both
+   the recovery scan (rule ids) and convergence/re-parse (element ids), and
+   element parse functions memoize under the same id. `SyntaxElement` allocates
+   element ids through the `nextRuleId` registry, so the spaces can never
+   collide - never reintroduce a second counter or an offset base.
 3. **Error text is canonical.** `error_node` text comes only from the failed
    rule plus its static next siblings, never from accumulated exploration
    state, and never contains absolute offsets. The C# mirror is the generated
@@ -91,7 +91,7 @@ must be checked for the mirror of that change.
 | `Parse(parser, string)` crashed on first use | The string overload used a null `_lastText` | Initialize from the string document |
 | `[^"\\]` matched `"` | >30k-char fallback transition was emitted unguarded, accepting any char | Guard with the complement set; clamp to the BMP |
 | Every DFA accepted the empty string | NFA read `quantifier.value`; `regexp-tree` stores `{ kind: '+' }` | Map `kind` to `from`/`to`; concatenate required copies then optional stages |
-| Invalid-token input diverged from TS (`}` dispatched to `ParseUsePass`) | Element ids and rule ids are independent counters and collided in `ParseRule` | Offset element cases by `RuleIdSpace.ElementCaseBase` |
+| Invalid-token input diverged from TS (`}` dispatched to `ParseUsePass`) | Element ids and rule ids came from independent counters and collided in `ParseRule` and memo keys | Allocate element ids from the shared `nextRuleId` registry |
 | `Category` block lost the rest of the element after recovery | `panicked = true` skipped the remaining rules | Continue at the recovered offset (`panicked = false`) |
 | Parent width larger than its children after a speculative parse | Wrapper consumed lead/trail trivia but dropped their nodes | Fold trivia into the returned node, skipping zero-width |
 | C# error messages differed from TS | No shared expectation data; grammar-specific names missing | `RuleExpectations` table, real element names, description-based refinement, `got` token, aligned fallback wording |

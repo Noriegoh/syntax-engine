@@ -685,7 +685,8 @@ export class SyntaxElement {
     SyntaxElement.allInstances = [];
     SyntaxElement.defaultLeadingTrivia = undefined;
     SyntaxElement.defaultTrailingTrivia = undefined;
-    SyntaxElement.lastId = 0;
+    // Ids come from the shared nextRuleId registry, which is intentionally not
+    // reset: ids stay unique across grammar reloads (memo and dispatch keys).
     // Green nodes are hash-consed in a process-wide cache that survives a
     // reload, so caches keyed by green identity (e.g. query matches) also key
     // on this version to avoid serving results from the previous grammar.
@@ -701,8 +702,6 @@ export class SyntaxElement {
   public static ruleRegistry = new Map<number, Rule>();
   public static allInstances: SyntaxElement[] = [];
 
-  public static lastId = 0;
-  
   public readonly id: number;
   public readonly name: string;
   public readonly rules: Rule[] = [];
@@ -834,8 +833,11 @@ export class SyntaxElement {
   }
 
   constructor(name: string) {
-    this.id = ++SyntaxElement.lastId;
     this.name = name;
+    // Elements and rules share one id space (see nextRuleId): element ids are
+    // handed out by the same registry, so an element id can never equal a rule
+    // id. That is what lets ParseRule dispatch on a single integer.
+    this.id = nextRuleId(this);
     SyntaxElement.registry.set(name, this);
     SyntaxElement.allInstances.push(this);
     SyntaxElement.grammarVersion++;

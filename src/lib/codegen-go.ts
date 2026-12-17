@@ -2257,7 +2257,7 @@ ${ruleBlocks}
 
   const ruleCasesList = elements.map(el => {
     const elName = sanitize(el.name);
-    return `\tcase ElementCaseBase + ${el.id}: return p.Parse${elName}(text, offset, memo, ctx)`;
+    return `\tcase ${el.id}: return p.Parse${elName}(text, offset, memo, ctx)`;
   });
   const elementRuleIdsMapping = elements.map(el => `\tNodeType${sanitize(el.name)}: ${el.id}`).join(",\n") + (elements.length > 0 ? "," : "");
   const seenRuleCaseIds = new Set<number>();

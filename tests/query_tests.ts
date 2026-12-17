@@ -183,6 +183,17 @@ function main(): number {
     { attemptsAfterFirst, after: queryCacheStats.matchAttempts, hits: queryCacheStats.hits });
   check('cached results equal the first run', JSON.stringify(first) === JSON.stringify(second));
 
+  // ---- merging into a caller-provided list ----------------------------------
+  {
+    const into: QueryMatch[] = [];
+    const a = new CSTQuery('(Pair)').run(parsed.ast, into);
+    const afterFirst = into.length;
+    const b = new CSTQuery('(Item)').run(parsed.ast, into);
+    check('run(ast, into) appends to the caller list and returns it',
+      a === into && b === into && afterFirst > 0 && into.length > afterFirst,
+      { afterFirst, total: into.length });
+  }
+
   // ---- incremental reuse ---------------------------------------------------
   {
     const incremental = new IncrementalParser(new ParserOptions(IncrementalMode.Both));

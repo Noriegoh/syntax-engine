@@ -67,15 +67,20 @@ function getRuleTokenNames(): Map<number, string> {
 
 // ---------------------------------------------------------------------------
 // Capture stack: one list mutated in place. Backtracking truncates it back to
-// a saved mark instead of copying the captures for every candidate.
+// a saved mark instead of copying the captures for every candidate. Predicate
+// evaluation and result extraction read it in place (count/indexer) so no
+// intermediate list is allocated.
 // ---------------------------------------------------------------------------
 class CaptureStack {
   private items: QueryCapture[] = [];
+  get count(): number { return this.items.length; }
+  at(index: number): QueryCapture { return this.items[index]; }
   mark(): number { return this.items.length; }
   push(capture: QueryCapture): void { this.items.push(capture); }
   rollback(mark: number): void { this.items.length = mark; }
-  since(mark: number): QueryCapture[] { return this.items.slice(mark); }
-  snapshot(): QueryCapture[] { return this.items.slice(); }
+  appendTo(target: QueryCapture[]): void {
+    for (let i = 0; i < this.items.length; i++) target.push(this.items[i]);
+  }
 }
 
 function getPathFromRoot(node: RedNode, root: RedNode): number[] {
@@ -131,17 +136,26 @@ export interface QueryPattern {
 }
 
 export function getStructuralNodes(node: any): any[] {
-  if (!node || typeof node !== 'object') return [];
+  const result: any[] = [];
+  pushStructuralNodes(node, result);
+  return result;
+}
+
+// Appends instead of returning a new array per level (flatMap allocated one
+// array for every nested list).
+function pushStructuralNodes(node: any, result: any[]): void {
+  if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
-    return node.flatMap(getStructuralNodes);
+    for (const item of node) pushStructuralNodes(item, result);
+    return;
   }
   if (node.type && node.type !== 'zeroOrMore' && node.type !== 'oneOrMore' && node.type !== 'choice' && node.type !== 'optional' && node.type !== 'whitespace') {
-    return [node];
+    result.push(node);
+    return;
   }
   if (node.value !== undefined) {
-    return getStructuralNodes(node.value);
+    pushStructuralNodes(node.value, result);
   }
-  return [];
 }
 
 /** Source text of a node: the terminal's text, or the concatenated text of
@@ -453,14 +467,15 @@ export function parseQuery(queryStr: string): QueryPattern[] {
   return patterns;
 }
 
-function evaluatePredicates(pat: QueryPattern, captures: QueryCapture[]): boolean {
+function evaluatePredicates(pat: QueryPattern, captures: CaptureStack, startIndex = 0): boolean {
   if (!pat.predicates || pat.predicates.length === 0) return true;
 
   for (const pred of pat.predicates) {
-    const targetCapture = captures.filter(c => c.name === pred.capture);
-    if (targetCapture.length === 0) continue;
-    
-    for (const cap of targetCapture) {
+    // Iterate in place: no filtered copy per predicate, and only the captures
+    // added since the pattern began are considered.
+    for (let i = startIndex; i < captures.count; i++) {
+       const cap = captures.at(i);
+       if (cap.name !== pred.capture) continue;
        const val = getNodeText(cap.node);
        
        if (pred.operator === '#eq?') {
@@ -569,10 +584,19 @@ function matchChildren(
   if (pat.field) {
     const target = getFieldValue(parent, pat.field);
     if (target !== undefined) {
-      const targetNodes = Array.isArray(target) ? target : [target];
-      for (const tn of targetNodes) {
+      // No one-element array for the common single-node field.
+      if (Array.isArray(target)) {
+        for (const tn of target) {
+          const mark = captures.mark();
+          if (matchPattern(tn, pat, captures) &&
+              matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures)) {
+            return true;
+          }
+          captures.rollback(mark);
+        }
+      } else {
         const mark = captures.mark();
-        if (matchPattern(tn, pat, captures) &&
+        if (matchPattern(target, pat, captures) &&
             matchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures)) {
           return true;
         }
@@ -634,14 +658,14 @@ function matchPatternInner(node: any, pat: QueryPattern, stack: CaptureStack): b
 
   if (pat.type === 'wildcard') {
     if (pat.capture) stack.push({ name: pat.capture, node });
-    return evaluatePredicates(pat, stack.since(start));
+    return evaluatePredicates(pat, stack, start);
   }
   
   if (pat.type === 'literal') {
     const textVal = typeof node === 'string' ? node : (node.value && typeof node.value === 'string' ? node.value : null);
     if (textVal === pat.literalValue) {
       if (pat.capture) stack.push({ name: pat.capture, node });
-      return evaluatePredicates(pat, stack.since(start));
+      return evaluatePredicates(pat, stack, start);
     }
     return false;
   }
@@ -650,7 +674,7 @@ function matchPatternInner(node: any, pat: QueryPattern, stack: CaptureStack): b
     for (const alt of pat.alternatives || []) {
       if (matchPattern(node, alt, stack)) {
         if (pat.capture) stack.push({ name: pat.capture, node });
-        return evaluatePredicates(pat, stack.since(start));
+        return evaluatePredicates(pat, stack, start);
       }
     }
     return false;
@@ -671,7 +695,7 @@ function matchPatternInner(node: any, pat: QueryPattern, stack: CaptureStack): b
     }
     
     if (pat.capture) stack.push({ name: pat.capture, node });
-    return evaluatePredicates(pat, stack.since(start));
+    return evaluatePredicates(pat, stack, start);
   }
   
   return false;
@@ -680,7 +704,7 @@ function matchPatternInner(node: any, pat: QueryPattern, stack: CaptureStack): b
 export function executePatternMatch(node: any, pat: QueryPattern, captures: QueryCapture[]): boolean {
   const stack = new CaptureStack();
   if (!matchPattern(node, pat, stack)) return false;
-  for (const capture of stack.snapshot()) captures.push(capture);
+  stack.appendTo(captures);
   return true;
 }
 
@@ -719,8 +743,11 @@ export class CSTQuery {
     queryCacheStats.misses++;
 
     const matches: RelativeQueryMatch[] = [];
+    // One captures buffer reused across patterns: the captures are consumed
+    // immediately after each successful match.
+    const captures: QueryCapture[] = [];
     for (let i = 0; i < this.patterns.length; i++) {
-      const captures: QueryCapture[] = [];
+      captures.length = 0;
       if (executePatternMatch(node, this.patterns[i], captures)) {
         matches.push({
           patternIndex: i,
@@ -757,8 +784,11 @@ export class CSTQuery {
     return matches;
   }
 
-  rawRun(ast: any): QueryMatch[] {
-    const matches: QueryMatch[] = [];
+  rawRun(ast: any, into?: QueryMatch[]): QueryMatch[] {
+    const matches: QueryMatch[] = into ?? [];
+    // Scratch captures reused across attempts; a successful match gets a copy
+    // because each match owns its capture list.
+    const scratch: QueryCapture[] = [];
     
     const traverse = (node: any) => {
       if (!node || typeof node !== 'object') return;
@@ -771,11 +801,11 @@ export class CSTQuery {
       
       for (let i = 0; i < this.patterns.length; i++) {
         const pat = this.patterns[i];
-        const captures: QueryCapture[] = [];
-        if (executePatternMatch(node, pat, captures)) {
+        scratch.length = 0;
+        if (executePatternMatch(node, pat, scratch)) {
           matches.push({
             patternIndex: i,
-            captures,
+            captures: scratch.slice(),
             node
           });
         }
@@ -791,18 +821,26 @@ export class CSTQuery {
     return matches;
   }
 
-  run(ast: any): QueryMatch[] {
+  /**
+   * Appends matches to `into` when given (merging several queries into one list
+   * costs no extra lists), otherwise to a new list.
+   */
+  run(ast: any, into?: QueryMatch[]): QueryMatch[] {
     if (!(ast instanceof RedNode)) {
-      return this.rawRun(ast);
+      return this.rawRun(ast, into);
     }
 
-    return this.getMatchesForNode(ast).map(match => ({
-      patternIndex: match.patternIndex,
-      node: resolveNodePath(ast, match.nodePath),
-      captures: match.captures.map(capture => ({
-        name: capture.name,
-        node: resolveNodePath(ast, capture.nodePath)
-      }))
-    }));
+    const results: QueryMatch[] = into ?? [];
+    for (const match of this.getMatchesForNode(ast)) {
+      results.push({
+        patternIndex: match.patternIndex,
+        node: resolveNodePath(ast, match.nodePath),
+        captures: match.captures.map(capture => ({
+          name: capture.name,
+          node: resolveNodePath(ast, capture.nodePath)
+        }))
+      });
+    }
+    return results;
   }
 }

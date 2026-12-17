@@ -1464,13 +1464,6 @@ namespace __NAMESPACE_NAME__
             }
         }
     }
-    // Element rules are keyed in their own space in the ParseRule switch so
-    // element ids never collide with rule ids (they are independent counters).
-    public static class RuleIdSpace
-    {
-        public const int ElementCaseBase = 1000000;
-    }
-
     /// <summary>One text change in sequence coordinates: each offset is relative
     /// to the document as it was after the preceding edits of the same batch.</summary>
     public readonly struct TextEdit
@@ -1759,7 +1752,7 @@ namespace __NAMESPACE_NAME__
                     candidateMemo = new TransactionalCSTIndex(_memo);
                     commitCandidate = true;
                 }
-                var result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateElementId, newText, candidateStart, candidateMemo, candidateCtx);
+                var result = parser.ParseRule(candidateElementId, newText, candidateStart, candidateMemo, candidateCtx);
                 // A zero-width result is rejected: it can shrink trivia to
                 // nothing without re-checking the token boundary it was
                 // attached to (removing the space in "ZWrite On" made
@@ -2468,14 +2461,17 @@ namespace __NAMESPACE_NAME__
             {
                 return cached;
             }
-            var localMatches = new List<RelativeQueryMatch>();
+            List<RelativeQueryMatch> localMatches = new List<RelativeQueryMatch>();
+            // One captures buffer reused across patterns: the captures are
+            // consumed immediately after each successful match.
+            var captures = new List<QueryCapture>();
             for (int i = 0; i < Patterns.Count; i++)
             {
                 var pat = Patterns[i];
-                var captures = new List<QueryCapture>();
+                captures.Clear();
                 if (ExecutePatternMatch(node, pat, captures, RuleTokenNames))
                 {
-                    var caps = new List<RelativeQueryCapture>();
+                    var caps = new List<RelativeQueryCapture>(captures.Count);
                     foreach (var c in captures)
                     {
                         var relPath = GetPathFromRoot(c.Node, node);
@@ -2527,15 +2523,19 @@ namespace __NAMESPACE_NAME__
             cacheMap[cacheKey] = localMatches;
             return localMatches;
         }
-        public List<QueryMatch> Run(RedNode ast)
+        /// <summary>
+        /// Appends matches to <paramref name="into"/> when given (merging several
+        /// queries into one list costs no extra lists), otherwise to a new list.
+        /// </summary>
+        public List<QueryMatch> Run(RedNode ast, List<QueryMatch> into = null)
         {
-            if (ast == null) return new List<QueryMatch>();
+            var results = into ?? new List<QueryMatch>();
+            if (ast == null) return results;
             var cached = GetMatchesForNode(ast);
-            var results = new List<QueryMatch>();
             foreach (var rel in cached)
             {
                 var matchNode = ResolveNodePath(ast, rel.NodePath);
-                var caps = new List<QueryCapture>();
+                var caps = new List<QueryCapture>(rel.Captures.Count);
                 foreach (var cap in rel.Captures)
                 {
                     caps.Add(new QueryCapture
@@ -2564,7 +2564,7 @@ namespace __NAMESPACE_NAME__
             }
         }
 
-        private static bool EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures, int startIndex = 0)
+        private static bool EvaluatePredicates(QueryPattern pat, CaptureStack captures, int startIndex = 0)
         {
             if (pat.Predicates == null || pat.Predicates.Count == 0) return true;
             foreach (var pred in pat.Predicates)
@@ -2625,7 +2625,9 @@ namespace __NAMESPACE_NAME__
 
             public CandidateCursor(IEnumerable<RedNode> nodes)
             {
-                _stack.Add(new Frame { Nodes = new List<RedNode>(nodes), Index = 0, IsDirect = true });
+                // The incoming list is only read, so keep it instead of copying
+                // it into a second list on every cursor construction.
+                _stack.Add(new Frame { Nodes = nodes as List<RedNode> ?? new List<RedNode>(nodes), Index = 0, IsDirect = true });
             }
 
             /// <summary>Materialize up to index; false when the stream is shorter.</summary>
@@ -2681,18 +2683,24 @@ namespace __NAMESPACE_NAME__
         /// <summary>
         /// Capture stack mutated in place: backtracking truncates it back to a
         /// saved mark instead of copying the capture list for every candidate.
+        /// Predicate evaluation and result extraction read it through Count /
+        /// the indexer so no intermediate list is allocated.
         /// </summary>
         private sealed class CaptureStack
         {
             private readonly List<QueryCapture> _items = new List<QueryCapture>();
+            public int Count => _items.Count;
+            public QueryCapture this[int index] => _items[index];
             public int Mark() => _items.Count;
             public void Push(QueryCapture capture) => _items.Add(capture);
             public void Rollback(int mark)
             {
                 if (_items.Count > mark) _items.RemoveRange(mark, _items.Count - mark);
             }
-            public List<QueryCapture> Since(int mark) => _items.GetRange(mark, _items.Count - mark);
-            public List<QueryCapture> Snapshot() => new List<QueryCapture>(_items);
+            public void AppendTo(List<QueryCapture> target)
+            {
+                for (int i = 0; i < _items.Count; i++) target.Add(_items[i]);
+            }
         }
 
         // Normalizing names allocates, and the same handful of names is checked
@@ -2729,10 +2737,9 @@ namespace __NAMESPACE_NAME__
                 object targetVal = prop?.GetValue(parent);
                 if (targetVal != null)
                 {
-                    var targetNodes = new List<RedNode>();
-                    if (targetVal is RedNode an) targetNodes.Add(an);
-                    else if (targetVal is IEnumerable<RedNode> en) targetNodes.AddRange(en);
-                    foreach (var tn in targetNodes)
+                    // A local function keeps the single-node case (the common
+                    // one) free of the one-element list an enumeration needs.
+                    bool MatchTarget(RedNode tn)
                     {
                         int mark = captures.Mark();
                         if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
@@ -2741,6 +2748,18 @@ namespace __NAMESPACE_NAME__
                             return true;
                         }
                         captures.Rollback(mark);
+                        return false;
+                    }
+                    if (targetVal is RedNode an)
+                    {
+                        if (MatchTarget(an)) return true;
+                    }
+                    else if (targetVal is IEnumerable<RedNode> en)
+                    {
+                        foreach (var tn in en)
+                        {
+                            if (MatchTarget(tn)) return true;
+                        }
                     }
                 }
                 // A '*' or '?' quantifier implies the field is optional.
@@ -2803,7 +2822,7 @@ namespace __NAMESPACE_NAME__
                 {
                     stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                 }
-                return EvaluatePredicates(pat, stack.Since(start));
+                return EvaluatePredicates(pat, stack, start);
             }
             if (node == null) return false;
             if (pat.Type == QueryPatternType.Literal)
@@ -2815,7 +2834,7 @@ namespace __NAMESPACE_NAME__
                     {
                         stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                     }
-                    return EvaluatePredicates(pat, stack.Since(start));
+                    return EvaluatePredicates(pat, stack, start);
                 }
                 return false;
             }
@@ -2829,7 +2848,7 @@ namespace __NAMESPACE_NAME__
                         {
                             stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                         }
-                        return EvaluatePredicates(pat, stack.Since(start));
+                        return EvaluatePredicates(pat, stack, start);
                     }
                 }
                 return false;
@@ -2863,7 +2882,7 @@ namespace __NAMESPACE_NAME__
                 {
                     stack.Push(new QueryCapture { Name = pat.Capture, Node = node });
                 }
-                return EvaluatePredicates(pat, stack.Since(start));
+                return EvaluatePredicates(pat, stack, start);
             }
             return false;
         }
@@ -2872,7 +2891,7 @@ namespace __NAMESPACE_NAME__
         {
             var stack = new CaptureStack();
             if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
-            captures.AddRange(stack.Snapshot());
+            stack.AppendTo(captures);
             return true;
         }
     }

@@ -36,21 +36,24 @@ points.
 
 **Context.** `ParseRule(int)` is a generated switch shared by the recovery scan
 (rule ids), the re-parse path and the convergence check (element ids from memo
-keys). Element ids and rule ids are independent counters, so `case 61:` could
-mean either an element or a rule - one of them silently lost its case, and a
-`}` EndScope rule dispatched to `ParseUsePass`, making it useless as a sync
-point.
+keys). Element ids used to come from a separate counter (`SyntaxElement.lastId`)
+while rule ids came from the content-keyed `nextRuleId` registry, so `case 61:`
+could mean either an element or a rule - one of them silently lost its case, and
+a `}` EndScope rule dispatched to `ParseUsePass`, making it useless as a sync
+point. The same collision applied to memo keys: an element parse function
+memoized under its raw element id, which could hit a plain rule's cached result.
 
-**Chosen.** Keys for element cases are offset by
-`RuleIdSpace.ElementCaseBase` (a constant in `csharp-core.txt`, 1,000,000) in
-both the emitter and the convergence call site; rule cases keep raw ids.
-Rule cases are deduplicated by id with a separate set. Location:
-`codegen-cs.ts` (`ruleCasesList`), `csharp-core.txt` (`RuleIdSpace`,
-convergence check).
+**Chosen.** One shared id space at the source: `SyntaxElement` hands out its id
+through the same `nextRuleId` registry as rules (`utils.ts`), keyed by
+`element:<name>` for elements. Element ids and rule ids are therefore unique by
+construction, across grammar reloads too (`Reset()` no longer restarts a
+counter). `ParseRule` dispatches on plain ids for both kinds; there is no
+`RuleIdSpace`/`ElementCaseBase` in any target, and `TryGetElementRuleId` maps a
+`NodeType` to the element's own id.
 
-**Alternative.** Two separate switches (one for elements, one for rules) - more
-generated code, but no magic constant. If the id range ever approaches the
-base, switch to this.
+**Alternative.** Keep two counters and two separate switches (one for elements,
+one for rules) - more generated code and still two id spaces in memo keys. The
+shared registry is simpler and fixes dispatch and memo keys at once.
 
 ## Recovery resume
 

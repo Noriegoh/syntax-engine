@@ -1635,14 +1635,6 @@ public final class SyntaxEngineCore
             }
         }
     }
-    // Element rules are keyed in their own space in the ParseRule switch so
-    // element ids never collide with rule ids (they are independent counters).
-    public static final class RuleIdSpace
-    {
-        private RuleIdSpace() { }
-        public static final int ElementCaseBase = 1000000;
-    }
-
     /// <summary>One text change in sequence coordinates: each offset is relative
     /// to the document as it was after the preceding edits of the same batch.</summary>
     public static final class TextEdit
@@ -1945,7 +1937,7 @@ public final class SyntaxEngineCore
                     candidateMemo = new TransactionalCSTIndex(_memo);
                     commitCandidate = true;
                 }
-                ParseResult result = parser.ParseRule(RuleIdSpace.ElementCaseBase + candidateElementId.value, newText, candidateStart.value, candidateMemo, candidateCtx);
+                ParseResult result = parser.ParseRule(candidateElementId.value, newText, candidateStart.value, candidateMemo, candidateCtx);
                 // A zero-width result is rejected: it can shrink trivia to
                 // nothing without re-checking the token boundary it was
                 // attached to (removing the space in "ZWrite On" made
@@ -2724,13 +2716,16 @@ public final class SyntaxEngineCore
                 return cached;
             }
             List<RelativeQueryMatch> localMatches = new ArrayList<>();
+            // One captures buffer reused across patterns: the captures are
+            // consumed immediately after each successful match.
+            List<QueryCapture> captures = new ArrayList<>();
             for (int i = 0; i < Patterns.size(); i++)
             {
                 QueryPattern pat = Patterns.get(i);
-                List<QueryCapture> captures = new ArrayList<>();
+                captures.clear();
                 if (ExecutePatternMatch(node, pat, captures, RuleTokenNames))
                 {
-                    List<RelativeQueryCapture> caps = new ArrayList<>();
+                    List<RelativeQueryCapture> caps = new ArrayList<>(captures.size());
                     for (QueryCapture c : captures)
                     {
                         List<Integer> relPath = GetPathFromRoot(c.Node, node);
@@ -2782,13 +2777,22 @@ public final class SyntaxEngineCore
         }
         public List<QueryMatch> Run(RedNode ast)
         {
-            if (ast == null) return new ArrayList<>();
+            return Run(ast, null);
+        }
+        /// <summary>
+        /// Appends matches to <paramref name="into"/> when given (merging several
+        /// queries into one list costs no extra lists), otherwise to a new list.
+        /// </summary>
+        // C# optional parameter into = null.
+        public List<QueryMatch> Run(RedNode ast, List<QueryMatch> into)
+        {
+            List<QueryMatch> results = into != null ? into : new ArrayList<>();
+            if (ast == null) return results;
             List<RelativeQueryMatch> cached = GetMatchesForNode(ast);
-            List<QueryMatch> results = new ArrayList<>();
             for (RelativeQueryMatch rel : cached)
             {
                 RedNode matchNode = ResolveNodePath(ast, rel.NodePath);
-                List<QueryCapture> caps = new ArrayList<>();
+                List<QueryCapture> caps = new ArrayList<>(rel.Captures.size());
                 for (RelativeQueryCapture cap : rel.Captures)
                 {
                     QueryCapture queryCapture = new QueryCapture();
@@ -2815,21 +2819,16 @@ public final class SyntaxEngineCore
             }
         }
 
-        private static boolean EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures)
-        {
-            return EvaluatePredicates(pat, captures, 0);
-        }
-        // C# optional parameter startIndex = 0.
-        private static boolean EvaluatePredicates(QueryPattern pat, List<QueryCapture> captures, int startIndex)
+        private static boolean EvaluatePredicates(QueryPattern pat, CaptureStack captures, int startIndex)
         {
             if (pat.Predicates == null || pat.Predicates.size() == 0) return true;
             for (QueryPredicate pred : pat.Predicates)
             {
-                // Iterating instead of Where(...).ToList(): no allocation per
-                // predicate, and only the captures added since the pattern began.
-                for (int i = startIndex; i < captures.size(); i++)
+                // Iterating instead of filtering: no allocation per predicate,
+                // and only the captures added since the pattern began.
+                for (int i = startIndex; i < captures.Count(); i++)
                 {
-                    QueryCapture cap = captures.get(i);
+                    QueryCapture cap = captures.Get(i);
                     if (!Objects.equals(cap.Name, pred.Capture)) continue;
                     String val = GetNodeText(cap.Node);
                     switch (pred.Operator)
@@ -2963,14 +2962,18 @@ public final class SyntaxEngineCore
         private static final class CaptureStack
         {
             private final List<QueryCapture> _items = new ArrayList<>();
+            public int Count() { return _items.size(); }
+            public QueryCapture Get(int index) { return _items.get(index); }
             public int Mark() { return _items.size(); }
             public void Push(QueryCapture capture) { _items.add(capture); }
             public void Rollback(int mark)
             {
                 if (_items.size() > mark) _items.subList(mark, _items.size()).clear();
             }
-            public List<QueryCapture> Since(int mark) { return new ArrayList<>(_items.subList(mark, _items.size())); }
-            public List<QueryCapture> Snapshot() { return new ArrayList<>(_items); }
+            public void AppendTo(List<QueryCapture> target)
+            {
+                for (int i = 0; i < _items.size(); i++) target.add(_items.get(i));
+            }
         }
 
         // Normalizing names allocates, and the same handful of names is checked
@@ -2980,6 +2983,28 @@ public final class SyntaxEngineCore
         {
             if (name == null) return null;
             return _normalizedNameCache.computeIfAbsent(name, n -> n.toLowerCase(Locale.ROOT).replace("_", ""));
+        }
+        // A field pattern target: match the pattern against one node, then let
+        // the remaining child patterns continue from the same candidate index.
+        private static boolean MatchFieldTarget(
+            RedNode parent,
+            CandidateCursor candidates,
+            List<QueryPattern> childPatterns,
+            int childIdx,
+            int nodeIdx,
+            CaptureStack captures,
+            HashMap<Integer, String> ruleTokenNames,
+            RedNode tn,
+            QueryPattern pat)
+        {
+            int mark = captures.Mark();
+            if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames))
+            {
+                return true;
+            }
+            captures.Rollback(mark);
+            return false;
         }
         private static boolean MatchChildren(
             RedNode parent,
@@ -3022,24 +3047,19 @@ public final class SyntaxEngineCore
                 }
                 if (targetVal != null)
                 {
-                    List<RedNode> targetNodes = new ArrayList<>();
-                    if (targetVal instanceof RedNode an) targetNodes.add(an);
+                    // A field target is usually a single node; iterate the
+                    // multi-node case without materializing a combined list.
+                    if (targetVal instanceof RedNode an)
+                    {
+                        if (MatchFieldTarget(parent, candidates, childPatterns, childIdx, nodeIdx, captures, ruleTokenNames, an, pat)) return true;
+                    }
                     else if (targetVal instanceof Iterable<?> en)
                     {
                         for (Object item : en)
                         {
-                            if (item instanceof RedNode redItem) targetNodes.add(redItem);
+                            if (item instanceof RedNode redItem &&
+                                MatchFieldTarget(parent, candidates, childPatterns, childIdx, nodeIdx, captures, ruleTokenNames, redItem, pat)) return true;
                         }
-                    }
-                    for (RedNode tn : targetNodes)
-                    {
-                        int mark = captures.Mark();
-                        if (MatchPattern(tn, pat, captures, ruleTokenNames) &&
-                            MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames))
-                        {
-                            return true;
-                        }
-                        captures.Rollback(mark);
                     }
                 }
                 // A '*' or '?' quantifier implies the field is optional.
@@ -3105,7 +3125,7 @@ public final class SyntaxEngineCore
                     wildcardCapture.Node = node;
                     stack.Push(wildcardCapture);
                 }
-                return EvaluatePredicates(pat, stack.Since(start));
+                return EvaluatePredicates(pat, stack, start);
             }
             if (node == null) return false;
             if (pat.Type == QueryPatternType.Literal)
@@ -3120,7 +3140,7 @@ public final class SyntaxEngineCore
                         literalCapture.Node = node;
                         stack.Push(literalCapture);
                     }
-                    return EvaluatePredicates(pat, stack.Since(start));
+                    return EvaluatePredicates(pat, stack, start);
                 }
                 return false;
             }
@@ -3137,7 +3157,7 @@ public final class SyntaxEngineCore
                             alternationCapture.Node = node;
                             stack.Push(alternationCapture);
                         }
-                        return EvaluatePredicates(pat, stack.Since(start));
+                        return EvaluatePredicates(pat, stack, start);
                     }
                 }
                 return false;
@@ -3178,7 +3198,7 @@ public final class SyntaxEngineCore
                     nodeCapture.Node = node;
                     stack.Push(nodeCapture);
                 }
-                return EvaluatePredicates(pat, stack.Since(start));
+                return EvaluatePredicates(pat, stack, start);
             }
             return false;
         }
@@ -3192,7 +3212,7 @@ public final class SyntaxEngineCore
         {
             CaptureStack stack = new CaptureStack();
             if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
-            captures.addAll(stack.Snapshot());
+            stack.AppendTo(captures);
             return true;
         }
     }

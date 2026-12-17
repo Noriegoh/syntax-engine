@@ -1185,14 +1185,6 @@ namespace __NAMESPACE_NAME__
         }
     };
 
-    // Element rules are keyed in their own space in the ParseRule switch so
-    // element ids never collide with rule ids (they are independent counters).
-    class RuleIdSpace
-    {
-    public:
-        static constexpr int ElementCaseBase = 1000000;
-    };
-
     /// <summary>One text change in sequence coordinates: each offset is relative
     /// to the document as it was after the preceding edits of the same batch.</summary>
     struct TextEdit
@@ -2377,7 +2369,7 @@ namespace __NAMESPACE_NAME__
                     candidateMemo = std::make_shared<TransactionalCSTIndex>(&_memo);
                     commitCandidate = true;
                 }
-                ParseResultPtr result = parser->ParseRule(RuleIdSpace::ElementCaseBase + candidateElementId, newText.get(), candidateStart, candidateMemo.get(), &candidateCtx);
+                ParseResultPtr result = parser->ParseRule(candidateElementId, newText.get(), candidateStart, candidateMemo.get(), &candidateCtx);
                 // A zero-width result is rejected: it can shrink trivia to
                 // nothing without re-checking the token boundary it was
                 // attached to (removing the space in "ZWrite On" made
@@ -3179,13 +3171,17 @@ namespace __NAMESPACE_NAME__
                 return cached->second;
             }
             std::vector<RelativeQueryMatch> localMatches;
+            // One captures buffer reused across patterns: the captures are
+            // consumed immediately after each successful match.
+            std::vector<QueryCapture> captures;
             for (int i = 0; i < static_cast<int>(Patterns.size()); i++)
             {
                 const QueryPatternPtr& pat = Patterns[i];
-                std::vector<QueryCapture> captures;
+                captures.clear();
                 if (ExecutePatternMatch(node, *pat, captures, &RuleTokenNames))
                 {
                     std::vector<RelativeQueryCapture> caps;
+                    caps.reserve(captures.size());
                     for (const auto& c : captures)
                     {
                         auto relPath = GetPathFromRoot(c.Node, node);
@@ -3235,13 +3231,23 @@ namespace __NAMESPACE_NAME__
         }
         std::vector<QueryMatch> Run(RedNodePtr ast)
         {
-            if (ast == nullptr) return std::vector<QueryMatch>();
-            auto cached = GetMatchesForNode(ast);
             std::vector<QueryMatch> results;
+            RunInto(ast, results);
+            return results;
+        }
+        /// <summary>
+        /// Appends matches to `into` when given (merging several queries into
+        /// one list costs no extra lists). C# optional parameter into = null.
+        /// </summary>
+        void RunInto(RedNodePtr ast, std::vector<QueryMatch>& into)
+        {
+            if (ast == nullptr) return;
+            auto cached = GetMatchesForNode(ast);
             for (const auto& rel : cached)
             {
                 RedNodePtr matchNode = ResolveNodePath(ast, rel.NodePath);
                 std::vector<QueryCapture> caps;
+                caps.reserve(rel.Captures.size());
                 for (const auto& cap : rel.Captures)
                 {
                     QueryCapture queryCapture;
@@ -3253,9 +3259,8 @@ namespace __NAMESPACE_NAME__
                 match.PatternIndex = rel.PatternIndex;
                 match.Node = matchNode;
                 match.Captures = caps;
-                results.push_back(match);
+                into.push_back(match);
             }
-            return results;
         }
 
     private:
@@ -3419,17 +3424,19 @@ namespace __NAMESPACE_NAME__
             std::vector<QueryCapture> _items;
 
         public:
+            int Count() const { return static_cast<int>(_items.size()); }
+            const QueryCapture& Get(int index) const { return _items[index]; }
+            const std::vector<QueryCapture>& Items() const { return _items; }
             int Mark() const { return static_cast<int>(_items.size()); }
             void Push(const QueryCapture& capture) { _items.push_back(capture); }
             void Rollback(int mark)
             {
                 if (static_cast<int>(_items.size()) > mark) _items.erase(_items.begin() + mark, _items.end());
             }
-            std::vector<QueryCapture> Since(int mark) const
+            void AppendTo(std::vector<QueryCapture>& target) const
             {
-                return std::vector<QueryCapture>(_items.begin() + mark, _items.end());
+                target.insert(target.end(), _items.begin(), _items.end());
             }
-            std::vector<QueryCapture> Snapshot() const { return std::vector<QueryCapture>(_items); }
         };
 
         // Normalizing names allocates, and the same handful of names is checked
@@ -3543,7 +3550,7 @@ namespace __NAMESPACE_NAME__
                     capture.Node = node;
                     stack.Push(capture);
                 }
-                return EvaluatePredicates(pat, stack.Since(start));
+                return EvaluatePredicates(pat, stack.Items(), start);
             }
             if (node == nullptr) return false;
             if (pat.Type == QueryPatternType::Literal)
@@ -3558,7 +3565,7 @@ namespace __NAMESPACE_NAME__
                         capture.Node = node;
                         stack.Push(capture);
                     }
-                    return EvaluatePredicates(pat, stack.Since(start));
+                    return EvaluatePredicates(pat, stack.Items(), start);
                 }
                 return false;
             }
@@ -3575,7 +3582,7 @@ namespace __NAMESPACE_NAME__
                             capture.Node = node;
                             stack.Push(capture);
                         }
-                        return EvaluatePredicates(pat, stack.Since(start));
+                        return EvaluatePredicates(pat, stack.Items(), start);
                     }
                 }
                 return false;
@@ -3622,7 +3629,7 @@ namespace __NAMESPACE_NAME__
                     capture.Node = node;
                     stack.Push(capture);
                 }
-                return EvaluatePredicates(pat, stack.Since(start));
+                return EvaluatePredicates(pat, stack.Items(), start);
             }
             return false;
         }
@@ -3632,8 +3639,7 @@ namespace __NAMESPACE_NAME__
         {
             CaptureStack stack;
             if (!MatchPattern(node, pat, stack, ruleTokenNames)) return false;
-            auto snapshot = stack.Snapshot();
-            captures.insert(captures.end(), snapshot.begin(), snapshot.end());
+            stack.AppendTo(captures);
             return true;
         }
     };

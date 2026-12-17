@@ -1854,11 +1854,6 @@ func (t CancellationToken) ThrowIfCancellationRequested() {
 // errParseCancelled is the panic value that models OperationCanceledException.
 var errParseCancelled = errors.New("operation canceled")
 
-// RuleIdSpace is the static class RuleIdSpace.
-// Element rules are keyed in their own space in the ParseRule switch so
-// element ids never collide with rule ids (they are independent counters).
-const ElementCaseBase = 1000000
-
 // TextEdit is one text change in sequence coordinates: each offset is
 // relative to the document as it was after the preceding edits of the same
 // batch.
@@ -2159,7 +2154,7 @@ func (p *IncrementalParser) parseCore(parser IParserRunner, newText ITextDocumen
 				commitCandidate = NewTransactionalCSTIndex(p.memo)
 				candidateMemo = commitCandidate.SpatialCSTIndex
 			}
-			result := parser.ParseRule(ElementCaseBase+candidateElementId, newText, candidateStart, candidateMemo, candidateCtx)
+			result := parser.ParseRule(candidateElementId, newText, candidateStart, candidateMemo, candidateCtx)
 			// A zero-width result is rejected: it can shrink trivia to
 			// nothing without re-checking the token boundary it was
 			// attached to (removing the space in "ZWrite On" made
@@ -2927,9 +2922,12 @@ func (q *CSTQuery) GetMatchesForNode(node *RedNode) []*RelativeQueryMatch {
 		return cached
 	}
 	localMatches := []*RelativeQueryMatch{}
+	// One captures buffer reused across patterns: the captures are consumed
+	// immediately after each successful match.
+	captures := []*QueryCapture{}
 	for i := 0; i < len(q.Patterns); i++ {
 		pat := q.Patterns[i]
-		captures := []*QueryCapture{}
+		captures = captures[:0]
 		if ExecutePatternMatch(node, pat, &captures, q.RuleTokenNames) {
 			caps := []*RelativeQueryCapture{}
 			for _, c := range captures {
@@ -2976,11 +2974,18 @@ func (q *CSTQuery) GetMatchesForNode(node *RedNode) []*RelativeQueryMatch {
 }
 
 func (q *CSTQuery) Run(ast *RedNode) []*QueryMatch {
+	return q.RunInto(ast, []*QueryMatch{})
+}
+
+// RunInto appends matches to into (merging several queries into one list costs
+// no extra lists) and returns the extended slice. The C# optional parameter
+// into = null becomes the caller-provided slice here.
+func (q *CSTQuery) RunInto(ast *RedNode, into []*QueryMatch) []*QueryMatch {
 	if ast == nil {
-		return []*QueryMatch{}
+		return into
 	}
 	cached := q.GetMatchesForNode(ast)
-	results := []*QueryMatch{}
+	results := into
 	for _, rel := range cached {
 		matchNode := resolveNodePath(ast, rel.NodePath)
 		caps := []*QueryCapture{}
@@ -3012,20 +3017,17 @@ func parsePredicateOperator(op string) QueryPredicateOperator {
 	}
 }
 
-// evaluatePredicates has a startIndex default in C#, so it is variadic.
-func evaluatePredicates(pat *QueryPattern, captures []*QueryCapture, startIndex ...int) bool {
+// evaluatePredicates reads the capture stack in place from start, the
+// index the pattern began at.
+func evaluatePredicates(pat *QueryPattern, stack *CaptureStack, start int) bool {
 	if len(pat.Predicates) == 0 {
 		return true
-	}
-	start := 0
-	if len(startIndex) > 0 {
-		start = startIndex[0]
 	}
 	for _, pred := range pat.Predicates {
 		// Iterating instead of Where(...).ToList(): no allocation per
 		// predicate, and only the captures added since the pattern began.
-		for i := start; i < len(captures); i++ {
-			cap := captures[i]
+		for i := start; i < stack.Count(); i++ {
+			cap := stack.Get(i)
 			if cap.Name != pred.Capture {
 				continue
 			}
@@ -3101,7 +3103,7 @@ type CandidateCursor struct {
 func NewCandidateCursor(nodes []*RedNode) *CandidateCursor {
 	return &CandidateCursor{
 		items: []*CandInfo{},
-		stack: []candidateFrame{{Nodes: slices.Clone(nodes), Index: 0, IsDirect: true}},
+		stack: []candidateFrame{{Nodes: nodes, Index: 0, IsDirect: true}},
 	}
 }
 
@@ -3166,6 +3168,10 @@ func NewCaptureStack() *CaptureStack { return &CaptureStack{items: []*QueryCaptu
 
 func (s *CaptureStack) Mark() int { return len(s.items) }
 
+func (s *CaptureStack) Count() int { return len(s.items) }
+
+func (s *CaptureStack) Get(index int) *QueryCapture { return s.items[index] }
+
 func (s *CaptureStack) Push(capture *QueryCapture) { s.items = append(s.items, capture) }
 
 func (s *CaptureStack) Rollback(mark int) {
@@ -3174,14 +3180,8 @@ func (s *CaptureStack) Rollback(mark int) {
 	}
 }
 
-// Since returns a view of the items added since mark; the C# GetRange copy is
-// never mutated by its callers.
-func (s *CaptureStack) Since(mark int) []*QueryCapture {
-	return s.items[mark:]
-}
-
-func (s *CaptureStack) Snapshot() []*QueryCapture {
-	return slices.Clone(s.items)
+func (s *CaptureStack) AppendTo(target *[]*QueryCapture) {
+	*target = append(*target, s.items...)
 }
 
 // Normalizing names allocates, and the same handful of names is checked
@@ -3209,6 +3209,28 @@ func NormalizeQueryName(name string) string {
 	normalizedNameCache[name] = v
 	normalizedNameCacheMu.Unlock()
 	return v
+}
+
+// matchFieldTarget matches a field pattern target against one node, then lets
+// the remaining child patterns continue from the same candidate index.
+func matchFieldTarget(
+	parent *RedNode,
+	candidates *CandidateCursor,
+	childPatterns []*QueryPattern,
+	childIdx int,
+	nodeIdx int,
+	captures *CaptureStack,
+	ruleTokenNames map[int]string,
+	tn *RedNode,
+	pat *QueryPattern,
+) bool {
+	mark := captures.Mark()
+	if matchPattern(tn, pat, captures, ruleTokenNames) &&
+		matchChildren(parent, candidates, childPatterns, childIdx+1, nodeIdx, captures, ruleTokenNames, false) {
+		return true
+	}
+	captures.Rollback(mark)
+	return false
 }
 
 // matchChildren has two optional parameters in C#, so callers pass
@@ -3242,19 +3264,16 @@ func matchChildren(
 		if targetVal != nil {
 			// The C# is-check matches any RedNode subclass; with struct
 			// embedding the field must hold *RedNode (or []*RedNode).
-			targetNodes := []*RedNode{}
 			if an, ok := targetVal.(*RedNode); ok {
-				targetNodes = append(targetNodes, an)
-			} else if en, ok := targetVal.([]*RedNode); ok {
-				targetNodes = append(targetNodes, en...)
-			}
-			for _, tn := range targetNodes {
-				mark := captures.Mark()
-				if matchPattern(tn, pat, captures, ruleTokenNames) &&
-					matchChildren(parent, candidates, childPatterns, childIdx+1, nodeIdx, captures, ruleTokenNames, false) {
+				if matchFieldTarget(parent, candidates, childPatterns, childIdx, nodeIdx, captures, ruleTokenNames, an, pat) {
 					return true
 				}
-				captures.Rollback(mark)
+			} else if en, ok := targetVal.([]*RedNode); ok {
+				for _, tn := range en {
+					if matchFieldTarget(parent, candidates, childPatterns, childIdx, nodeIdx, captures, ruleTokenNames, tn, pat) {
+						return true
+					}
+				}
 			}
 		}
 		// A '*' or '?' quantifier implies the field is optional.
@@ -3308,7 +3327,7 @@ func matchPatternInner(node *RedNode, pat *QueryPattern, stack *CaptureStack, ru
 		if pat.Capture != "" {
 			stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
 		}
-		return evaluatePredicates(pat, stack.Since(start))
+		return evaluatePredicates(pat, stack, start)
 	}
 	if node == nil {
 		return false
@@ -3319,7 +3338,7 @@ func matchPatternInner(node *RedNode, pat *QueryPattern, stack *CaptureStack, ru
 			if pat.Capture != "" {
 				stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
 			}
-			return evaluatePredicates(pat, stack.Since(start))
+			return evaluatePredicates(pat, stack, start)
 		}
 		return false
 	}
@@ -3329,7 +3348,7 @@ func matchPatternInner(node *RedNode, pat *QueryPattern, stack *CaptureStack, ru
 				if pat.Capture != "" {
 					stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
 				}
-				return evaluatePredicates(pat, stack.Since(start))
+				return evaluatePredicates(pat, stack, start)
 			}
 		}
 		return false
@@ -3360,7 +3379,7 @@ func matchPatternInner(node *RedNode, pat *QueryPattern, stack *CaptureStack, ru
 		if pat.Capture != "" {
 			stack.Push(&QueryCapture{Name: pat.Capture, Node: node})
 		}
-		return evaluatePredicates(pat, stack.Since(start))
+		return evaluatePredicates(pat, stack, start)
 	}
 	return false
 }
@@ -3377,7 +3396,7 @@ func ExecutePatternMatch(node *RedNode, pat *QueryPattern, captures *[]*QueryCap
 	if !matchPattern(node, pat, stack, names) {
 		return false
 	}
-	*captures = append(*captures, stack.Snapshot()...)
+	stack.AppendTo(captures)
 	return true
 }
 

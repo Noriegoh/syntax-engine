@@ -133,6 +133,11 @@ editors and AI agents.
   returns the node itself for non-wrapper nodes; feeding that back into a
   traversal recurses forever (this is exactly what happened before the
   query parity harness exercised the C# engine).
+- **Query results append into caller lists.** `Run(ast, into)` (`run` in TS,
+  overloads in Java, `RunInto` in C++/Go) appends to a caller-provided list and
+  returns it, so merging several queries costs one list, not one per query.
+  Predicate evaluation and capture extraction read the capture stack in place
+  (`Count`/indexer, `AppendTo`) - never slice or filter it per match attempt.
 
 ## C# runtime mirror
 
