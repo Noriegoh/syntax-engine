@@ -125,11 +125,11 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 
 ## Phase 3 - CLI tooling
 
-- [ ] `syntax-engine` CLI: validate a grammar file.
-- [ ] Generate for a target (`--target cs`, later others).
-- [ ] Parse a file and print the CST/AST or diagnostics.
-- [ ] Self-check: diff incremental vs fresh parse for a file.
-- [ ] Package as an npm `bin`.
+- [x] `syntax-engine` CLI: validate a grammar file.
+- [x] Generate for a target (`--target cs`, later others).
+- [x] Parse a file and print the CST/AST or diagnostics.
+- [x] Self-check: diff incremental vs fresh parse for a file.
+- [x] Package as an npm `bin`.
 
 ## Phase 4 - Multi-target codegen
 
