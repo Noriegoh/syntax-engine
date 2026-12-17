@@ -10,7 +10,11 @@ import {
   BaseCodeGenerator,
   compileDFATransitions,
   getRegexGeneratedId,
-  hasLazyQuantifier
+  hasLazyQuantifier,
+  getRuleComment,
+  getRecoveryErrorExpr,
+  getIsValidNodeExpr,
+  charRangeExpr
 } from './codegen-core';
 import { isSimpleCaseInsensitiveRegex } from './utils';
 
@@ -91,14 +95,6 @@ export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleI
     const acceptingStatesCases = acceptingCases;
     
     const transitionCasesList: string[] = [];
-    // `c` is a char (16-bit), so code points above the BMP can never match.
-    const charRangeExpr = (r: { start: number; end: number }): string | null => {
-      if (r.start > 0xFFFF) return null;
-      const end = Math.min(r.end, 0xFFFF);
-      return r.start === end
-        ? `c == ${formatChar(r.start)}`
-        : `(c >= ${formatChar(r.start)} && c <= ${formatChar(end)})`;
-    };
     for (const trans of transitions) {
       const conditions: string[] = [];
       for (const t of trans.targets) {
@@ -999,29 +995,9 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
   const ruleIdMapping = ruleIdMappingEntries.join(",\n");
   const ruleExpectationsMapping = ruleExpectationEntries.join(",\n");
 
-  function getRecoveryErrorExpr(rule: any, defaultMsgExpr: string): string {
-    if (rule.customErrorMessage) {
-      return `"${escapeString(rule.customErrorMessage)}"`;
-    }
-    if (rule.type === 'regex' || rule.type === 'caseInsensitiveLiteral') {
-      const pat = rule.value;
-      if (pat && typeof pat === 'object') {
-        if ('overrideName' in pat && typeof pat.overrideName === 'string') {
-          return `"${escapeString(`Expected ${pat.overrideName}`)}"`;
-        }
-        return `"${escapeString(`Expected match for pattern: ${pat.source}`)}"`;
-      }
-    }
-    return defaultMsgExpr;
-  }
-
   function getNodeTypeExpr(varName: string)
   {
     return `${rootName}.GetNodeType(${varName})`;
-  }
-
-  function getIsValidNodeExpr(varName: string): string {
-    return `(${varName}.Width > 0 || ${varName}.Structure == NodeStructure.Eof)`;
   }
 
   function getAddNodeIfValidCode(varName: string, listName: string = 'results'): string {
@@ -1040,86 +1016,6 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
                         return failRes;`;
   }
 
-  function getRuleComment(rule: any): string {
-    const ruleId = rule.id;
-    const uniqueId = rule.uniqueId ?? rule.id;
-    let desc = '';
-    switch (rule.type) {
-      case 'literal': {
-        const esc = escapeString(rule.value);
-        desc = `Literal Rule: "${esc}"`;
-        break;
-      }
-      case 'literalMatch': {
-        const targetLiteral = escapeString(rule.value.literal);
-        desc = `LiteralMatch Rule: "${targetLiteral}" /${rule.value.pattern.source}/`;
-        break;
-      }
-      case 'caseInsensitiveLiteralMatch': {
-        const targetLiteral = escapeString(rule.value.literal);
-        desc = `CaseInsensitiveLiteralMatch Rule: "${targetLiteral}" /${rule.value.pattern.source}/`;
-        break;
-      }
-      case 'caseInsensitiveLiteral': {
-        const esc = escapeString(rule.value.source);
-        desc = `Case-Insensitive Literal Rule: "${esc}"`;
-        break;
-      }
-      case 'regex': {
-        desc = `Regex Rule: ${rule.value.source}`;
-        break;
-      }
-      case 'element': {
-        desc = `Element Rule: ${rule.value.name}`;
-        break;
-      }
-      case 'choice': {
-        desc = `Choice Rule`;
-        break;
-      }
-      case 'optional':
-      case 'leadingTrivia':
-      case 'trailingTrivia': {
-        const isArray = Array.isArray(rule.value);
-        if (!isArray) {
-          desc = `Optional Rule`;
-        } else {
-          desc = `Optional List Rule`;
-        }
-        break;
-      }
-      case 'zeroOrMore': {
-        desc = `Zero Or More Rule`;
-        break;
-      }
-      case 'oneOrMore': {
-        desc = `One Or More Rule`;
-        break;
-      }
-      case 'not': {
-        desc = `Not Lookahead Rule:`;
-        break;
-      }
-      case 'assert': {
-        desc = `Assert Lookahead Rule`;
-        break;
-      }
-      case 'separatedBy': {
-        desc = `Separated By List Rule`;
-        break;
-      }
-      case 'eof': {
-        desc = `EOF Rule`;
-        break;
-      }
-      default: {
-        desc = `Rule`;
-        break;
-      }
-    }
-    return `// ${desc} (id: ${ruleId}), (uniqueId: ${uniqueId})`;
-  }
-  
   const patternToDfaMethodName = new Map<string, string>();
   const patternToDfaId = new Map<string, number>();
   let dfaCount = 0;

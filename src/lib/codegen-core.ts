@@ -766,3 +766,128 @@ export function getRegexGeneratedId(p: RegExp): string {
   
   return `${cleaned}_${hexHash}`;
 }
+
+// ---------------------------------------------------------------------------
+// Shared emitter helpers: identical logic used by every target emitter.
+// Only target-neutral code belongs here - no C#/Java/... specific output.
+// ---------------------------------------------------------------------------
+
+/**
+ * Comment header describing a rule, emitted above generated parser code.
+ */
+export function getRuleComment(rule: any): string {
+  const ruleId = rule.id;
+  const uniqueId = rule.uniqueId ?? rule.id;
+  let desc = '';
+  switch (rule.type) {
+    case 'literal': {
+      const esc = escapeString(rule.value);
+      desc = `Literal Rule: "${esc}"`;
+      break;
+    }
+    case 'literalMatch': {
+      const targetLiteral = escapeString(rule.value.literal);
+      desc = `LiteralMatch Rule: "${targetLiteral}" /${rule.value.pattern.source}/`;
+      break;
+    }
+    case 'caseInsensitiveLiteralMatch': {
+      const targetLiteral = escapeString(rule.value.literal);
+      desc = `CaseInsensitiveLiteralMatch Rule: "${targetLiteral}" /${rule.value.pattern.source}/`;
+      break;
+    }
+    case 'caseInsensitiveLiteral': {
+      const esc = escapeString(rule.value.source);
+      desc = `Case-Insensitive Literal Rule: "${esc}"`;
+      break;
+    }
+    case 'regex': {
+      desc = `Regex Rule: ${rule.value.source}`;
+      break;
+    }
+    case 'element': {
+      desc = `Element Rule: ${rule.value.name}`;
+      break;
+    }
+    case 'choice': {
+      desc = `Choice Rule`;
+      break;
+    }
+    case 'optional':
+    case 'leadingTrivia':
+    case 'trailingTrivia': {
+      const isArray = Array.isArray(rule.value);
+      if (!isArray) {
+        desc = `Optional Rule`;
+      } else {
+        desc = `Optional List Rule`;
+      }
+      break;
+    }
+    case 'zeroOrMore': {
+      desc = `Zero Or More Rule`;
+      break;
+    }
+    case 'oneOrMore': {
+      desc = `One Or More Rule`;
+      break;
+    }
+    case 'not': {
+      desc = `Not Lookahead Rule:`;
+      break;
+    }
+    case 'assert': {
+      desc = `Assert Lookahead Rule`;
+      break;
+    }
+    case 'separatedBy': {
+      desc = `Separated By List Rule`;
+      break;
+    }
+    case 'eof': {
+      desc = `EOF Rule`;
+      break;
+    }
+    default: {
+      desc = `Rule`;
+      break;
+    }
+  }
+  return `// ${desc} (id: ${ruleId}), (uniqueId: ${uniqueId})`;
+}
+
+/**
+ * Expected-token message expression used by parser recovery code.
+ */
+export function getRecoveryErrorExpr(rule: any, defaultMsgExpr: string): string {
+  if (rule.customErrorMessage) {
+    return `"${escapeString(rule.customErrorMessage)}"`;
+  }
+  if (rule.type === 'regex' || rule.type === 'caseInsensitiveLiteral') {
+    const pat = rule.value;
+    if (pat && typeof pat === 'object') {
+      if ('overrideName' in pat && typeof pat.overrideName === 'string') {
+        return `"${escapeString(`Expected ${pat.overrideName}`)}"`;
+      }
+      return `"${escapeString(`Expected match for pattern: ${pat.source}`)}"`;
+    }
+  }
+  return defaultMsgExpr;
+}
+
+/**
+ * Validity test for a parsed node, shared by every target's parser code.
+ */
+export function getIsValidNodeExpr(varName: string): string {
+  return `(${varName}.Width > 0 || ${varName}.Structure == NodeStructure.Eof)`;
+}
+
+/**
+ * Range test on a char `c`, or null when the range lies beyond the BMP.
+ */
+export function charRangeExpr(r: { start: number; end: number }): string | null {
+  if (r.start > 0xFFFF) return null;
+  const end = Math.min(r.end, 0xFFFF);
+  return r.start === end
+    ? `c == ${formatChar(r.start)}`
+    : `(c >= ${formatChar(r.start)} && c <= ${formatChar(end)})`;
+}
