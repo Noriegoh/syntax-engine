@@ -18,3 +18,4 @@ conformance/java/out/
 conformance/cpp/src/
 conformance/cpp/build/
 conformance/go/src/
+conformance/cpp/*.obj
