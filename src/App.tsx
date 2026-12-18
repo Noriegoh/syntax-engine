@@ -36,6 +36,7 @@ const CodegenExportModal = React.lazy(() =>
 import { DEFAULT_CODE } from './lib/defaultTemplates';
 import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
+import { AssistantPanel } from './components/AssistantPanel';
 import { GrammarCodeMirror } from './components/GrammarCodeMirror';
 
 
@@ -169,7 +170,7 @@ export default function App() {
 
   // Code generation modal (all targets).
   const [showCodegenModal, setShowCodegenModal] = useState(false);
-  const [activeTab, setActiveTab] = useState<'designer' | 'playground'>('designer');
+  const [activeTab, setActiveTab] = useState<'designer' | 'playground' | 'assistant'>('designer');
   const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'performance' | 'investigate'>('json');
   const [ruleViewMode, setRuleViewMode] = useState<'list' | 'graph'>('list');
   const [designerEditorTab, setDesignerEditorTab] = useState<'grammar' | 'console'>('grammar');
@@ -838,6 +839,15 @@ export default function App() {
             >
               PLAYGROUND
             </button>
+            <button 
+              onClick={() => setActiveTab('assistant')}
+              className={cn(
+                "px-4 py-1 text-[10px] font-bold transition-all rounded",
+                activeTab === 'assistant' ? "bg-white/10 text-white shadow-sm" : "text-slate-400 hover:text-white"
+              )}
+            >
+              ASSISTANT
+            </button>
           </div>
 
           <div className="flex bg-white/5 rounded-lg border border-white/10 p-1">
@@ -1195,7 +1205,7 @@ export default function App() {
                 onHighlightInCode={handleHighlightInCode}
               />
             </motion.div>
-          ) : (
+          ) : activeTab === 'playground' ? (
             <PlaygroundTab
               testInput={testInput}
               setTestInput={setTestInput}
@@ -1232,6 +1242,20 @@ export default function App() {
               doCopy={doCopy}
               profileRoot={profileRoot}
             />
+          ) : (
+            <motion.div
+              key="assistant"
+              initial={{ opacity: 0, x: -20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -20 }}
+              className="flex-1 flex overflow-hidden"
+            >
+              <AssistantPanel
+                grammarCode={grammarCode}
+                testInput={testInput}
+                rootElement={rootElement}
+              />
+            </motion.div>
           )}
         </AnimatePresence>
       </main>
