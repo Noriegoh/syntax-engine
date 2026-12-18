@@ -28,6 +28,7 @@ import * as codegenJs from '../lib/codegen-js';
 import * as codegenPython from '../lib/codegen-python';
 import * as codegenDart from '../lib/codegen-dart';
 import * as codegenRust from '../lib/codegen-rust';
+import * as codegenSwift from '../lib/codegen-swift';
 
 const USAGE = `syntax-engine <command> [options]
 
@@ -38,7 +39,7 @@ Commands:
   parse <grammar> <file> [--errors-only]  Parse a file; print its syntax errors and the CST.
 
 Options:
-  --target, -t    One of: cs, java, cpp, go, ts, js, python, dart, rust
+  --target, -t    One of: cs, java, cpp, go, ts, js, python, dart, rust, swift
   --out, -o       Output directory (default: generated/<target>)
   --namespace, -n Namespace/package name for the generated code
                   (default per target: SyntaxEngine for cs/cpp/ts/js, syntaxengine otherwise)
@@ -110,12 +111,17 @@ const TARGETS: Record<string, Target> = {
     full: (root, o) => codegenRust.generateFullRust(root, { includeProfiler: o.profiler }),
     fullFileName: 'syntaxengine.rs',
   },
+  swift: {
+    modular: (root, o) => codegenSwift.generateModularSwift(root, { module: o.namespace, includeProfiler: o.profiler }),
+    full: (root, o) => codegenSwift.generateFullSwift(root, { module: o.namespace, includeProfiler: o.profiler }),
+    fullFileName: 'SyntaxEngine.swift',
+  },
 };
 
 const DEFAULT_NAMESPACE: Record<string, string> = {
   cs: 'SyntaxEngine', cpp: 'SyntaxEngine', ts: 'SyntaxEngine', js: 'SyntaxEngine',
   java: 'syntaxengine', go: 'syntaxengine', python: 'syntaxengine',
-  dart: 'syntaxengine', rust: 'syntaxengine',
+  dart: 'syntaxengine', rust: 'syntaxengine', swift: 'syntaxengine',
 };
 
 function fail(message: string): never {

@@ -20,6 +20,7 @@ import {
 const compile = process.argv.includes('--compile');
 const jdk = process.env.JDK_HOME;
 const dartSdk = process.env.DART_HOME;
+const swiftSdk = process.env.SWIFT_SDK;
 const vc = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 
 function nodeVariant(emitter: string, template: string): string {
@@ -169,6 +170,15 @@ async function main() {
     fs.writeFileSync('conformance/js/driver/main.js', js.transpileTSFile('main.ts', fs.readFileSync('conformance/ts/driver/main.ts', 'utf8')));
     const jsHash = createHash('md5').update(jsFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`JS    ${jsHash} (${jsFiles.length} files)`);
+
+    // Swift
+    const swiftNode = nodeVariant('codegen-swift.ts', 'swift-core.txt');
+    variants.push(swiftNode);
+    const swift = await import(`../src/lib/${swiftNode.split('/').pop()!.replace('.ts', '')}.js`);
+    const swiftFiles = swift.generateModularSwift(buildRoot(), { includeProfiler: true });
+    writeGeneratedFiles('conformance/swift/generated', swiftFiles);
+    const swiftHash = createHash('md5').update(swiftFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
+    console.log(`Swift ${swiftHash} (${swiftFiles.length} files)`);
   } finally {
     for (const v of variants) if (fs.existsSync(v)) fs.unlinkSync(v);
   }
@@ -209,6 +219,11 @@ async function main() {
     }
     execSync('node --check conformance/js/driver/main.js', { stdio: 'inherit' });
     console.log('node --check ok');
+    if (!swiftSdk) throw new Error('SWIFT_SDK is required for --compile (path to Windows.sdk); put the Swift toolchain and runtime on PATH');
+    fs.mkdirSync('conformance/swift/build', { recursive: true });
+    const swiftSources = collectFiles('conformance/swift/generated', '.swift');
+    execSync(`swiftc -sdk "${swiftSdk}" -O ${swiftSources.join(' ')} conformance/swift/driver/main.swift -o conformance/swift/build/conformance.exe 2>&1`, { stdio: 'inherit' });
+    console.log('swiftc ok');
 
     // Cross-target dump comparison: every target must produce the same tree,
     // offsets and recovered offsets as the C# engine (the TS-verified reference).
@@ -227,6 +242,7 @@ async function main() {
         ['Dart', execSync(`"${dartSdk}\\bin\\dart.exe" run conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
         ['Rust', execSync(`conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
         ['JS', execSync(`node conformance/js/driver/main.js --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Swift', execSync(`conformance\\swift\\build\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
       ];
       for (const [target, raw] of runners) {
         const other = JSON.parse(raw);

@@ -32,6 +32,8 @@ conformance/rust/target/
 conformance/rust/full_mode_smoke.rs
 conformance/js/generated/
 conformance/js/driver/main.js
+conformance/swift/generated/
+conformance/swift/build/
 
 # Agent scratch space.
 .tmp/

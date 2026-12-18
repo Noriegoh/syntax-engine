@@ -22,6 +22,7 @@ generates every target and compares each `--dump` output against C#.
 | Python 3 | `python-core.txt` | `codegen-python.ts` | `conformance/python/` |
 | Dart | `dart-core.txt` | `codegen-dart.ts` | `conformance/dart/` |
 | Rust | `rust-core.txt` | `codegen-rust.ts` | `conformance/rust/` |
+| Swift | `swift-core.txt` | `codegen-swift.ts` | `conformance/swift/` |
 | JavaScript | (transpiled from TS) | `codegen-js.ts` | `conformance/js/` |
 
 JavaScript is produced by transpiling the TypeScript output per module

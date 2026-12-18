@@ -145,9 +145,10 @@ Python 3, Swift, TypeScript and Rust.**
 - [x] Recreate the TypeScript codegen from scratch on the shared layers
       (`ts-core.txt` + `codegen-ts.ts`, harness in `conformance/ts/`).
 - [x] Add further targets from the list above: Java, C++, Go, Python 3, Dart,
-      Rust and JavaScript (transpiled from the TypeScript output) are generated
-      and verified against C# by `tests/gen_all_targets.ts --compile`.
-      PHP was dropped (not relevant for this project); Swift remains.
+      Rust, Swift and JavaScript (transpiled from the TypeScript output) are
+      generated and verified against C# by
+      `tests/gen_all_targets.ts --compile`. PHP was dropped (not relevant for
+      this project).
 - [x] Each target ships with a compile check and the conformance harness
       (`conformance/<target>/`, inputs shared in `conformance/inputs/`).
 

@@ -1,0 +1,2936 @@
+// Swift port of csharp-core.txt (the source of truth for behavior).
+// __MODULE_NAME__
+//
+// Port notes (see the Swift target report for the full list):
+//   - Text offsets are UTF-16 code unit offsets, exactly like C#. A `Char` is
+//     a UTF-16 code unit (UInt16) and documents expose UTF-16 slices.
+//   - C# ref/out parameters become Swift `inout` parameters.
+//   - C# exceptions become Swift errors: the parse path is `throws` because
+//     cooperative cancellation throws OperationCanceledException.
+//   - C# goto in the DFA matcher becomes an endMatch flag (like the Dart port).
+
+import Foundation
+
+// ---------------------------------------------------------------------------
+// C# BCL stand-ins
+// ---------------------------------------------------------------------------
+
+/// C# char: Swift text is handled as UTF-16 code units so offsets and widths
+/// match the C# engine exactly.
+typealias Char = UInt16
+
+func IsWhiteSpace(_ c: Char) -> Bool {
+    switch c {
+    case 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+        return true
+    default:
+        return c >= 0x2000 && c <= 0x200A
+    }
+}
+
+func ToLowerInvariant(_ c: Char) -> Char {
+    if c >= 65 && c <= 90 { return c + 32 }
+    guard let scalar = Unicode.Scalar(c) else { return c }
+    return String(scalar).lowercased().utf16.first ?? c
+}
+
+/// C# char.IsLetterOrDigit: ASCII fast path; other code points count as letters.
+func IsLetterOrDigit(_ c: Char) -> Bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c > 0x7F
+}
+
+func Max<T: Comparable>(_ a: T, _ b: T) -> T { a > b ? a : b }
+func Min<T: Comparable>(_ a: T, _ b: T) -> T { a < b ? a : b }
+
+/// C# ulong.MaxValue.
+let UlongMaxValue: UInt64 = UInt64.max
+
+/// C# string.Equals(a, b, Ordinal | OrdinalIgnoreCase). Ordinal compares UTF-16
+/// code units (Swift's String == is canonical equivalence, which is weaker).
+func StringEquals(_ a: String, _ b: String, _ ignoreCase: Bool) -> Bool {
+    if ignoreCase { return a.lowercased() == b.lowercased() }
+    return a.utf16.elementsEqual(b.utf16)
+}
+
+/// C# object.Equals for the values the runtime stores in TypeObject (enums).
+func AnyEquals(_ a: Any, _ b: Any) -> Bool {
+    String(describing: a) == String(describing: b)
+}
+
+/// C# ReadOnlyMemory<char>: a slice of UTF-16 code units.
+struct CharMemory {
+    let _units: ArraySlice<UInt16>
+
+    var Length: Int { _units.count }
+
+    subscript(_ index: Int) -> Char { _units[_units.startIndex + index] }
+
+    func ToString() -> String { String(decoding: _units, as: UTF16.self) }
+
+    /// C# span.Equals(other, Ordinal | OrdinalIgnoreCase).
+    func Equals(_ other: String, _ ignoreCase: Bool) -> Bool {
+        let units = Array(other.utf16)
+        if _units.count != units.count { return false }
+        var i = _units.startIndex
+        for u in units {
+            let c = _units[i]
+            if ignoreCase {
+                if ToLowerInvariant(c) != ToLowerInvariant(u) { return false }
+            } else if c != u {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+protocol ITextDocument {
+    var Length: Int { get }
+    func GetText(_ start: Int, _ length: Int) -> CharMemory
+    subscript(_ index: Int) -> Char { get }
+    func GetLineEnd(_ offset: Int) -> Int
+    func GetLineEnding(_ offset: Int) -> Int
+}
+
+/// Trie of lowercased literal prefixes for keyword dispatch;
+/// leaves carry the alternative indices whose required prefix ends there.
+final class KeywordTrieNode {
+    var Children: [Int: KeywordTrieNode] = [:]
+    var Alternatives: [Int] = []
+    /// Alternatives that must always be attempted (no literal start,
+    /// regex-led, or nullable), as a bit mask.
+    private(set) var AlwaysMask: UInt64 = 0
+    /// Any literal starts with whitespace: the post-whitespace probe
+    /// is then unsafe (the token could start inside the run).
+    private(set) var HasWhitespaceLiteral = false
+
+    init() {}
+
+    init(_ alwaysMask: UInt64, _ hasWhitespaceLiteral: Bool) {
+        AlwaysMask = alwaysMask
+        HasWhitespaceLiteral = hasWhitespaceLiteral
+    }
+
+    static func Build(_ literals: [(String, Int)], _ alwaysMask: UInt64, _ hasWhitespaceLiteral: Bool) -> KeywordTrieNode {
+        let root = KeywordTrieNode(alwaysMask, hasWhitespaceLiteral)
+        for kv in literals {
+            if kv.0.isEmpty { continue }
+            var node = root
+            for ch in kv.0.utf16 {
+                let code = Int(ToLowerInvariant(ch))
+                if let child = node.Children[code] {
+                    node = child
+                } else {
+                    let child = KeywordTrieNode()
+                    node.Children[code] = child
+                    node = child
+                }
+            }
+            if !node.Alternatives.contains(kv.1) { node.Alternatives.append(kv.1) }
+        }
+        return root
+    }
+}
+
+typealias CreateTerminalFunc = (NodeStructure, String, Int, Int) -> GreenNode
+typealias DfaMatcher = (ITextDocument, Int) -> String?
+typealias ParseElementFunc = (ITextDocument, Int, SpatialCSTIndex, ParserContext) throws -> ParseResult?
+
+enum ParserExtensions {
+    /// Keyword dispatch: a bit mask of alternatives whose literal
+    /// prefix extends the text at the offset. UlongMaxValue means "attempt
+    /// everything" (no trie, or nothing can be ruled out).
+    static func KeywordCandidates(_ root: KeywordTrieNode?, _ text: ITextDocument, _ offset: Int, _ triviaCanMatch: ((ITextDocument, Int) -> Bool)?) -> UInt64 {
+        guard let root = root else { return UInt64.max }
+        var from = offset
+        if let triviaCanMatch = triviaCanMatch, triviaCanMatch(text, offset) {
+            // Trivia sits between the offset and the token: probe after the
+            // whitespace run, unless a whitespace-led literal exists or
+            // trivia could start there too.
+            if root.HasWhitespaceLiteral { return UInt64.max }
+            var p = offset
+            while p < text.Length && IsWhiteSpace(text[p]) { p += 1 }
+            if p == offset || triviaCanMatch(text, p) { return UInt64.max }
+            from = p
+        }
+        var mask = root.AlwaysMask
+        var node: KeywordTrieNode? = root
+        var i = from
+        while i < text.Length && node != nil {
+            node = node!.Children[Int(ToLowerInvariant(text[i]))]
+            if let n = node {
+                for alt in n.Alternatives where alt < 64 {
+                    mask |= UInt64(1) << UInt64(alt)
+                }
+            }
+            i += 1
+        }
+        return mask
+    }
+
+    static func MatchLiteral(_ text: ITextDocument, _ offset: Int, _ literal: String, _ literalLength: Int, _ ignoreCase: Bool = false) -> Bool {
+        if offset + literalLength > text.Length { return false }
+        return text.GetText(offset, literalLength).Equals(literal, ignoreCase)
+    }
+
+    static func MatchCharacter(_ text: ITextDocument, _ offset: Int, _ literal: Char, _ ignoreCase: Bool = false) -> Bool {
+        if offset >= text.Length { return false }
+        let segment = text[offset]
+        if ignoreCase {
+            return ToLowerInvariant(segment) == ToLowerInvariant(literal)
+        }
+        return segment == literal
+    }
+
+    static func MatchRegex(_ text: ITextDocument, _ offset: Int, _ regex: NSRegularExpression, _ matchedValue: inout String?) -> Bool {
+        matchedValue = ""
+        if offset >= text.Length { return false }
+        let lineEndingLength = text.GetLineEnding(offset)
+        if lineEndingLength <= 0 { return false }
+        let lineText = text.GetText(offset, lineEndingLength)
+        if lineText.Length <= 0 { return false }
+        let slice = lineText.ToString()
+        let ns = slice as NSString
+        if let match = regex.firstMatch(in: slice, range: NSRange(location: 0, length: ns.length)), match.range.location == 0 {
+            matchedValue = ns.substring(with: match.range)
+            return true
+        }
+        return false
+    }
+
+    static func MatchAndAddCharacter(
+        _ text: ITextDocument,
+        _ parser: IParserRunner,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ uniqueId: Int,
+        _ lit: Char,
+        _ esc: String,
+        _ ignoreCase: Bool,
+        _ currentOffset: inout Int,
+        _ hasCommitted: inout Bool,
+        _ localMaxOffset: inout Int,
+        _ results: inout [GreenNode?],
+        _ lastStructuralResultsCount: Int,
+        _ panicked: inout Bool,
+        _ isRoot: Bool,
+        _ ctx: ParserContext,
+        _ expectedMsg: String,
+        _ failRes: inout ParseResult?
+    ) throws -> Bool {
+        failRes = nil
+        if panicked { return true }
+
+        localMaxOffset = Max(localMaxOffset, currentOffset + 1)
+        if MatchCharacter(text, currentOffset, lit, ignoreCase) {
+            let matchedText = ignoreCase ? text.GetText(currentOffset, 1).ToString() : esc
+            results.append(createTerminal(NodeStructure.Literal, matchedText, ruleId, 1))
+            currentOffset += 1
+            hasCommitted = true
+            return true
+        }
+        let committed = hasCommitted || isRoot
+        return try TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, &localMaxOffset, &results, lastStructuralResultsCount, &currentOffset, &panicked, committed, ctx, &failRes)
+    }
+
+    static func MatchAndAddLiteral(
+        _ text: ITextDocument,
+        _ parser: IParserRunner,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ uniqueId: Int,
+        _ lit: String,
+        _ litLen: Int,
+        _ ignoreCase: Bool,
+        _ currentOffset: inout Int,
+        _ hasCommitted: inout Bool,
+        _ localMaxOffset: inout Int,
+        _ results: inout [GreenNode?],
+        _ lastStructuralResultsCount: Int,
+        _ panicked: inout Bool,
+        _ isRoot: Bool,
+        _ ctx: ParserContext,
+        _ expectedMsg: String,
+        _ failRes: inout ParseResult?
+    ) throws -> Bool {
+        failRes = nil
+        if panicked { return true }
+
+        localMaxOffset = Max(localMaxOffset, currentOffset + litLen)
+        if MatchLiteral(text, currentOffset, lit, litLen, ignoreCase) {
+            let matchedText = ignoreCase ? text.GetText(currentOffset, litLen).ToString() : lit
+            results.append(createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen))
+            currentOffset += litLen
+            hasCommitted = true
+            return true
+        }
+        let committed = hasCommitted || isRoot
+        return try TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, &localMaxOffset, &results, lastStructuralResultsCount, &currentOffset, &panicked, committed, ctx, &failRes)
+    }
+
+    static func MatchAndAddDfa(
+        _ text: ITextDocument,
+        _ parser: IParserRunner,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ uniqueId: Int,
+        _ dfaId: Int,
+        _ structure: NodeStructure,
+        _ matcher: DfaMatcher,
+        _ currentOffset: inout Int,
+        _ hasCommitted: inout Bool,
+        _ localMaxOffset: inout Int,
+        _ results: inout [GreenNode?],
+        _ lastStructuralResultsCount: Int,
+        _ panicked: inout Bool,
+        _ isRoot: Bool,
+        _ ctx: ParserContext,
+        _ expectedMsg: String,
+        _ failRes: inout ParseResult?
+    ) throws -> Bool {
+        failRes = nil
+        if panicked { return true }
+
+        let cacheKey = (Int64(currentOffset) << 32) | Int64(dfaId)
+        let useDfaCache = ctx.Options.EnableDfaCache
+        var mval: String?
+        if useDfaCache, let cached = ctx.DfaCache[cacheKey] {
+            mval = cached
+            // cached
+        } else if let matched = matcher(text, currentOffset) {
+            mval = matched
+            if useDfaCache { ctx.DfaCache.updateValue(matched, forKey: cacheKey) }
+        } else {
+            mval = nil
+            if useDfaCache { ctx.DfaCache.updateValue(nil, forKey: cacheKey) }
+        }
+
+        if let mval = mval {
+            let len = mval.utf16.count
+            results.append(createTerminal(structure, mval, ruleId, len))
+            currentOffset += len
+            hasCommitted = true
+            localMaxOffset = Max(localMaxOffset, currentOffset)
+            return true
+        }
+        let committed = hasCommitted || isRoot
+        return try TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, &localMaxOffset, &results, lastStructuralResultsCount, &currentOffset, &panicked, committed, ctx, &failRes)
+    }
+
+    static func MatchAndAddDfaStrict(
+        _ text: ITextDocument,
+        _ parser: IParserRunner,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ uniqueId: Int,
+        _ dfaId: Int,
+        _ matcher: DfaMatcher,
+        _ targetLiteral: String,
+        _ ignoreCase: Bool,
+        _ currentOffset: inout Int,
+        _ hasCommitted: inout Bool,
+        _ localMaxOffset: inout Int,
+        _ results: inout [GreenNode?],
+        _ lastStructuralResultsCount: Int,
+        _ panicked: inout Bool,
+        _ isRoot: Bool,
+        _ ctx: ParserContext,
+        _ expectedMsg: String,
+        _ failRes: inout ParseResult?
+    ) throws -> Bool {
+        failRes = nil
+        if panicked { return true }
+
+        let cacheKey = (Int64(currentOffset) << 32) | Int64(dfaId)
+        let useDfaCache = ctx.Options.EnableDfaCache
+        var mval: String?
+        if useDfaCache, let cached = ctx.DfaCache[cacheKey] {
+            mval = cached
+            // cached
+        } else if let matched = matcher(text, currentOffset) {
+            mval = matched
+            if useDfaCache { ctx.DfaCache.updateValue(matched, forKey: cacheKey) }
+        } else {
+            mval = nil
+            if useDfaCache { ctx.DfaCache.updateValue(nil, forKey: cacheKey) }
+        }
+
+        if let mval = mval {
+            if StringEquals(mval, targetLiteral, ignoreCase) {
+                let len = mval.utf16.count
+                results.append(createTerminal(NodeStructure.Literal, mval, ruleId, len))
+                currentOffset += len
+                hasCommitted = true
+                localMaxOffset = Max(localMaxOffset, currentOffset)
+                return true
+            }
+        }
+        let committed = hasCommitted || isRoot
+        return try TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, expectedMsg, &localMaxOffset, &results, lastStructuralResultsCount, &currentOffset, &panicked, committed, ctx, &failRes)
+    }
+
+    static func ParseAndAddElement(
+        _ text: ITextDocument,
+        _ parser: IParserRunner,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ uniqueId: Int,
+        _ parseFunc: ParseElementFunc,
+        _ memo: SpatialCSTIndex,
+        _ currentOffset: inout Int,
+        _ hasCommitted: inout Bool,
+        _ localMaxOffset: inout Int,
+        _ results: inout [GreenNode?],
+        _ lastStructuralResultsCount: Int,
+        _ panicked: inout Bool,
+        _ isRoot: Bool,
+        _ ctx: ParserContext,
+        _ expectedMsg: String,
+        _ failRes: inout ParseResult?
+    ) throws -> Bool {
+        failRes = nil
+        if panicked { return true }
+
+        let res = try parseFunc(text, currentOffset, memo, ctx)!
+        localMaxOffset = Max(localMaxOffset, res.DependencyLimit)
+        if res.Success {
+            if let node = res.Node, node.Width > 0 || node.Structure == NodeStructure.Eof {
+                results.append(node)
+            }
+            currentOffset = res.NewOffset
+            hasCommitted = true
+            return true
+        }
+        let committed = hasCommitted || isRoot
+        return try TryRecover(text, parser, createTerminal, currentOffset, ruleId, uniqueId, res.Error ?? expectedMsg, &localMaxOffset, &results, lastStructuralResultsCount, &currentOffset, &panicked, committed, ctx, &failRes)
+    }
+
+    static func SpeculativeMatchCharacter(
+        _ text: ITextDocument,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ lit: Char,
+        _ esc: String,
+        _ ignoreCase: Bool,
+        _ currentOffset: Int,
+        _ localMaxOffset: inout Int,
+        _ ctx: ParserContext,
+        _ parsedNode: inout GreenNode?,
+        _ newOffset: inout Int
+    ) -> Bool {
+        localMaxOffset = Max(localMaxOffset, currentOffset + 1)
+        if MatchCharacter(text, currentOffset, lit, ignoreCase) {
+            let matchedText = ignoreCase ? text.GetText(currentOffset, 1).ToString() : esc
+            parsedNode = createTerminal(NodeStructure.Literal, matchedText, ruleId, 1)
+            newOffset = currentOffset + 1
+            return true
+        }
+        parsedNode = nil
+        newOffset = currentOffset
+        return false
+    }
+
+    static func SpeculativeMatchLiteral(
+        _ text: ITextDocument,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ lit: String,
+        _ litLen: Int,
+        _ ignoreCase: Bool,
+        _ currentOffset: Int,
+        _ localMaxOffset: inout Int,
+        _ ctx: ParserContext,
+        _ parsedNode: inout GreenNode?,
+        _ newOffset: inout Int
+    ) -> Bool {
+        localMaxOffset = Max(localMaxOffset, currentOffset + litLen)
+        if MatchLiteral(text, currentOffset, lit, litLen, ignoreCase) {
+            let matchedText = ignoreCase ? text.GetText(currentOffset, litLen).ToString() : lit
+            parsedNode = createTerminal(NodeStructure.Literal, matchedText, ruleId, litLen)
+            newOffset = currentOffset + litLen
+            return true
+        }
+        parsedNode = nil
+        newOffset = currentOffset
+        return false
+    }
+
+    static func SpeculativeMatchDfa(
+        _ text: ITextDocument,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ dfaId: Int,
+        _ matcher: DfaMatcher,
+        _ currentOffset: Int,
+        _ localMaxOffset: inout Int,
+        _ ctx: ParserContext,
+        _ parsedNode: inout GreenNode?,
+        _ newOffset: inout Int
+    ) -> Bool {
+        let cacheKey = (Int64(currentOffset) << 32) | Int64(dfaId)
+        let useDfaCache = ctx.Options.EnableDfaCache
+        var mval: String?
+        if useDfaCache, let cached = ctx.DfaCache[cacheKey] {
+            mval = cached
+            // cached
+        } else if let matched = matcher(text, currentOffset) {
+            mval = matched
+            if useDfaCache { ctx.DfaCache.updateValue(matched, forKey: cacheKey) }
+        } else {
+            mval = nil
+            if useDfaCache { ctx.DfaCache.updateValue(nil, forKey: cacheKey) }
+        }
+
+        if let mval = mval {
+            let len = mval.utf16.count
+            parsedNode = createTerminal(NodeStructure.Token, mval, ruleId, len)
+            newOffset = currentOffset + len
+            localMaxOffset = Max(localMaxOffset, newOffset)
+            return true
+        }
+        parsedNode = nil
+        newOffset = currentOffset
+        localMaxOffset = Max(localMaxOffset, currentOffset + 1)
+        return false
+    }
+
+    static func SpeculativeMatchDfaStrict(
+        _ text: ITextDocument,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ dfaId: Int,
+        _ matcher: DfaMatcher,
+        _ targetLiteral: String,
+        _ ignoreCase: Bool,
+        _ currentOffset: Int,
+        _ localMaxOffset: inout Int,
+        _ ctx: ParserContext,
+        _ parsedNode: inout GreenNode?,
+        _ newOffset: inout Int
+    ) -> Bool {
+        let cacheKey = (Int64(currentOffset) << 32) | Int64(dfaId)
+        let useDfaCache = ctx.Options.EnableDfaCache
+        var mval: String?
+        if useDfaCache, let cached = ctx.DfaCache[cacheKey] {
+            mval = cached
+            // cached
+        } else if let matched = matcher(text, currentOffset) {
+            mval = matched
+            if useDfaCache { ctx.DfaCache.updateValue(matched, forKey: cacheKey) }
+        } else {
+            mval = nil
+            if useDfaCache { ctx.DfaCache.updateValue(nil, forKey: cacheKey) }
+        }
+
+        if let mval = mval {
+            if StringEquals(mval, targetLiteral, ignoreCase) {
+                let len = mval.utf16.count
+                parsedNode = createTerminal(NodeStructure.Literal, mval, ruleId, len)
+                newOffset = currentOffset + len
+                localMaxOffset = Max(localMaxOffset, newOffset)
+                return true
+            }
+        }
+        parsedNode = nil
+        newOffset = currentOffset
+        localMaxOffset = Max(localMaxOffset, currentOffset + 1)
+        return false
+    }
+
+    static func SpeculativeParseElement(
+        _ text: ITextDocument,
+        _ createTerminal: CreateTerminalFunc,
+        _ ruleId: Int,
+        _ parseFunc: ParseElementFunc,
+        _ memo: SpatialCSTIndex,
+        _ currentOffset: Int,
+        _ localMaxOffset: inout Int,
+        _ ctx: ParserContext,
+        _ parsedNode: inout GreenNode?,
+        _ newOffset: inout Int
+    ) throws -> Bool {
+        let res = try parseFunc(text, currentOffset, memo, ctx)!
+        localMaxOffset = Max(localMaxOffset, res.DependencyLimit)
+        if res.Success {
+            parsedNode = res.Node
+            newOffset = res.NewOffset
+            return true
+        }
+        parsedNode = nil
+        newOffset = currentOffset
+        return false
+    }
+
+    static func TryRecover(
+        _ text: ITextDocument,
+        _ parser: IParserRunner,
+        _ createTerminal: CreateTerminalFunc,
+        _ failStartOffset: Int,
+        _ ruleId: Int,
+        _ uniqueId: Int,
+        _ errorMsg: String,
+        _ localMaxOffset: inout Int,
+        _ results: inout [GreenNode?],
+        _ truncateResultsCount: Int,
+        _ currentOffsetRef: inout Int,
+        _ panicked: inout Bool,
+        _ hasCommitted: Bool,
+        _ ctx: ParserContext?,
+        _ failResult: inout ParseResult?
+    ) throws -> Bool {
+        failResult = nil
+        if let ctx = ctx, ctx.IsRecoveringSkip || !ctx.Options.EnableRecovery {
+            let r = ParseResult()
+            r.Success = false
+            r.Error = errorMsg
+            r.NewOffset = failStartOffset
+            r.DependencyLimit = localMaxOffset
+            r.RuleId = ruleId
+            failResult = r
+            return false
+        }
+
+        let shouldRecover = hasCommitted || (ctx != nil && ctx!.ForceRecover)
+
+        var recoveredOffset = -1
+        var recoveredRuleId = -1
+        // Sibling arrays never contain the rule itself, so no dedupe is needed
+        // for the initial fill; later stack-derived additions do overlap.
+        var candidateUniqueIds: [Int] = [uniqueId]
+        if let sibs = parser.RuleNextSiblings[uniqueId] {
+            candidateUniqueIds.append(contentsOf: sibs)
+        }
+        if shouldRecover, let ctx = ctx, let stack = ctx.ActiveRuleStack {
+            var sIdx = stack.count - 1
+            while sIdx >= 0 {
+                let parentId = stack[sIdx]
+                if parser.RuleIsLoop.contains(parentId) && !candidateUniqueIds.contains(parentId) {
+                    candidateUniqueIds.append(parentId)
+                }
+                if let parentSibs = parser.RuleNextSiblings[parentId] {
+                    for sibId in parentSibs where !candidateUniqueIds.contains(sibId) {
+                        candidateUniqueIds.append(sibId)
+                    }
+                }
+                sIdx -= 1
+            }
+        }
+
+        // Each uniqueId belongs to exactly one rule, so the mapped rule ids are distinct.
+        var candidateRuleIds: [Int] = []
+        for uid in candidateUniqueIds {
+            candidateRuleIds.append(parser.RuleIdMapping[uid] ?? uid)
+        }
+
+        if shouldRecover && !candidateRuleIds.isEmpty {
+            let recoveryMemo = SpatialCSTIndex()
+            let candidateCtx = ParserContext()
+            candidateCtx.Options = ctx?.Options ?? ParserOptions.Default
+            candidateCtx.CancellationToken = ctx?.CancellationToken ?? CancellationToken.None
+            if let ctx = ctx, let stack = ctx.ActiveRuleStack {
+                candidateCtx.ActiveRuleStack = Array(stack)
+            }
+            candidateCtx.IsRecoveringSkip = true
+
+            var maxScanDep = failStartOffset
+            var i = failStartOffset
+            while i <= text.Length {
+                for candId in candidateRuleIds {
+                    let res = try parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx)
+                    if let res = res, res.DependencyLimit > maxScanDep { maxScanDep = res.DependencyLimit }
+                    if let res = res, res.Success && res.Error == nil && (res.NewOffset > i || i == text.Length) {
+                        recoveredOffset = i
+                        recoveredRuleId = candId
+                        break
+                    }
+                }
+                if recoveredOffset != -1 { break }
+                i += 1
+            }
+            localMaxOffset = Max(localMaxOffset, recoveredOffset != -1 ? maxScanDep : text.Length)
+        }
+
+        if recoveredOffset != -1 {
+            let len = recoveredOffset - failStartOffset
+
+            // Refine only from the failed rule and its statically known next siblings.
+            // Accumulated expected-path state depends on exploration history, which
+            // would make the message differ between parses of the same text.
+            var msgRuleIds: [Int] = [uniqueId]
+            if let msgSibs = parser.RuleNextSiblings[uniqueId] {
+                msgRuleIds.append(contentsOf: msgSibs)
+            }
+            var msgDescriptions: [String] = []
+            for uid in msgRuleIds {
+                if let templates = parser.RuleExpectations[uid] {
+                    for t in templates {
+                        if let d = t.Description, !d.isEmpty, !msgDescriptions.contains(d) {
+                            msgDescriptions.append(d)
+                        }
+                    }
+                }
+            }
+
+            var elementName = "parser"
+            if let ownTemplates = parser.RuleExpectations[uniqueId], !ownTemplates.isEmpty, let en = ownTemplates[0].ElementName, !en.isEmpty {
+                elementName = en
+            }
+
+            var unexpected: String
+            var messageDependencyEnd: Int
+            if recoveredOffset > failStartOffset {
+                unexpected = text.GetText(failStartOffset, len).ToString().trimmingCharacters(in: .whitespacesAndNewlines)
+                messageDependencyEnd = recoveredOffset
+            } else {
+                // Look ahead only as far as the next token instead of materializing
+                // the whole remaining document.
+                var scan = failStartOffset
+                while scan < text.Length && IsWhiteSpace(text[scan]) { scan += 1 }
+                let tokenStart = scan
+                while scan < text.Length && !IsWhiteSpace(text[scan]) { scan += 1 }
+                unexpected = scan > tokenStart ? text.GetText(tokenStart, scan - tokenStart).ToString() : "EOF"
+                messageDependencyEnd = scan
+            }
+            // The message embeds this text, so the cached result must declare the
+            // dependency: an edit inside the quoted snippet would otherwise leave a
+            // stale message in a memoized error.
+            localMaxOffset = Max(localMaxOffset, messageDependencyEnd)
+
+            var refinedErrorMsg = errorMsg
+            if msgDescriptions.count > 1 {
+                refinedErrorMsg = "Expected one of: \(msgDescriptions.joined(separator: ", ")), got '\(unexpected)'"
+            } else if msgDescriptions.count == 1 {
+                let expectedDesc = msgDescriptions[0]
+                let prefix = expectedDesc.lowercased().hasPrefix("expected") ? "" : "Expected "
+                refinedErrorMsg = "\(prefix)\(expectedDesc), got '\(unexpected)'"
+            }
+
+            // No absolute offsets in the node text: shared nodes are shifted on later
+            // edits but their embedded message cannot be, so offsets would go stale.
+            // The error node's position/width and the ParseError fields encode them.
+            let msg = "Syntax Error in \(elementName): \(refinedErrorMsg)"
+            if let ctx = ctx {
+                // Payload only: build it lazily so failed recovery scans pay nothing.
+                var expectedRules: [ExpectedRule]? = nil
+                if ctx.Options.PopulateExpectedRules {
+                    var rules: [ExpectedRule] = []
+                    var expectedSeen: [String] = []
+                    for uid in candidateUniqueIds {
+                        if let templates = parser.RuleExpectations[uid] {
+                            for t in templates {
+                                let key = "\(t.RuleId)|\(t.Description ?? "")|\(t.ElementName ?? "")"
+                                if !expectedSeen.contains(key) {
+                                    expectedSeen.append(key)
+                                    let er = ExpectedRule()
+                                    er.RuleId = t.RuleId
+                                    er.Description = t.Description
+                                    er.ElementName = t.ElementName
+                                    rules.append(er)
+                                }
+                            }
+                        }
+                    }
+                    expectedRules = rules
+                }
+                let err = ParseError()
+                err.Message = msg
+                err.Offset = failStartOffset
+                err.RecoveredOffset = recoveredOffset
+                err.ExpectedRules = expectedRules
+                ctx.RecoveredErrors.append(err)
+            }
+            let errNode = createTerminal(NodeStructure.ErrorNode, msg, 0, recoveredOffset - failStartOffset)
+            results.append(errNode)
+
+            if recoveredRuleId == ruleId {
+                let res = try parser.ParseRule(ruleId, text, recoveredOffset, SpatialCSTIndex(), ctx!)
+                if let res = res, let node = res.Node {
+                    results.append(node)
+                }
+                currentOffsetRef = res != nil ? res!.NewOffset : recoveredOffset
+                panicked = false
+                return true
+            }
+
+            currentOffsetRef = recoveredOffset
+            // Continue with the remaining rules of the element at the recovered
+            // offset instead of skipping them. The rule sequence is finite, so
+            // this always terminates.
+            panicked = false
+            return true
+        }
+
+        let fail = ParseResult()
+        fail.Success = false
+        fail.Error = errorMsg
+        fail.NewOffset = failStartOffset
+        fail.DependencyLimit = localMaxOffset
+        fail.RuleId = ruleId
+        failResult = fail
+        return false
+    }
+}
+
+final class StringTextDocument: ITextDocument {
+    let _text: String
+    let _units: [UInt16]
+
+    init(_ text: String) {
+        _text = text
+        _units = Array(text.utf16)
+    }
+
+    var Length: Int { _units.count }
+
+    static func FindDiff(_ oldText: ITextDocument, _ newText: ITextDocument) -> (editOffset: Int, removedLength: Int, insertedLength: Int) {
+        let oldUnits: [UInt16] = oldText is StringTextDocument ? (oldText as! StringTextDocument)._units : Array(oldText.GetText(0, oldText.Length)._units)
+        let newUnits: [UInt16] = newText is StringTextDocument ? (newText as! StringTextDocument)._units : Array(newText.GetText(0, newText.Length)._units)
+        return FindDiff(oldUnits, newUnits)
+    }
+
+    static func FindDiff(_ oldUnits: [UInt16], _ newUnits: [UInt16]) -> (editOffset: Int, removedLength: Int, insertedLength: Int) {
+        var prefix = 0
+        while prefix < oldUnits.count && prefix < newUnits.count && oldUnits[prefix] == newUnits[prefix] {
+            prefix += 1
+        }
+        let oldLen = oldUnits.count - prefix
+        let newLen = newUnits.count - prefix
+        var suffix = 0
+        while suffix < oldLen && suffix < newLen && oldUnits[oldUnits.count - 1 - suffix] == newUnits[newUnits.count - 1 - suffix] {
+            suffix += 1
+        }
+        return (prefix, oldLen - suffix, newLen - suffix)
+    }
+
+    func GetText(_ start: Int, _ length: Int) -> CharMemory {
+        CharMemory(_units: _units[start..<(start + length)])
+    }
+
+    subscript(_ index: Int) -> Char { _units[index] }
+
+    func GetLineEnd(_ offset: Int) -> Int {
+        if offset < 0 { return 0 }
+        if offset >= _units.count { return _units.count }
+        var i = offset
+        while i < _units.count {
+            let c = _units[i]
+            if c == 13 || c == 10 { return i }
+            i += 1
+        }
+        return _units.count
+    }
+
+    func GetLineEnding(_ offset: Int) -> Int {
+        if offset < 0 || offset >= _units.count { return 0 }
+        return GetLineEnd(offset) - offset
+    }
+
+    func ToString() -> String { _text }
+}
+
+/// One expected-rule entry: both the static table data and the
+/// per-error payload.
+final class ExpectedRule {
+    var RuleId: Int = 0
+    var Description: String?
+    var ElementName: String?
+
+    init() {}
+
+    init(_ ruleId: Int, _ description: String?, _ elementName: String?) {
+        RuleId = ruleId
+        Description = description
+        ElementName = elementName
+    }
+}
+
+final class ParseError {
+    var Message: String?
+    var Offset: Int = 0
+    var RecoveredOffset: Int?
+    var ExpectedRules: [ExpectedRule]?
+}
+
+final class ParseResult {
+    var Success = false
+    var Node: GreenNode?
+    var NewOffset = 0
+    var Error: String?
+    var RuleId = 0
+    // Nil when the element parse produced no recovered errors: this is
+    // created for every element parse, so an eager empty list is pure garbage.
+    var RecoveredErrors: [ParseError]?
+    var DependencyLimit = 0
+    private var _redNodeCache: RedNode?
+
+    var Root: RedNode? {
+        if let cached = _redNodeCache { return cached }
+        if Node == nil { return nil }
+        _redNodeCache = RedNode.CreateRedNode(Node!, nil, 0)
+        return _redNodeCache
+    }
+}
+
+enum NodeStructure: Hashable {
+    case Literal
+    case Token
+    case Eof
+    case ErrorNode
+    case ZeroOrMore
+    case OneOrMore
+    case Node
+}
+
+class GreenNode {
+    var Id: Int = 0
+    var Structure: NodeStructure
+    var Value: Any?
+    var RuleId: Int = 0
+    var Width: Int = 0
+
+    var TypeObject: Any { fatalError("abstract") }
+
+    private static var _nextGreenNodeId: Int = 0
+
+    /// Query cache (C# keeps it in a ConditionalWeakTable keyed by this node).
+    var _queryCache: [String: [RelativeQueryMatch]] = [:]
+
+    init(_ value: Any?, _ ruleId: Int, _ width: Int, _ structure: NodeStructure) {
+        GreenNode._nextGreenNodeId += 1
+        Id = GreenNode._nextGreenNodeId
+        Value = value
+        RuleId = ruleId
+        Width = width
+        Structure = structure
+    }
+
+    func CreateWith(_ structure: NodeStructure, _ value: Any?, _ width: Int) -> GreenNode { fatalError("abstract") }
+    func CreateRedNode(_ parent: RedNode?, _ offset: Int) -> RedNode { fatalError("abstract") }
+
+    func ReplaceChild(_ oldChild: GreenNode?, _ newChild: GreenNode?) -> GreenNode {
+        if let list = Value as? [GreenNode?] {
+            var newList: [GreenNode?] = []
+            var wDiff = 0
+            var found = false
+            for child in list {
+                if !found && child === oldChild {
+                    if let newChild = newChild { newList.append(newChild) }
+                    wDiff = (newChild?.Width ?? 0) - (oldChild?.Width ?? 0)
+                    found = true
+                } else {
+                    newList.append(child)
+                }
+            }
+            if found {
+                return CreateWith(Structure, newList, Width + wDiff)
+            }
+        }
+        return self
+    }
+
+    func ReplaceChildAt(_ index: Int, _ newChild: GreenNode?) -> GreenNode {
+        if var list = Value as? [GreenNode?] {
+            if index < 0 || index >= list.count { return self }
+            let oldChild = list[index]
+            list[index] = newChild
+            let wDiff = (newChild?.Width ?? 0) - (oldChild?.Width ?? 0)
+            return CreateWith(Structure, list, Width + wDiff)
+        }
+        return self
+    }
+
+    func EnsureTerminal() -> String {
+        if let s = Value as? String { return s }
+        fatalError("This operation is only valid on a terminal token.")
+    }
+
+    func AsText() -> String { EnsureTerminal() }
+    func AsLiteral() -> String { EnsureTerminal() }
+    func AsInteger() -> Int { Int(EnsureTerminal())! }
+    func AsFloat() -> Float { Float(EnsureTerminal())! }
+    func AsByte() -> UInt8 { UInt8(EnsureTerminal())! }
+    func AsSByte() -> Int8 { Int8(EnsureTerminal())! }
+    func AsInt16() -> Int16 { Int16(EnsureTerminal())! }
+    func AsUInt16() -> UInt16 { UInt16(EnsureTerminal())! }
+    func AsInt32() -> Int32 { Int32(EnsureTerminal())! }
+    func AsUInt32() -> UInt32 { UInt32(EnsureTerminal())! }
+    func AsInt64() -> Int64 { Int64(EnsureTerminal())! }
+    func AsUInt64() -> UInt64 { UInt64(EnsureTerminal())! }
+    func AsSingle() -> Float { Float(EnsureTerminal())! }
+    func AsDouble() -> Double { Double(EnsureTerminal())! }
+    func AsBoolean() -> Bool {
+        let text = EnsureTerminal().trimmingCharacters(in: .whitespaces).lowercased()
+        if text == "true" { return true }
+        if text == "false" { return false }
+        fatalError("Invalid boolean literal: \(text)")
+    }
+}
+
+/// C# has GreenNode and GreenNode<TNodeType> side by side; Swift has no
+/// overloading by generic arity on one name, so the generic one is
+/// TypedGreenNode (same choice as the Dart and Java ports).
+class TypedGreenNode<TNodeType: Equatable>: GreenNode {
+    let `Type`: TNodeType
+
+    override var TypeObject: Any { self.Type }
+
+    init(_ value: Any?, _ ruleId: Int, _ width: Int, _ type: TNodeType, _ structure: NodeStructure) {
+        self.Type = type
+        super.init(value, ruleId, width, structure)
+    }
+}
+
+struct GreenNodeKey<TNodeType: Hashable>: Hashable {
+    let `Type`: TNodeType
+    let Structure: NodeStructure
+    let Width: Int
+    let Value: Any?
+
+    init(_ type: TNodeType, _ structure: NodeStructure, _ width: Int, _ value: Any?) {
+        self.Type = type
+        Structure = structure
+        Width = width
+        Value = value
+    }
+
+    static func == (lhs: GreenNodeKey<TNodeType>, rhs: GreenNodeKey<TNodeType>) -> Bool {
+        if lhs.Type != rhs.Type || lhs.Structure != rhs.Structure || lhs.Width != rhs.Width {
+            return false
+        }
+        let v1 = lhs.Value
+        let v2 = rhs.Value
+        if v1 == nil && v2 == nil { return true }
+        if v1 == nil || v2 == nil { return false }
+        if let s1 = v1 as? String, let s2 = v2 as? String {
+            return s1.utf16.elementsEqual(s2.utf16)
+        }
+        if let l1 = v1 as? [GreenNode?], let l2 = v2 as? [GreenNode?] {
+            if l1.count != l2.count { return false }
+            for i in 0..<l1.count {
+                let e1 = l1[i]
+                let e2 = l2[i]
+                if e1 == nil && e2 == nil { continue }
+                if e1 == nil || e2 == nil || e1!.Id != e2!.Id { return false }
+            }
+            return true
+        }
+        return String(describing: v1!) == String(describing: v2!)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(self.Type)
+        hasher.combine(Structure)
+        hasher.combine(Width)
+        if let s = Value as? String {
+            hasher.combine(s)
+        } else if let list = Value as? [GreenNode?] {
+            for child in list {
+                hasher.combine(child != nil ? child!.Id : 0)
+            }
+        } else if let v = Value {
+            hasher.combine(String(describing: v))
+        }
+    }
+}
+
+final class CSTNode {
+    var RuleId: Int = 0
+    var Start: Int = 0
+    var End: Int = 0
+    var DependencyLimit: Int = 0
+    var Result: ParseResult?
+}
+
+class SpatialCSTIndex {
+    var NodesByOffset: [Int: [Int: CSTNode]] = [:]
+    var TotalNodes: Int = 0
+    var LastDiscardedNodes: [CSTNode] = []
+
+    func Has(_ ruleId: Int, _ offset: Int) -> Bool {
+        if let ruleMap = NodesByOffset[offset] {
+            return ruleMap[ruleId] != nil
+        }
+        return false
+    }
+
+    func Get(_ ruleId: Int, _ offset: Int) -> ParseResult? {
+        if let ruleMap = NodesByOffset[offset] {
+            if let node = ruleMap[ruleId] {
+                return node.Result
+            }
+        }
+        return nil
+    }
+
+    func TryGet(_ ruleId: Int, _ offset: Int, _ cached: inout ParseResult?) -> Bool {
+        if let ruleMap = NodesByOffset[offset] {
+            if let node = ruleMap[ruleId] {
+                cached = node.Result
+                return true
+            }
+        }
+        cached = nil
+        return false
+    }
+
+    func Set(_ ruleId: Int, _ offset: Int, _ result: ParseResult) {
+        let dependencyLimit = result.DependencyLimit
+        let node = CSTNode()
+        node.RuleId = ruleId
+        node.Start = offset
+        node.End = result.NewOffset
+        node.DependencyLimit = dependencyLimit
+        node.Result = result
+        if NodesByOffset[offset] == nil {
+            NodesByOffset[offset] = [:]
+        }
+        if NodesByOffset[offset]![ruleId] == nil {
+            TotalNodes += 1
+        }
+        NodesByOffset[offset]![ruleId] = node
+    }
+
+    func Clear() {
+        NodesByOffset.removeAll()
+        TotalNodes = 0
+        LastDiscardedNodes.removeAll()
+    }
+
+    func EvictTainted() {
+        var nextNodesByOffset: [Int: [Int: CSTNode]] = [:]
+        var nextTotalNodes = 0
+        for (startOffset, ruleMap) in NodesByOffset {
+            for (ruleId, node) in ruleMap {
+                let res = node.Result
+                if res == nil || !res!.Success || res!.Error != nil || (res!.RecoveredErrors != nil && !res!.RecoveredErrors!.isEmpty) {
+                    continue
+                }
+                nextNodesByOffset[startOffset, default: [:]][ruleId] = node
+                nextTotalNodes += 1
+            }
+        }
+        NodesByOffset = nextNodesByOffset
+        TotalNodes = nextTotalNodes
+    }
+
+    func ApplyEdit(_ editOffset: Int, _ removedLength: Int, _ delta: Int) {
+        var nextNodesByOffset: [Int: [Int: CSTNode]] = [:]
+        var nextTotalNodes = 0
+        var discarded: [CSTNode] = []
+        for (_, ruleMap) in NodesByOffset {
+            for (ruleId, node) in ruleMap {
+                let dependencyLimit = node.DependencyLimit
+                // Case 1: Parse started before the edit point
+                if node.Start < editOffset {
+                    if dependencyLimit >= editOffset {
+                        discarded.append(node)
+                        continue // Overlaps with edit, discard
+                    }
+                    nextNodesByOffset[node.Start, default: [:]][ruleId] = node
+                    nextTotalNodes += 1
+                }
+                // Case 2: Parse started inside edited/deleted range
+                else if node.Start >= editOffset && node.Start < editOffset + removedLength {
+                    discarded.append(node)
+                    continue // Discard completely
+                }
+                // Case 3: Parse started after the edited/deleted range
+                else {
+                    let newStart = node.Start + delta
+                    let newEnd = node.End + delta
+                    let newDependencyLimit = node.DependencyLimit + delta
+                    let oldResult = node.Result!
+                    let shiftedResult = ParseResult()
+                    shiftedResult.Success = oldResult.Success
+                    shiftedResult.NewOffset = oldResult.NewOffset + delta
+                    shiftedResult.DependencyLimit = newDependencyLimit
+                    shiftedResult.Error = oldResult.Error
+                    shiftedResult.RuleId = oldResult.RuleId
+                    shiftedResult.Node = oldResult.Node // Identity copy! O(1) shifting under Red-Green design!
+                    shiftedResult.RecoveredErrors = oldResult.RecoveredErrors?.map { err in
+                        let e = ParseError()
+                        e.Message = err.Message
+                        e.Offset = err.Offset + delta
+                        return e
+                    } ?? []
+                    let shiftedNode = CSTNode()
+                    shiftedNode.RuleId = ruleId
+                    shiftedNode.Start = newStart
+                    shiftedNode.End = newEnd
+                    shiftedNode.DependencyLimit = newDependencyLimit
+                    shiftedNode.Result = shiftedResult
+                    nextNodesByOffset[newStart, default: [:]][ruleId] = shiftedNode
+                    nextTotalNodes += 1
+                }
+            }
+        }
+        NodesByOffset = nextNodesByOffset
+        TotalNodes = nextTotalNodes
+        LastDiscardedNodes = discarded
+    }
+}
+
+/// Write-buffering view over a SpatialCSTIndex: reads fall through
+/// to the parent, writes stay local until Commit. Mirrors the TS
+/// TransactionalMemo so a failed convergence candidate cannot poison the
+/// memo shared with the fallback parse.
+class TransactionalCSTIndex: SpatialCSTIndex {
+    private let _parent: SpatialCSTIndex
+
+    init(_ parent: SpatialCSTIndex) {
+        _parent = parent
+        super.init()
+    }
+
+    override func Has(_ ruleId: Int, _ offset: Int) -> Bool {
+        super.Has(ruleId, offset) || _parent.Has(ruleId, offset)
+    }
+
+    override func Get(_ ruleId: Int, _ offset: Int) -> ParseResult? {
+        super.Get(ruleId, offset) ?? _parent.Get(ruleId, offset)
+    }
+
+    override func TryGet(_ ruleId: Int, _ offset: Int, _ cached: inout ParseResult?) -> Bool {
+        if super.TryGet(ruleId, offset, &cached) { return true }
+        return _parent.TryGet(ruleId, offset, &cached)
+    }
+
+    func Commit() {
+        for (offset, ruleMap) in NodesByOffset {
+            for (ruleId, node) in ruleMap {
+                _parent.Set(ruleId, offset, node.Result!)
+            }
+        }
+    }
+}
+
+/// C# System.Threading.CancellationToken: the minimal stand-in for the
+/// members the runtime uses.
+final class CancellationToken {
+    static let None = CancellationToken(false)
+    private var _cancelled: Bool
+
+    init(_ cancelled: Bool) {
+        _cancelled = cancelled
+    }
+
+    var IsCancellationRequested: Bool { _cancelled }
+
+    func Cancel() {
+        _cancelled = true
+    }
+
+    func ThrowIfCancellationRequested() throws {
+        if _cancelled { throw OperationCanceledException() }
+    }
+}
+
+/// C# OperationCanceledException.
+struct OperationCanceledException: Error {}
+
+/// ParserContext and IncrementalParser have members named CancellationToken;
+/// a member shadows its type inside the class, so the type is referenced
+/// through this alias there (the Dart port needs the same workaround).
+typealias CancellationTokenType = CancellationToken
+
+/// A runtime contract violation (C# InvalidOperationException).
+struct ParserError: Error {
+    let message: String
+}
+
+/// One queued edit kept by IncrementalParser: Offset is in sequence
+/// coordinates (relative to the document after the preceding queued edits),
+/// BaseStart/BaseEnd are the same span in the memo's coordinates.
+struct PendingEdit {
+    let Offset: Int
+    let RemovedLength: Int
+    let InsertedLength: Int
+    var Delta: Int { InsertedLength - RemovedLength }
+    let BaseStart: Int
+    let BaseEnd: Int
+
+    init(_ offset: Int, _ removedLength: Int, _ insertedLength: Int, _ baseStart: Int) {
+        Offset = offset
+        RemovedLength = removedLength
+        InsertedLength = insertedLength
+        BaseStart = baseStart
+        BaseEnd = baseStart + removedLength
+    }
+}
+
+enum MemoOffsetMap {
+    /// Inverse-maps an offset through queued edits (newest first).
+    static func ToBase(_ pending: [PendingEdit], _ offset: Int) -> Int {
+        var o = offset
+        var i = pending.count - 1
+        while i >= 0 {
+            let p = pending[i]
+            if o >= p.Offset + p.InsertedLength {
+                o -= p.Delta
+            } else if o > p.Offset {
+                o = p.Offset // inside inserted text: clamp
+            }
+            i -= 1
+        }
+        return o
+    }
+}
+
+/// Memo view used while edits are queued instead of applied:
+/// lookups translate current offsets back into the memo's coordinate space
+/// and are rejected when the entry could have observed edited text. Writes
+/// stay in this view and are discarded with it, so the shared memo is never
+/// poisoned by a candidate parse. Mirrors the TS TranslatedMemo.
+class TranslatedCSTIndex: SpatialCSTIndex {
+    private let _inner: SpatialCSTIndex
+    private let _pending: [PendingEdit]
+
+    init(_ inner: SpatialCSTIndex, _ pending: [PendingEdit]) {
+        _inner = inner
+        _pending = pending
+        super.init()
+    }
+
+    private func IsInvalid(_ start: Int, _ dependencyLimit: Int) -> Bool {
+        for p in _pending {
+            if start < p.BaseStart {
+                if dependencyLimit >= p.BaseStart { return true }
+            } else if start < p.BaseEnd {
+                return true
+            }
+        }
+        return false
+    }
+
+    override func TryGet(_ ruleId: Int, _ offset: Int, _ cached: inout ParseResult?) -> Bool {
+        if super.TryGet(ruleId, offset, &cached) { return true }
+
+        let baseOffset = MemoOffsetMap.ToBase(_pending, offset)
+        var entryRef: ParseResult? = nil
+        if !_inner.TryGet(ruleId, baseOffset, &entryRef) {
+            cached = nil
+            return false
+        }
+        let entry = entryRef!
+        if IsInvalid(baseOffset, entry.DependencyLimit) {
+            cached = nil
+            return false
+        }
+
+        var shift = 0
+        for p in _pending {
+            if p.BaseStart <= baseOffset { shift += p.Delta }
+        }
+        // The mapping is ambiguous at edit boundaries: only serve the entry
+        // if it actually starts here in the current document.
+        if baseOffset + shift != offset {
+            cached = nil
+            return false
+        }
+        if shift == 0 {
+            cached = entry
+            return true
+        }
+        let shifted = ParseResult()
+        shifted.Success = entry.Success
+        shifted.Node = entry.Node
+        shifted.NewOffset = entry.NewOffset + shift
+        shifted.Error = entry.Error
+        shifted.RuleId = entry.RuleId
+        shifted.DependencyLimit = entry.DependencyLimit + shift
+        shifted.RecoveredErrors = entry.RecoveredErrors?.map { err in
+            let e = ParseError()
+            e.Message = err.Message
+            e.Offset = err.Offset + shift
+            e.RecoveredOffset = err.RecoveredOffset != nil ? err.RecoveredOffset! + shift : nil
+            return e
+        }
+        cached = shifted
+        return true
+    }
+}
+
+enum IncrementalMode {
+    case None
+    case PackratMemo
+    case Convergence
+    case Both
+}
+
+final class ParserOptions {
+    /// Shared default instance. Contexts and parsers point here
+    /// unless a caller assigns their own; mutate a private copy instead of
+    /// this instance to change one parse's behavior.
+    static let Default = ParserOptions()
+    /// Attempt to recover from syntax errors instead of failing the parse.
+    var EnableRecovery = true
+    /// Populate ExpectedRules on recovered ParseErrors (diagnostic payload only).
+    var PopulateExpectedRules = true
+    /// Cache DFA matches by (offset, dfa) for the duration of a parse.
+    var EnableDfaCache = true
+}
+
+// __PROFILER_START__
+/// C# Stopwatch.Frequency: the clock is monotonic uptime in nanoseconds.
+let StopwatchFrequency: Int64 = 1_000_000_000
+func GetTimestamp() -> Int64 { Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000) }
+
+/// Timing node for ParserContext.Profile: one per element parse call.
+final class ProfilerNode {
+    var Name: String?
+    var Offset: Int = 0
+    var StartTicks: Int64 = 0
+    var DurationTicks: Int64 = 0
+    var SelfTicks: Int64 = 0
+    var CacheHit = false
+    var Children: [ProfilerNode] = []
+    var DurationMs: Double { Double(DurationTicks) * 1000.0 / Double(StopwatchFrequency) }
+    var SelfMs: Double { Double(SelfTicks) * 1000.0 / Double(StopwatchFrequency) }
+}
+// __PROFILER_END__
+
+final class ParserContext {
+    /// Points at the shared defaults unless the owning
+    /// IncrementalParser (or a direct caller) assigns its own.
+    var Options: ParserOptions = ParserOptions.Default
+    // __PROFILER_START__
+    /// Collect per-element timing into ProfileRoot (see ProfilerNode).
+    var Profile = false
+    var ProfileRoot: ProfilerNode?
+    var ProfileStack: [ProfilerNode] = []
+
+    func BeginProfile(_ name: String, _ offset: Int) -> ProfilerNode {
+        let node = ProfilerNode()
+        node.Name = name
+        node.Offset = offset
+        node.StartTicks = GetTimestamp()
+        if let last = ProfileStack.last {
+            last.Children.append(node)
+        } else {
+            ProfileRoot = node
+        }
+        ProfileStack.append(node)
+        return node
+    }
+
+    func EndProfile(_ node: ProfilerNode) {
+        let elapsed = GetTimestamp() - node.StartTicks
+        node.DurationTicks = elapsed
+        var childrenTicks: Int64 = 0
+        for child in node.Children { childrenTicks += child.DurationTicks }
+        node.SelfTicks = Max(Int64(0), elapsed - childrenTicks)
+        ProfileStack.removeLast()
+    }
+    // __PROFILER_END__
+    var ActiveRuleStack: [Int]? = []
+    var MaxOffset: Int = -1
+    var RecoveredErrors: [ParseError] = []
+    var IsRecoveringSkip = false
+    // True once any ancestor rule committed: mirrors forceRecover in the TS
+    // engine so recovery can fire inside a child element too.
+    var ForceRecover = false
+    var DfaCache: [Int64: String?] = [:]
+    /// Cooperative cancellation: the parse throws
+    /// OperationCanceledException when this token is cancelled. Checked at
+    /// every element entry (see CheckCancellation).
+    var CancellationToken: CancellationTokenType = CancellationTokenType.None
+    /// Offset where cancellation was last observed (diagnostics).
+    var CancelledAtOffset: Int = -1
+
+    func CheckCancellation(_ offset: Int) throws {
+        // A default token returns false without touching any state.
+        if CancellationToken.IsCancellationRequested {
+            CancelledAtOffset = offset
+            try CancellationToken.ThrowIfCancellationRequested()
+        }
+    }
+}
+
+/// One text change in sequence coordinates: each offset is relative
+/// to the document as it was after the preceding edits of the same batch.
+struct TextEdit {
+    let EditOffset: Int
+    let RemovedLength: Int
+    let InsertedLength: Int
+    var Delta: Int { InsertedLength - RemovedLength }
+
+    init(_ editOffset: Int, _ removedLength: Int, _ insertedLength: Int) {
+        EditOffset = editOffset
+        RemovedLength = removedLength
+        InsertedLength = insertedLength
+    }
+}
+
+protocol IParserRunner {
+    var RuleIdMapping: [Int: Int] { get }
+    var RuleNextSiblings: [Int: [Int]] { get }
+    var RuleIsLoop: Set<Int> { get }
+    var RuleExpectations: [Int: [ExpectedRule]] { get }
+    /// Maps a GreenNode type (the generated NodeType enum) to the
+    /// element id it was produced by. GreenNode.RuleId is not identity -
+    /// the node cache omits it - so candidate selection must use the type.
+    func TryGetElementRuleId(_ typeObject: Any?, _ elementId: inout Int) -> Bool
+
+    func Parse(_ text: ITextDocument, _ offset: Int, _ memo: SpatialCSTIndex, _ ctx: ParserContext) throws -> ParseResult?
+    func ParseRule(_ ruleId: Int, _ text: ITextDocument, _ offset: Int, _ memo: SpatialCSTIndex, _ ctx: ParserContext) throws -> ParseResult?
+}
+
+final class IncrementalParser {
+    private var _lastText: ITextDocument?
+    private var _memo = SpatialCSTIndex()
+    private var _lastResult: ParseResult?
+    // Offset where the last parse stopped failing, or -1 after a clean parse.
+    private var _failedParseEnd = -1
+    // Edits queued by ApplyEdit, consumed by the next Parse(parser). The
+    // text they lead to is kept separately so _lastText keeps describing
+    // the document _lastResult was produced from.
+    private var _pendingEdits: [TextEdit] = []
+    private var _pendingText: ITextDocument?
+    // Edits recorded but not yet applied to the memo (see TranslatedCSTIndex).
+    // Compaction applies them all at once, amortizing the O(memo) rebuild.
+    private var _pendingMemoEdits: [PendingEdit] = []
+    private static let MaxPendingMemoEdits = 8
+    /// Memo strategy, mirroring the TS IncrementalMode.
+    var Mode: IncrementalMode = .Both
+    /// Options assigned to every ParserContext this parser creates.
+    /// Defaults to the shared instance; assign a private copy to customize.
+    var Options: ParserOptions = ParserOptions.Default
+    private(set) var LastParseConverged = false
+    /// Cooperative cancellation for in-flight parses. When
+    /// cancelled, Parse throws OperationCanceledException and leaves the
+    /// parser ready for the next parse (the memo keeps only valid entries).
+    var CancellationToken: CancellationTokenType = CancellationTokenType.None
+    var Memo: SpatialCSTIndex { _memo }
+    var LastText: ITextDocument? { _lastText }
+
+    func Clear() {
+        _lastText = nil
+        _memo.Clear()
+        _lastResult = nil
+        _failedParseEnd = -1
+        _pendingEdits.removeAll()
+        _pendingText = nil
+        _pendingMemoEdits.removeAll()
+        LastParseConverged = false
+    }
+
+    /// Queue an edit. It is applied to the memo (and the document
+    /// advances) on the next Parse(parser) call, which runs the convergence
+    /// check for the whole queued batch. Do not mix with the Parse overloads
+    /// that take explicit edits.
+    func ApplyEdit(_ editOffset: Int, _ removedLength: Int, _ insertedLength: Int, _ newText: ITextDocument) {
+        _pendingEdits.append(TextEdit(editOffset, removedLength, insertedLength))
+        _pendingText = newText
+    }
+
+    /// Queue several edits at once; same pairing as ApplyEdit.
+    func ApplyEdits(_ edits: [TextEdit], _ newText: ITextDocument) {
+        _pendingEdits.append(contentsOf: edits)
+        _pendingText = newText
+    }
+
+    private func EnsureNoPendingEdits() throws {
+        if !_pendingEdits.isEmpty {
+            throw ParserError(message: "ApplyEdit queued edits: call Parse(parser) to consume them before parsing with explicit edits.")
+        }
+    }
+
+    /// Records an edit in sequence coordinates without touching the memo.
+    private func QueueMemoEdit(_ offset: Int, _ removedLength: Int, _ insertedLength: Int) {
+        let baseStart = MemoOffsetMap.ToBase(_pendingMemoEdits, offset)
+        _pendingMemoEdits.append(PendingEdit(offset, removedLength, insertedLength, baseStart))
+    }
+
+    /// Applies every queued edit to the memo in one pass (the O(memo) rebuild).
+    private func CompactPendingMemoEdits() {
+        if _pendingMemoEdits.isEmpty { return }
+        for p in _pendingMemoEdits {
+            if p.RemovedLength > 0 || p.InsertedLength > 0 {
+                // Sequence offsets: each ApplyEdit leaves the index in the
+                // coordinate space the next queued edit was expressed in.
+                // BaseStart is only for TranslatedCSTIndex's validity checks.
+                _memo.ApplyEdit(p.Offset, p.RemovedLength, p.Delta)
+            }
+        }
+        _pendingMemoEdits.removeAll()
+    }
+
+    /// Drops the memo (non-persistent modes); queued edits describe it, so they go too.
+    private func ResetMemo() {
+        _memo.Clear()
+        _pendingMemoEdits.removeAll()
+    }
+
+    func Parse(_ parser: IParserRunner, _ newText: String) throws -> ParseResult? {
+        try EnsureNoPendingEdits()
+        let newTextStr = StringTextDocument(newText)
+        if _lastText == nil {
+            return try Parse(parser, newTextStr, 0, 0, 0)
+        }
+        let diff = StringTextDocument.FindDiff(_lastText!, newTextStr)
+        return try Parse(parser, newTextStr, diff.editOffset, diff.removedLength, diff.insertedLength)
+    }
+
+    func Parse(_ parser: IParserRunner, _ newText: ITextDocument, _ editOffset: Int, _ removedLength: Int, _ insertedLength: Int) throws -> ParseResult? {
+        return try ParseEdits(parser, newText, [TextEdit(editOffset, removedLength, insertedLength)])
+    }
+
+    /// Parse a batch of edits applied since the previous parse. Edit
+    /// offsets are in sequence coordinates: each is relative to the document
+    /// after the preceding edits.
+    func ParseEdits(_ parser: IParserRunner, _ newText: ITextDocument, _ edits: [TextEdit]) throws -> ParseResult? {
+        do {
+            return try ParseCore(parser, newText, edits)
+        } catch is OperationCanceledException {
+            // The parse stopped mid-way. The memo is already in the new
+            // text's coordinates (queued edits are committed on fallback),
+            // but the tree is incomplete: treat it as a failed parse of the
+            // new text. A failedParseEnd of the text length makes the next
+            // edit evict tainted entries, keeping only valid ones.
+            _lastText = newText
+            _lastResult = nil
+            _failedParseEnd = newText.Length
+            LastParseConverged = false
+            throw OperationCanceledException()
+        }
+    }
+
+    private func ParseCore(_ parser: IParserRunner, _ newText: ITextDocument, _ edits: [TextEdit]) throws -> ParseResult? {
+        try EnsureNoPendingEdits()
+        LastParseConverged = false
+
+        // Baseline: full parse without the persistent memo (the memo is left untouched).
+        if Mode == .None {
+            let noneCtx = ParserContext()
+            noneCtx.Options = Options
+            noneCtx.CancellationToken = CancellationToken
+            let noneRes = try parser.Parse(newText, 0, SpatialCSTIndex(), noneCtx)
+            _lastText = newText
+            _lastResult = noneRes
+            return _lastResult
+        }
+
+        if _lastText == nil {
+            let context = ParserContext()
+            context.Options = Options
+            context.CancellationToken = CancellationToken
+            let res = try parser.Parse(newText, 0, _memo, context)
+            _lastText = newText
+            _lastResult = res
+            if res == nil || !res!.Success || res!.Error != nil || res!.Node == nil || res!.NewOffset < newText.Length || (res!.RecoveredErrors != nil && !res!.RecoveredErrors!.isEmpty) {
+                _failedParseEnd = res?.NewOffset ?? 0
+            } else {
+                _failedParseEnd = -1
+            }
+            if Mode == .Convergence { ResetMemo() }
+            return _lastResult
+        }
+
+        // Capture completeness before the edits update the memo state.
+        let lastParseComplete = _lastResult != nil &&
+            _lastResult!.Success &&
+            _lastResult!.Error == nil &&
+            (_lastResult!.RecoveredErrors == nil || _lastResult!.RecoveredErrors!.isEmpty) &&
+            _lastResult!.NewOffset == _lastText!.Length
+
+        // Span of the changed text in the previous text's coordinates. Edit
+        // offsets are relative to the document after the preceding edits, so
+        // each one maps back by subtracting their accumulated delta. Taking
+        // the raw min/max instead mixes coordinate spaces and overshoots the
+        // changed region, which made batched keystrokes miss the node they
+        // could re-parse.
+        var editStart = 0
+        var editEnd = 0
+        var delta = 0
+        if !edits.isEmpty {
+            var prefixDelta = 0
+            editStart = Int.max
+            editEnd = -1
+            for edit in edits {
+                let oldOffset = edit.EditOffset - prefixDelta
+                editStart = Min(editStart, oldOffset)
+                editEnd = Max(editEnd, oldOffset + edit.RemovedLength)
+                prefixDelta += edit.Delta
+            }
+            delta = prefixDelta
+
+            // Record the edits instead of applying them: the whole-memo
+            // rebuild is deferred and amortized (see CompactPendingMemoEdits).
+            for edit in edits {
+                if edit.RemovedLength > 0 || edit.InsertedLength > 0 {
+                    QueueMemoEdit(edit.EditOffset, edit.RemovedLength, edit.InsertedLength)
+                }
+            }
+        }
+
+        // Applying queued edits to the whole memo is the expensive part, so
+        // it is deferred: once enough edits accumulate they are compacted
+        // in one pass.
+        if _pendingMemoEdits.count >= IncrementalParser.MaxPendingMemoEdits {
+            CompactPendingMemoEdits()
+        }
+
+        // Entries in the failed tail (or produced via recovery/failure) can under-report
+        // DependencyLimit or encode context-dependent truncation, and survive edits that
+        // do not overlap them. An edit at or before the failure point can repair that
+        // tail, so evict only tainted (error/recovered) memo entries while preserving valid
+        // prefix nodes; an edit after it cannot affect the failure, so everything stays cached.
+        if _failedParseEnd >= 0 && editStart <= _failedParseEnd {
+            _memo.EvictTainted()
+        }
+
+        // --- CONVERGENCE CHECK START ---
+        let performConvergenceCheck = Mode == .Convergence || Mode == .Both
+        // Only converge from a complete previous parse: a partial/error tree
+        // has no trustworthy suffix to keep.
+        // The previous tree is the source of truth for what can be re-parsed:
+        // FindTreeCandidate picks the deepest node containing the whole changed
+        // span. The memo's LastDiscardedNodes describe the same region, but
+        // only the last edit's discards survive ApplyEdit, so a batch of edits
+        // would lose the candidate entirely.
+        var candidateElementId = -1
+        var candidateStart = 0
+        var candidateEnd = 0
+        if performConvergenceCheck && _lastResult != nil && _lastResult!.Node != nil && lastParseComplete &&
+            IncrementalParser.FindTreeCandidate(parser, _lastResult!.Node!, editStart, editEnd, &candidateElementId, &candidateStart, &candidateEnd) {
+            let candidateCtx = ParserContext()
+            candidateCtx.Options = Options
+            candidateCtx.CancellationToken = CancellationToken
+            // Reads fall through to the persistent memo while writes stay
+            // local: a failed candidate must not poison the fallback full
+            // parse below (context-dependent truncation, mixed coordinates),
+            // so the buffer is committed only once the patch is accepted.
+            // With queued memo edits the view also translates offsets; its
+            // writes are discarded with it (they are in current coordinates).
+            let candidateMemo: SpatialCSTIndex
+            var commitCandidate = false
+            if !_pendingMemoEdits.isEmpty {
+                candidateMemo = TranslatedCSTIndex(_memo, _pendingMemoEdits)
+                commitCandidate = false
+            } else {
+                candidateMemo = TransactionalCSTIndex(_memo)
+                commitCandidate = true
+            }
+            let result = try parser.ParseRule(candidateElementId, newText, candidateStart, candidateMemo, candidateCtx)
+            // A zero-width result is rejected: it can shrink trivia to
+            // nothing without re-checking the token boundary it was
+            // attached to (removing the space in "ZWrite On" made
+            // "ZWriteOn" parse cleanly).
+            if let result = result, result.Success && result.Error == nil && (result.RecoveredErrors == nil || result.RecoveredErrors!.isEmpty) && result.NewOffset > candidateStart &&
+                result.NewOffset == candidateEnd + delta {
+                let oldRoot = _lastResult!.Node!
+                var matched = false
+                var widthDelta = 0
+                let replacedRoot = IncrementalParser.ReplaceInGreenTree(
+                    oldRoot,
+                    0,
+                    candidateStart,
+                    candidateEnd - candidateStart,
+                    result.Node?.TypeObject,
+                    result.Node,
+                    &matched,
+                    &widthDelta
+                )
+
+                if matched && replacedRoot != nil {
+                    if commitCandidate { (candidateMemo as! TransactionalCSTIndex).Commit() }
+                    let finalResult = ParseResult()
+                    finalResult.Success = _lastResult!.Success
+                    finalResult.NewOffset = _lastResult!.NewOffset + delta
+                    finalResult.DependencyLimit = _lastResult!.DependencyLimit + delta
+                    finalResult.Error = _lastResult!.Error
+                    finalResult.RuleId = _lastResult!.RuleId
+                    finalResult.Node = replacedRoot
+                    finalResult.RecoveredErrors = _lastResult!.RecoveredErrors?.map { err in
+                        let e = ParseError()
+                        e.Message = err.Message
+                        e.Offset = err.Offset + delta
+                        return e
+                    } ?? []
+
+                    _lastText = newText
+                    _lastResult = finalResult
+                    _failedParseEnd = -1
+                    LastParseConverged = true
+                    if Mode == .Convergence { ResetMemo() }
+                    return finalResult
+                }
+            }
+        }
+        // --- CONVERGENCE CHECK END ---
+
+        // Run regular incremental parsing, the nodes didn't converge.
+        // The memo must be in current coordinates before a full parse writes into it.
+        CompactPendingMemoEdits()
+        let ctx = ParserContext()
+        ctx.Options = Options
+        ctx.CancellationToken = CancellationToken
+        let nextRes = try parser.Parse(newText, 0, _memo, ctx)
+        _lastText = newText
+        _lastResult = nextRes
+        // Remember where the parse stopped: an edit at or before this point
+        // drops the memo (see above), an edit after it keeps the prefix.
+        if nextRes == nil || !nextRes!.Success || nextRes!.Error != nil || nextRes!.Node == nil || nextRes!.NewOffset < newText.Length || (nextRes!.RecoveredErrors != nil && !nextRes!.RecoveredErrors!.isEmpty) {
+            _failedParseEnd = nextRes?.NewOffset ?? 0
+        } else {
+            _failedParseEnd = -1
+        }
+        if Mode == .Convergence { ResetMemo() }
+        return _lastResult
+    }
+
+    /// Consumes edits queued with ApplyEdit through the convergence
+    /// path, or re-parses the current document when nothing is queued.
+    func Parse(_ parser: IParserRunner) throws -> ParseResult? {
+        if !_pendingEdits.isEmpty {
+            let edits = _pendingEdits
+            let text = _pendingText!
+            _pendingEdits = []
+            _pendingText = nil
+            return try ParseEdits(parser, text, edits)
+        }
+        if _lastText == nil {
+            throw ParserError(message: "No document has been parsed yet. Call Parse(parser, document) first.")
+        }
+        // A re-parse reads the memo from offset 0: it must be current.
+        CompactPendingMemoEdits()
+        let ctx = ParserContext()
+        ctx.Options = Options
+        ctx.CancellationToken = CancellationToken
+        let nextRes = try parser.Parse(_lastText!, 0, _memo, ctx)
+        _lastResult = nextRes
+        return _lastResult
+    }
+
+    /// Deepest tree node that fully contains the changed span and maps
+    /// to an element. Mirrors the TS findTreeCandidate: walk down by the edit
+    /// start, then return the deepest non-zero-width ancestor containing the
+    /// whole span. GreenNode.RuleId is not identity (the node cache omits it),
+    /// so the element is resolved through the node type instead.
+    private static func FindTreeCandidate(_ parser: IParserRunner, _ root: GreenNode, _ editStart: Int, _ editEnd: Int, _ elementId: inout Int, _ start: inout Int, _ end: inout Int) -> Bool {
+        elementId = -1
+        start = 0
+        end = 0
+        var path: [(GreenNode, Int)] = []
+        var current: GreenNode? = root
+        var currentOffset = 0
+
+        while let cur = current, editStart >= currentOffset && editStart <= currentOffset + cur.Width {
+            path.append((cur, currentOffset))
+            var next: GreenNode? = nil
+            var nextOffset = currentOffset
+            if let children = cur.Value as? [GreenNode?] {
+                var childOffset = currentOffset
+                for child in children {
+                    if child == nil { continue }
+                    if editStart >= childOffset && editStart <= childOffset + child!.Width {
+                        next = child
+                        nextOffset = childOffset
+                        break
+                    }
+                    childOffset += child!.Width
+                }
+            } else if let childNode = cur.Value as? GreenNode {
+                next = childNode
+            }
+            current = next
+            currentOffset = nextOffset
+        }
+
+        var i = path.count - 1
+        while i >= 0 {
+            let node = path[i].0
+            let nodeStart = path[i].1
+            // Zero-width nodes are ambiguous replacement targets.
+            if node.Width <= 0 { i -= 1; continue }
+            // The node must fully contain the changed span, or the untouched
+            // suffix would start inside changed text.
+            if nodeStart > editStart || nodeStart + node.Width < editEnd { i -= 1; continue }
+            if parser.TryGetElementRuleId(node.TypeObject, &elementId) {
+                start = nodeStart
+                end = nodeStart + node.Width
+                return true
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    private static func ReplaceInGreenTree(
+        _ node: GreenNode?,
+        _ currentOffset: Int,
+        _ targetStart: Int,
+        _ targetWidth: Int,
+        _ candidateType: Any?,
+        _ replacement: GreenNode?,
+        _ matched: inout Bool,
+        _ widthDelta: inout Int
+    ) -> GreenNode? {
+        guard let node = node else {
+            matched = false
+            widthDelta = 0
+            return nil
+        }
+        // GreenNode's cache key omits RuleId, so node.RuleId may belong to a
+        // structurally identical node created earlier; the node type is the stable identity.
+        let isMatch = currentOffset == targetStart &&
+            node.Width == targetWidth &&
+            candidateType != nil &&
+            AnyEquals(node.TypeObject, candidateType!)
+
+        if isMatch {
+            matched = true
+            let replacementWidth = replacement != nil ? replacement!.Width : 0
+            widthDelta = replacementWidth - node.Width
+            return replacement
+        }
+
+        if targetStart >= currentOffset + node.Width || targetStart < currentOffset {
+            matched = false
+            widthDelta = 0
+            return node
+        }
+
+        let value = node.Value
+        if let list = value as? [GreenNode?] {
+            var childOffset = currentOffset
+            var newChildren: [GreenNode?] = []
+            var matchedAny = false
+            var accumulatedDelta = 0
+
+            for childNode in list {
+                if let childNode = childNode {
+                    var m = false
+                    var d = 0
+                    let resNode = ReplaceInGreenTree(childNode, childOffset, targetStart, targetWidth, candidateType, replacement, &m, &d)
+                    if let resNode = resNode {
+                        newChildren.append(resNode)
+                    }
+                    if m {
+                        matchedAny = true
+                        accumulatedDelta += d
+                    }
+                    childOffset += childNode.Width
+                } else {
+                    newChildren.append(nil)
+                }
+            }
+
+            if matchedAny {
+                matched = true
+                widthDelta = accumulatedDelta
+                return node.CreateWith(node.Structure, newChildren, node.Width + accumulatedDelta)
+            }
+        } else if let childNode = value as? GreenNode {
+            var m = false
+            var d = 0
+            let resNode = ReplaceInGreenTree(childNode, currentOffset, targetStart, targetWidth, candidateType, replacement, &m, &d)
+            if m {
+                matched = true
+                widthDelta = d
+                return resNode != nil ? node.CreateWith(node.Structure, resNode, node.Width + d) : nil
+            }
+        }
+
+        matched = false
+        widthDelta = 0
+        return node
+    }
+}
+
+final class QueryCapture {
+    var Name: String?
+    var Node: RedNode?
+}
+
+final class QueryMatch {
+    var PatternIndex: Int = 0
+    var Captures: [QueryCapture] = []
+    var Node: RedNode?
+}
+
+enum QueryPatternType {
+    case Node
+    case Literal
+    case Wildcard
+    case Alternation
+}
+
+/// C# PropertyInfo lookup result: `found` distinguishes a missing property
+/// from a property whose value is null (Swift has no runtime property lookup,
+/// so generated node classes answer by name through GetFieldValue).
+struct FieldLookup {
+    var found = false
+    var value: Any? = nil
+}
+
+final class QueryPattern {
+    var `Type`: QueryPatternType = .Node
+    var NodeType: String?
+    var LiteralValue: String?
+    var Children: [QueryPattern] = []
+    var Alternatives: [QueryPattern] = []
+    var Capture: String?
+    var Field: String?
+    var Quantifier: Character? // '*', '+', '?'
+    var IsDescendant = false
+    var Predicates: [QueryPredicate] = []
+}
+
+enum QueryPredicateOperator {
+    /// Unrecognized operator: matches everything (legacy behavior).
+    case Unknown
+    case Eq
+    case NotEq
+    case Match
+}
+
+final class QueryPredicate {
+    var Operator: QueryPredicateOperator = .Unknown
+    var Capture: String?
+    var Value: String?
+    /// Compiled pattern for Match, created on first use.
+    private var _compiled: NSRegularExpression?
+
+    func CompiledPattern() throws -> NSRegularExpression {
+        if let compiled = _compiled { return compiled }
+        let compiled = try NSRegularExpression(pattern: Value!)
+        _compiled = compiled
+        return compiled
+    }
+}
+
+final class RelativeQueryCapture {
+    var Name: String?
+    var NodePath: [Int]?
+}
+
+final class RelativeQueryMatch {
+    var PatternIndex: Int = 0
+    var NodePath: [Int]?
+    var Captures: [RelativeQueryCapture]?
+}
+
+// C# nests these small helper types inside CSTQuery; Swift has no nested
+// types, so they are top-level (underscore-prefixed keeps them private-ish).
+enum _TokenType {
+    case LPAREN
+    case RPAREN
+    case LBRACKET
+    case RBRACKET
+    case STRING
+    case IDENTIFIER
+    case CAPTURE
+    case FIELD
+    case QUANTIFIER
+    case WILDCARD
+    case PREDICATE
+}
+
+final class _QueryToken {
+    var `Type`: _TokenType = .IDENTIFIER
+    var Value: String = ""
+}
+
+final class CandInfo {
+    var Node: RedNode?
+    var IsDirect = false
+}
+
+final class _Frame {
+    var Nodes: [RedNode] = []
+    var Index: Int = 0
+    var IsDirect = false
+}
+
+final class CSTQuery {
+    /// Query text; also the cache key (with the token names).
+    let Source: String
+    var RuleTokenNames: [Int: String]
+    var Patterns: [QueryPattern] = []
+
+    init(_ queryStr: String, _ ruleTokenNames: [Int: String]? = nil) {
+        Source = queryStr
+        Patterns = CSTQuery.ParseQuery(queryStr)
+        RuleTokenNames = ruleTokenNames ?? [:]
+    }
+
+    private var _cacheKey: String?
+
+    /// Keyed by text (not instance) so a fresh CSTQuery per render
+    /// still hits the cache, and by token names since they affect matching.
+    func GetCacheKey() -> String {
+        if let cacheKey = _cacheKey { return cacheKey }
+        var sb = Source
+        if !RuleTokenNames.isEmpty {
+            sb.append("\u{0}")
+            for k in RuleTokenNames.keys.sorted() {
+                sb.append(String(k))
+                sb.append("=")
+                sb.append(RuleTokenNames[k]!)
+                sb.append(";")
+            }
+        }
+        _cacheKey = sb
+        return sb
+    }
+
+    static func TokenizeQuery(_ queryStr: String) -> [_QueryToken] {
+        let chars = Array(queryStr)
+        var tokens: [_QueryToken] = []
+        var i = 0
+        func token(_ type: _TokenType, _ value: String) -> _QueryToken {
+            let t = _QueryToken()
+            t.Type = type
+            t.Value = value
+            return t
+        }
+        while i < chars.count {
+            if IsWhiteSpaceChar(chars[i]) {
+                i += 1
+                continue
+            }
+            if chars[i] == "(" { tokens.append(token(.LPAREN, "(")); i += 1; continue }
+            if chars[i] == ")" { tokens.append(token(.RPAREN, ")")); i += 1; continue }
+            if chars[i] == "[" { tokens.append(token(.LBRACKET, "[")); i += 1; continue }
+            if chars[i] == "]" { tokens.append(token(.RBRACKET, "]")); i += 1; continue }
+            if i + 1 < chars.count && chars[i] == "." && chars[i + 1] == "." {
+                tokens.append(token(.IDENTIFIER, ".."))
+                i += 2
+                continue
+            }
+            if chars[i] == "+" || chars[i] == "?" {
+                tokens.append(token(.QUANTIFIER, String(chars[i])))
+                i += 1
+                continue
+            }
+            if chars[i] == "*" {
+                tokens.append(token(.WILDCARD, "*"))
+                i += 1
+                continue
+            }
+            if chars[i] == "\"" || chars[i] == "'" {
+                let quote = chars[i]
+                i += 1
+                var val = ""
+                while i < chars.count && chars[i] != quote {
+                    if chars[i] == "\\" && i + 1 < chars.count {
+                        val.append(chars[i + 1])
+                        i += 2
+                    } else {
+                        val.append(chars[i])
+                        i += 1
+                    }
+                }
+                if i < chars.count { i += 1 }
+                tokens.append(token(.STRING, val))
+                continue
+            }
+            if chars[i] == "@" {
+                i += 1
+                var val = ""
+                while i < chars.count && (IsLetterOrDigitChar(chars[i]) || chars[i] == "_" || chars[i] == "-") {
+                    val.append(chars[i])
+                    i += 1
+                }
+                tokens.append(token(.CAPTURE, val))
+                continue
+            }
+            if chars[i] == ";" {
+                while i < chars.count && chars[i] != "\n" { i += 1 }
+                continue
+            }
+            let start = i
+            while i < chars.count && (IsLetterOrDigitChar(chars[i]) || chars[i] == "_" || chars[i] == "-" || chars[i] == "." || chars[i] == "#") {
+                i += 1
+            }
+            if i < chars.count && chars[i] == "?" { i += 1 }
+            if i < chars.count && chars[i] == ":" {
+                tokens.append(token(.FIELD, String(chars[start..<i])))
+                i += 1
+                continue
+            }
+            let chunk = String(chars[start..<i])
+            if chunk.isEmpty {
+                i += 1
+                continue
+            }
+            if chunk == "_" {
+                tokens.append(token(.WILDCARD, "_"))
+            } else if chunk.hasPrefix("#") {
+                tokens.append(token(.PREDICATE, chunk))
+            } else {
+                tokens.append(token(.IDENTIFIER, chunk))
+            }
+        }
+        return tokens
+    }
+
+    static func ParsePattern(_ tokens: [_QueryToken], _ index: inout Int) -> QueryPattern? {
+        if index >= tokens.count { return nil }
+        var pattern: QueryPattern?
+        var field: String?
+        if tokens[index].Type == .FIELD {
+            field = tokens[index].Value
+            index += 1
+        }
+        if index >= tokens.count { return nil }
+        let token = tokens[index]
+        if token.Type == .WILDCARD {
+            pattern = QueryPattern()
+            pattern!.Type = .Wildcard
+            index += 1
+        } else if token.Type == .STRING {
+            pattern = QueryPattern()
+            pattern!.Type = .Literal
+            pattern!.LiteralValue = token.Value
+            index += 1
+        } else if token.Type == .IDENTIFIER {
+            pattern = QueryPattern()
+            pattern!.Type = .Node
+            pattern!.NodeType = token.Value
+            index += 1
+        } else if token.Type == .LBRACKET {
+            index += 1
+            var alts: [QueryPattern] = []
+            while index < tokens.count && tokens[index].Type != .RBRACKET {
+                if let alt = ParsePattern(tokens, &index) {
+                    alts.append(alt)
+                } else {
+                    index += 1
+                }
+            }
+            if index < tokens.count { index += 1 }
+            pattern = QueryPattern()
+            pattern!.Type = .Alternation
+            pattern!.Alternatives = alts
+        } else if token.Type == .LPAREN {
+            index += 1
+            if index >= tokens.count { return nil }
+            let nextToken = tokens[index]
+            if nextToken.Type == .IDENTIFIER || nextToken.Type == .WILDCARD {
+                let nodeType: String? = (nextToken.Value == "_" || nextToken.Value == "*") ? nil : nextToken.Value
+                let type: QueryPatternType = (nextToken.Value == "_" || nextToken.Value == "*") ? .Wildcard : .Node
+                index += 1
+                var children: [QueryPattern] = []
+                var predicates: [QueryPredicate] = []
+                var innerCapture: String?
+                var nextIsDescendant = false
+                while index < tokens.count && tokens[index].Type != .RPAREN {
+                    if tokens[index].Type == .LPAREN && index + 1 < tokens.count && tokens[index + 1].Type == .PREDICATE {
+                        index += 2
+                        let op = tokens[index - 1].Value
+                        var cap = ""
+                        var val = ""
+                        while index < tokens.count && tokens[index].Type != .RPAREN {
+                            if tokens[index].Type == .CAPTURE {
+                                cap = tokens[index].Value
+                                index += 1
+                            } else if tokens[index].Type == .STRING {
+                                val = tokens[index].Value
+                                index += 1
+                            } else {
+                                index += 1
+                            }
+                        }
+                        if index < tokens.count { index += 1 }
+                        let pred = QueryPredicate()
+                        pred.Operator = ParsePredicateOperator(op)
+                        pred.Capture = cap
+                        pred.Value = val
+                        predicates.append(pred)
+                    } else if tokens[index].Type == .CAPTURE {
+                        innerCapture = tokens[index].Value
+                        index += 1
+                    } else if tokens[index].Type == .IDENTIFIER && tokens[index].Value == ".." {
+                        nextIsDescendant = true
+                        index += 1
+                    } else {
+                        if let child = ParsePattern(tokens, &index) {
+                            if nextIsDescendant {
+                                child.IsDescendant = true
+                                nextIsDescendant = false
+                            }
+                            children.append(child)
+                        } else {
+                            index += 1
+                        }
+                    }
+                }
+                if index < tokens.count { index += 1 }
+                pattern = QueryPattern()
+                pattern!.Type = type
+                pattern!.NodeType = nodeType
+                pattern!.Children = children
+                pattern!.Predicates = predicates
+                if let innerCapture = innerCapture, !innerCapture.isEmpty { pattern!.Capture = innerCapture }
+            } else {
+                pattern = ParsePattern(tokens, &index)
+                if pattern != nil {
+                    while index < tokens.count && tokens[index].Type != .RPAREN {
+                        if tokens[index].Type == .LPAREN && index + 1 < tokens.count && tokens[index + 1].Type == .PREDICATE {
+                            index += 2
+                            let op = tokens[index - 1].Value
+                            var cap = ""
+                            var val = ""
+                            while index < tokens.count && tokens[index].Type != .RPAREN {
+                                if tokens[index].Type == .CAPTURE {
+                                    cap = tokens[index].Value
+                                    index += 1
+                                } else if tokens[index].Type == .STRING {
+                                    val = tokens[index].Value
+                                    index += 1
+                                } else {
+                                    index += 1
+                                }
+                            }
+                            if index < tokens.count { index += 1 }
+                            let pred = QueryPredicate()
+                            pred.Operator = ParsePredicateOperator(op)
+                            pred.Capture = cap
+                            pred.Value = val
+                            pattern!.Predicates.append(pred)
+                        } else {
+                            index += 1
+                        }
+                    }
+                    if index < tokens.count { index += 1 }
+                }
+            }
+        } else {
+            index += 1
+        }
+        guard let pattern = pattern else { return nil }
+        if let field = field, !field.isEmpty { pattern.Field = field }
+        while index < tokens.count {
+            let postToken = tokens[index]
+            if postToken.Type == .QUANTIFIER || (postToken.Type == .WILDCARD && postToken.Value == "*") {
+                pattern.Quantifier = postToken.Value.first
+                index += 1
+            } else if postToken.Type == .CAPTURE {
+                pattern.Capture = postToken.Value
+                index += 1
+            } else {
+                break
+            }
+        }
+        return pattern
+    }
+
+    static func ParseQuery(_ queryStr: String) -> [QueryPattern] {
+        let tokens = TokenizeQuery(queryStr)
+        var patterns: [QueryPattern] = []
+        var index = 0
+        while index < tokens.count {
+            if let pat = ParsePattern(tokens, &index) {
+                patterns.append(pat)
+            } else {
+                index += 1
+            }
+        }
+        return patterns
+    }
+
+    static func GetPathFromRoot(_ node: RedNode, _ root: RedNode) -> [Int] {
+        var path: [Int] = []
+        var curr: RedNode = node
+        while curr !== root && curr.Parent != nil {
+            let index = curr.Parent!.Children.firstIndex(where: { $0 === curr })
+            if let index = index {
+                path.append(index)
+            } else {
+                break
+            }
+            curr = curr.Parent!
+        }
+        path.reverse()
+        return path
+    }
+
+    static func ResolveNodePath(_ root: RedNode, _ path: [Int]) -> RedNode {
+        var current = root
+        for idx in path {
+            let children = current.Children
+            if idx < children.count {
+                current = children[idx]
+            } else {
+                break
+            }
+        }
+        return current
+    }
+
+    func GetMatchesForNode(_ node: RedNode?) -> [RelativeQueryMatch] {
+        guard let node = node else { return [] }
+        let cacheKey = GetCacheKey()
+        if let cached = node.Green._queryCache[cacheKey] {
+            return cached
+        }
+        var localMatches: [RelativeQueryMatch] = []
+        // One captures buffer reused across patterns: the captures are
+        // consumed immediately after each successful match.
+        var captures: [QueryCapture] = []
+        for i in 0..<Patterns.count {
+            let pat = Patterns[i]
+            captures.removeAll()
+            if CSTQuery.ExecutePatternMatch(node, pat, &captures, RuleTokenNames) {
+                var caps: [RelativeQueryCapture] = []
+                for c in captures {
+                    let relPath = CSTQuery.GetPathFromRoot(c.Node!, node)
+                    let rc = RelativeQueryCapture()
+                    rc.Name = c.Name
+                    rc.NodePath = relPath
+                    caps.append(rc)
+                }
+                let match = RelativeQueryMatch()
+                match.PatternIndex = i
+                match.NodePath = []
+                match.Captures = caps
+                localMatches.append(match)
+            }
+        }
+        let children = node.Children
+        for idx in 0..<children.count {
+            let child = children[idx]
+            let childMatches = GetMatchesForNode(child)
+            for m in childMatches {
+                var shiftedPath: [Int] = [idx]
+                shiftedPath.append(contentsOf: m.NodePath!)
+                var shiftedCaps: [RelativeQueryCapture] = []
+                for c in m.Captures! {
+                    var shiftedCapPath: [Int] = [idx]
+                    shiftedCapPath.append(contentsOf: c.NodePath!)
+                    let rc = RelativeQueryCapture()
+                    rc.Name = c.Name
+                    rc.NodePath = shiftedCapPath
+                    shiftedCaps.append(rc)
+                }
+                let match = RelativeQueryMatch()
+                match.PatternIndex = m.PatternIndex
+                match.NodePath = shiftedPath
+                match.Captures = shiftedCaps
+                localMatches.append(match)
+            }
+        }
+        node.Green._queryCache[cacheKey] = localMatches
+        return localMatches
+    }
+
+    /// Appends matches to `into` when given (merging several
+    /// queries into one list costs no extra lists), otherwise to a new list.
+    @discardableResult
+    func Run(_ ast: RedNode?) -> [QueryMatch] {
+        var results: [QueryMatch] = []
+        return Run(ast, &results)
+    }
+
+    @discardableResult
+    func Run(_ ast: RedNode?, _ into: inout [QueryMatch]) -> [QueryMatch] {
+        if ast == nil { return into }
+        let cached = GetMatchesForNode(ast)
+        for rel in cached {
+            let matchNode = CSTQuery.ResolveNodePath(ast!, rel.NodePath!)
+            var caps: [QueryCapture] = []
+            for cap in rel.Captures! {
+                let capture = QueryCapture()
+                capture.Name = cap.Name
+                capture.Node = CSTQuery.ResolveNodePath(ast!, cap.NodePath!)
+                caps.append(capture)
+            }
+            let match = QueryMatch()
+            match.PatternIndex = rel.PatternIndex
+            match.Node = matchNode
+            match.Captures = caps
+            into.append(match)
+        }
+        return into
+    }
+
+    static func ParsePredicateOperator(_ op: String) -> QueryPredicateOperator {
+        switch op {
+        case "#eq?": return .Eq
+        case "#not-eq?": return .NotEq
+        case "#match?": return .Match
+        default: return .Unknown
+        }
+    }
+
+    static func EvaluatePredicates(_ pat: QueryPattern, _ captures: _CaptureStack, _ startIndex: Int = 0) -> Bool {
+        if pat.Predicates.isEmpty { return true }
+        for pred in pat.Predicates {
+            // Iterating instead of Where(...).ToList(): no allocation per
+            // predicate, and only the captures added since the pattern began.
+            var i = startIndex
+            while i < captures.Count {
+                let cap = captures[i]
+                if cap.Name != pred.Capture {
+                    i += 1
+                    continue
+                }
+                let val = GetNodeText(cap.Node)
+                switch pred.Operator {
+                case .Eq:
+                    if val != pred.Value { return false }
+                case .NotEq:
+                    if val == pred.Value { return false }
+                case .Match:
+                    do {
+                        let r = try pred.CompiledPattern()
+                        let ns = val as NSString
+                        if r.firstMatch(in: val, range: NSRange(location: 0, length: ns.length)) == nil { return false }
+                    } catch {
+                        return false
+                    }
+                case .Unknown:
+                    break
+                }
+                i += 1
+            }
+        }
+        return true
+    }
+
+    static func GetNodeText(_ n: RedNode?) -> String {
+        guard let n = n else { return "" }
+        return n.Value
+    }
+
+    // Normalizing names allocates, and the same handful of names is checked
+    // against every node, so results are memoized.
+    private static var _normalizedNameCache: [String: String] = [:]
+
+    static func NormalizeQueryName(_ name: String?) -> String? {
+        guard let name = name else { return nil }
+        if let cached = _normalizedNameCache[name] { return cached }
+        let normalized = name.lowercased().replacingOccurrences(of: "_", with: "")
+        _normalizedNameCache[name] = normalized
+        return normalized
+    }
+
+    static func MatchChildren(
+        _ parent: RedNode,
+        _ candidates: CandidateCursor,
+        _ childPatterns: [QueryPattern],
+        _ childIdx: Int,
+        _ nodeIdx: Int,
+        _ captures: _CaptureStack,
+        _ ruleTokenNames: [Int: String]? = nil,
+        _ repeating: Bool = false
+    ) -> Bool {
+        if childIdx >= childPatterns.count {
+            return true
+        }
+        let pat = childPatterns[childIdx]
+        // Inside a repeat the pattern behaves like '*': zero or more.
+        let q: Character? = repeating ? "*" : pat.Quantifier
+        let isDescendantPat = pat.IsDescendant
+        if let field = pat.Field, !field.isEmpty {
+            let lookup = parent.GetFieldValue(field)
+            var targetVal: Any? = nil
+            if lookup.found {
+                targetVal = lookup.value
+            } else {
+                let capitalized = field.isEmpty ? field : String(field.first!).uppercased() + field.dropFirst()
+                let second = parent.GetFieldValue(capitalized)
+                if second.found { targetVal = second.value }
+            }
+            if targetVal != nil {
+                // A local function keeps the single-node case (the common
+                // one) free of the one-element list an enumeration needs.
+                func MatchTarget(_ tn: RedNode) -> Bool {
+                    let mark = captures.Mark()
+                    if MatchPattern(tn, pat, captures, ruleTokenNames) &&
+                        MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames) {
+                        return true
+                    }
+                    captures.Rollback(mark)
+                    return false
+                }
+                if let an = targetVal as? RedNode {
+                    if MatchTarget(an) { return true }
+                } else if let en = targetVal as? [RedNode] {
+                    for tn in en {
+                        if MatchTarget(tn) { return true }
+                    }
+                }
+            }
+            // A '*' or '?' quantifier implies the field is optional.
+            if q == "*" || q == "?" {
+                return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames)
+            }
+            return false
+        }
+        var i = nodeIdx
+        while candidates.Ensure(i) {
+            let cand = candidates.Get(i)
+            if !isDescendantPat && !cand.IsDirect {
+                i += 1
+                continue
+            }
+            let mark = captures.Mark()
+            if MatchPattern(cand.Node, pat, captures, ruleTokenNames) {
+                if q == "*" || q == "+" {
+                    // Greedily repeat, then fall through to the next
+                    // pattern once the repeat is exhausted.
+                    if MatchChildren(parent, candidates, childPatterns, childIdx, i + 1, captures, ruleTokenNames, true) {
+                        return true
+                    }
+                } else if MatchChildren(parent, candidates, childPatterns, childIdx + 1, i + 1, captures, ruleTokenNames) {
+                    return true
+                }
+            }
+            captures.Rollback(mark)
+            i += 1
+        }
+        if q == "*" || q == "?" {
+            return MatchChildren(parent, candidates, childPatterns, childIdx + 1, nodeIdx, captures, ruleTokenNames)
+        }
+        return false
+    }
+
+    /// Matches one pattern against one node. Atomic: on failure the
+    /// capture stack is rolled back to where it was before the call.
+    static func MatchPattern(_ node: RedNode?, _ pat: QueryPattern, _ stack: _CaptureStack, _ ruleTokenNames: [Int: String]?) -> Bool {
+        let start = stack.Mark()
+        if MatchPatternInner(node, pat, stack, ruleTokenNames) { return true }
+        stack.Rollback(start)
+        return false
+    }
+
+    static func MatchPatternInner(_ node: RedNode?, _ pat: QueryPattern, _ stack: _CaptureStack, _ ruleTokenNames: [Int: String]?) -> Bool {
+        if node == nil && pat.Type != .Wildcard { return false }
+        let start = stack.Mark()
+        if pat.Type == .Wildcard {
+            if let capture = pat.Capture, !capture.isEmpty {
+                let c = QueryCapture()
+                c.Name = capture
+                c.Node = node
+                stack.Push(c)
+            }
+            return EvaluatePredicates(pat, stack, start)
+        }
+        guard let node = node else { return false }
+        if pat.Type == .Literal {
+            let textVal = node.Value
+            if textVal == pat.LiteralValue {
+                if let capture = pat.Capture, !capture.isEmpty {
+                    let c = QueryCapture()
+                    c.Name = capture
+                    c.Node = node
+                    stack.Push(c)
+                }
+                return EvaluatePredicates(pat, stack, start)
+            }
+            return false
+        }
+        if pat.Type == .Alternation {
+            for alt in pat.Alternatives {
+                if MatchPattern(node, alt, stack, ruleTokenNames) {
+                    if let capture = pat.Capture, !capture.isEmpty {
+                        let c = QueryCapture()
+                        c.Name = capture
+                        c.Node = node
+                        stack.Push(c)
+                    }
+                    return EvaluatePredicates(pat, stack, start)
+                }
+            }
+            return false
+        }
+        if pat.Type == .Node {
+            if let nodeType = pat.NodeType, !nodeType.isEmpty, nodeType != "_" {
+                let target = NormalizeQueryName(nodeType)!
+                let currentType = NormalizeQueryName(String(describing: type(of: node)))!.replacingOccurrences(of: "node", with: "")
+                let nodeTypeName = NormalizeQueryName(TypeObjectName(node.TypeObject))!
+                var ruleTokenName: String? = nil
+                if let ruleTokenNames = ruleTokenNames, let rName = ruleTokenNames[node.RuleId] {
+                    ruleTokenName = NormalizeQueryName(rName)
+                }
+                if currentType != target && nodeTypeName != target && ruleTokenName != target {
+                    return false
+                }
+            }
+            if !pat.Children.isEmpty {
+                let candidates = CandidateCursor(node.Children)
+                if !MatchChildren(node, candidates, pat.Children, 0, 0, stack, ruleTokenNames) {
+                    return false
+                }
+            }
+            if let capture = pat.Capture, !capture.isEmpty {
+                let c = QueryCapture()
+                c.Name = capture
+                c.Node = node
+                stack.Push(c)
+            }
+            return EvaluatePredicates(pat, stack, start)
+        }
+        return false
+    }
+
+    static func ExecutePatternMatch(_ node: RedNode?, _ pat: QueryPattern, _ captures: inout [QueryCapture], _ ruleTokenNames: [Int: String]? = nil) -> Bool {
+        let stack = _CaptureStack()
+        if !MatchPattern(node, pat, stack, ruleTokenNames) { return false }
+        stack.AppendTo(&captures)
+        return true
+    }
+}
+
+/// Pre-order walk over structural nodes, materialized on demand. Matching
+/// only needs candidates up to the position it is testing, so a failed
+/// pattern at a shallow node no longer walks its whole subtree (the eager
+/// version was O(subtree) per node and O(n^2) overall on typical queries).
+final class CandidateCursor {
+    private var _items: [CandInfo] = []
+    private var _stack: [_Frame] = []
+    private var _exhausted = false
+
+    init(_ nodes: [RedNode]) {
+        // The incoming list is only read, so keep it instead of copying
+        // it into a second list on every cursor construction.
+        let frame = _Frame()
+        frame.Nodes = nodes
+        frame.Index = 0
+        frame.IsDirect = true
+        _stack.append(frame)
+    }
+
+    /// Materialize up to index; false when the stream is shorter.
+    func Ensure(_ index: Int) -> Bool {
+        while _items.count <= index && !_exhausted {
+            Step()
+        }
+        return index < _items.count
+    }
+
+    func Get(_ index: Int) -> CandInfo { _items[index] }
+
+    static func IsWrapper(_ n: RedNode) -> Bool {
+        n.Green.Structure == NodeStructure.ZeroOrMore || n.Green.Structure == NodeStructure.OneOrMore
+    }
+
+    private func Step() {
+        while !_stack.isEmpty {
+            let frame = _stack[_stack.count - 1]
+            if frame.Index >= frame.Nodes.count {
+                _stack.removeLast()
+                continue
+            }
+            let node = frame.Nodes[frame.Index]
+            frame.Index += 1
+            if CandidateCursor.IsWrapper(node) {
+                // Flatten wrappers in place instead of recursing into them.
+                let wrapperFrame = _Frame()
+                wrapperFrame.Nodes = node.Children
+                wrapperFrame.Index = 0
+                wrapperFrame.IsDirect = frame.IsDirect
+                _stack.append(wrapperFrame)
+                continue
+            }
+            let item = CandInfo()
+            item.Node = node
+            item.IsDirect = frame.IsDirect
+            _items.append(item)
+            let childFrame = _Frame()
+            childFrame.Nodes = node.Children
+            childFrame.Index = 0
+            childFrame.IsDirect = false
+            _stack.append(childFrame)
+            return
+        }
+        _exhausted = true
+    }
+}
+
+/// Capture stack mutated in place: backtracking truncates it back to a
+/// saved mark instead of copying the capture list for every candidate.
+/// Predicate evaluation and result extraction read it through Count /
+/// the indexer so no intermediate list is allocated.
+final class _CaptureStack {
+    private var _items: [QueryCapture] = []
+    var Count: Int { _items.count }
+    subscript(_ index: Int) -> QueryCapture { _items[index] }
+    func Mark() -> Int { _items.count }
+    func Push(_ capture: QueryCapture) { _items.append(capture) }
+    func Rollback(_ mark: Int) {
+        if _items.count > mark { _items.removeSubrange(mark..<_items.count) }
+    }
+
+    func AppendTo(_ target: inout [QueryCapture]) {
+        for i in 0..<_items.count {
+            target.append(_items[i])
+        }
+    }
+}
+
+/// C# enum ToString is the bare member name; String(describing:) of a Swift
+/// enum case is already the bare case name.
+func TypeObjectName(_ typeObject: Any) -> String {
+    String(describing: typeObject)
+}
+
+func IsWhiteSpaceChar(_ c: Character) -> Bool {
+    for scalar in c.unicodeScalars {
+        if !IsWhiteSpace(UInt16(truncatingIfNeeded: scalar.value)) { return false }
+    }
+    return true
+}
+
+func IsLetterOrDigitChar(_ c: Character) -> Bool {
+    c.isLetter || c.isNumber
+}
+
+extension Array where Element == RedNode {
+    // C# Enumerable.OfType<T>().
+    func OfType<T: RedNode>(_ type: T.Type) -> [T] {
+        compactMap { $0 as? T }
+    }
+
+    // C# Enumerable.OfType<T>().FirstOrDefault().
+    func FirstOfType<T: RedNode>(_ type: T.Type) -> T? {
+        first(where: { $0 is T }) as? T
+    }
+}
+
+class RedNode {
+    var Green: GreenNode
+    var Parent: RedNode?
+    var Offset: Int
+
+    var TypeObject: Any { Green.TypeObject }
+    private var _valueCache: Any?
+
+    init(_ green: GreenNode, _ parent: RedNode?, _ offset: Int) {
+        Green = green
+        Parent = parent
+        Offset = offset
+    }
+
+    static func CreateRedNode(_ green: GreenNode?, _ parent: RedNode?, _ offset: Int) -> RedNode? {
+        guard let green = green else { return nil }
+        return green.CreateRedNode(parent, offset)
+    }
+
+    var RuleId: Int { Green.RuleId }
+    var Start: Int { Offset }
+    var End: Int { Offset + Green.Width }
+    var Value: String {
+        if let s = ChildrenValue as? String { return s }
+        return ""
+    }
+
+    // Shared: terminal nodes have no children, and traversal reads this
+    // property constantly. Do not mutate.
+    static let EmptyChildren: [RedNode] = []
+
+    var Children: [RedNode] {
+        if let list = ChildrenValue as? [RedNode] { return list }
+        return RedNode.EmptyChildren
+    }
+
+    var ChildrenValue: Any? {
+        if let cached = _valueCache { return cached }
+        if let s = Green.Value as? String {
+            _valueCache = s
+            return _valueCache
+        }
+        if let greenChildren = Green.Value as? [GreenNode?] {
+            var currentOffset = Offset
+            var redChildren: [RedNode] = []
+            for childGreen in greenChildren {
+                if let childGreen = childGreen {
+                    redChildren.append(RedNode.CreateRedNode(childGreen, self, currentOffset)!)
+                    currentOffset += childGreen.Width
+                }
+            }
+            _valueCache = redChildren
+            return _valueCache
+        }
+        _valueCache = ""
+        return _valueCache
+    }
+
+    func FindChild<T: RedNode>(_ type: T.Type) -> T? {
+        Children.FirstOfType(type)
+    }
+
+    func FindChildren<T: RedNode>(_ type: T.Type) -> [T] {
+        Children.OfType(type)
+    }
+
+    /// C# reflection property lookup by name. Swift has no runtime property
+    /// lookup, so generated node classes override this with a name switch.
+    func GetFieldValue(_ name: String) -> FieldLookup { FieldLookup() }
+
+    func ReplaceNode(_ oldNode: RedNode?, _ newNode: RedNode?) -> RedNode? {
+        guard let oldNode = oldNode else { fatalError("ArgumentNullException: oldNode") }
+        if self === oldNode { return newNode }
+        var path: [RedNode] = []
+        var curr: RedNode? = oldNode
+        while let c = curr, c !== self {
+            path.append(c)
+            curr = c.Parent
+        }
+        if curr !== self {
+            return self
+        }
+        var currentNewGreen: GreenNode? = newNode?.Green
+        for i in 0..<path.count {
+            let childNode = path[i]
+            guard let ancestor = childNode.Parent else { break }
+            if let greenList = ancestor.Green.Value as? [GreenNode?] {
+                let redIndex = ancestor.Children.firstIndex(where: { $0 === childNode }) ?? -1
+                var greenIndex = -1
+                var nonNullCount = 0
+                for g in 0..<greenList.count {
+                    if greenList[g] != nil {
+                        if nonNullCount == redIndex {
+                            greenIndex = g
+                            break
+                        }
+                        nonNullCount += 1
+                    }
+                }
+                if greenIndex != -1 {
+                    currentNewGreen = ancestor.Green.ReplaceChildAt(greenIndex, currentNewGreen)
+                } else {
+                    currentNewGreen = ancestor.Green.ReplaceChild(childNode.Green, currentNewGreen)
+                }
+            } else {
+                currentNewGreen = ancestor.Green
+            }
+        }
+        return RedNode.CreateRedNode(currentNewGreen, nil, 0)
+    }
+
+    func DescendantNodes() -> [RedNode] {
+        var out: [RedNode] = []
+        for child in Children {
+            out.append(child)
+            out.append(contentsOf: child.DescendantNodes())
+        }
+        return out
+    }
+
+    func DescendantNodesAndSelf() -> [RedNode] {
+        var out: [RedNode] = [self]
+        out.append(contentsOf: DescendantNodes())
+        return out
+    }
+
+    func AsText() -> String { Green.AsText() }
+    func AsLiteral() -> String { Green.AsLiteral() }
+    func AsInteger() -> Int { Green.AsInteger() }
+    func AsFloat() -> Float { Green.AsFloat() }
+    func AsByte() -> UInt8 { Green.AsByte() }
+    func AsSByte() -> Int8 { Green.AsSByte() }
+    func AsInt16() -> Int16 { Green.AsInt16() }
+    func AsUInt16() -> UInt16 { Green.AsUInt16() }
+    func AsInt32() -> Int32 { Green.AsInt32() }
+    func AsUInt32() -> UInt32 { Green.AsUInt32() }
+    func AsInt64() -> Int64 { Green.AsInt64() }
+    func AsUInt64() -> UInt64 { Green.AsUInt64() }
+    func AsSingle() -> Float { Green.AsSingle() }
+    func AsDouble() -> Double { Green.AsDouble() }
+    func AsBoolean() -> Bool { Green.AsBoolean() }
+}
