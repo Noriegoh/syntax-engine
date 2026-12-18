@@ -8,6 +8,14 @@ export default defineConfig(({mode}) => {
   return {
     plugins: [react(), tailwindcss()],
 
+    // The Tauri shell has its own build system: watching its Rust build
+    // artifacts crashes the dev server on locked files.
+    server: {
+      watch: {
+        ignored: ['**/src-tauri/**'],
+      },
+    },
+
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

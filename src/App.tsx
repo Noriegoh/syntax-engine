@@ -7,13 +7,12 @@ import {
   FileCode,
   AlertCircle,
   CheckCircle2,
-  Rocket,
   Terminal,
   GitBranch,
   PanelLeftClose,
   PanelLeftOpen,
-  Download,
-  Upload
+  Save,
+  SaveAll
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -24,11 +23,16 @@ if (typeof window !== 'undefined') {
 import('prismjs/components/prism-clike');
 import('prismjs/components/prism-javascript');
 import 'prismjs/themes/prism-tomorrow.css';
-import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, generateFullCSharp, generateModularCSharp, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from './lib/engine';
+import { SyntaxElement, Sort, ParseResult, IncrementalParser, ParserOptions, IncrementalMode, CSTQuery, QueryMatch, findDiff, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from './lib/engine';
 import { cn } from './lib/utils';
 import { runGrammarDiagnostics, Diagnostic } from './lib/diagnostics';
-import { ProjectLibraryModal } from './components/ProjectLibraryModal';
-import { CSharpExportModal } from './components/CSharpExportModal';
+import { EXAMPLE_GRAMMARS, ExampleGrammar } from './lib/exampleGrammars';
+import { FileTarget, loadRecentFiles, openProjectFile, pushRecentFile, readProjectFile, saveProjectFile } from './lib/fileSystem';
+
+// The codegen modal pulls in every emitter and runtime template (~1.5 MB of
+// raw text), so it is loaded on demand instead of with the workbench.
+const CodegenExportModal = React.lazy(() =>
+  import('./components/CodegenExportModal').then(m => ({ default: m.CodegenExportModal })));
 import { DEFAULT_CODE } from './lib/defaultTemplates';
 import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
@@ -63,12 +67,9 @@ for (let i = 0; i < STYLE_ID_TO_NAME.length; i++) {
   styleNameToIdMap.set(STYLE_ID_TO_NAME[i], i);
 }
 
-interface SavedProject {
-  id: string;
-  name: string;
-  grammar: string;
-  input: string;
-  updatedAt: number;
+/** Last path segment of a file path, for display. */
+function fileLabel(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
 }
 
 export default function App() {
@@ -165,55 +166,9 @@ export default function App() {
   const [recoveredErrors, setRecoveredErrors] = useState<{ message: string; offset: number }[]>([]);
   
   const [projectName, setProjectName] = useState("HLSL Subset");
-  const [savedProjects, setSavedProjects] = useState<SavedProject[]>([]);
-  const [showLibrary, setShowLibrary] = useState(false);
 
-  // C# Code Export settings
-  const [showCSharpModal, setShowCSharpModal] = useState(false);
-  const [csNamespace, setCsNamespace] = useState("SyntaxEngine");
-  const [debouncedCsNamespace, setDebouncedCsNamespace] = useState("SyntaxEngine");
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedCsNamespace(csNamespace);
-    }, 400); // 400ms debounce
-    return () => clearTimeout(handler);
-  }, [csNamespace]);
-
-  const [csExportMode, setCsExportMode] = useState<'bundle' | 'modular'>('bundle');
-  const [csSelectedFileIndex, setCsSelectedFileIndex] = useState(0);
-  const [copiedFileIndex, setCopiedFileIndex] = useState<number | null>(null);
-  const csGeneratedFiles = useMemo(() => {
-    if (!rootElement || !showCSharpModal) return [];
-    const rootName = rootElement.name ? String(rootElement.name).replace(/[^a-zA-Z0-9]/g, '') : 'Parser';
-    if (csExportMode === 'bundle') {
-      const code = generateFullCSharp(rootElement, debouncedCsNamespace);
-      return [{ name: `${rootName}Bundle.cs`, content: code }];
-    } else {
-      return generateModularCSharp(rootElement, {
-        namespace: debouncedCsNamespace
-      });
-    }
-  }, [rootElement, debouncedCsNamespace, csExportMode, showCSharpModal]);
-
-  const downloadSingleFile = (name: string, content: string) => {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const downloadAllFiles = () => {
-    csGeneratedFiles.forEach((file, index) => {
-      setTimeout(() => {
-        downloadSingleFile(file.name, file.content);
-      }, index * 100);
-    });
-  };
-
+  // Code generation modal (all targets).
+  const [showCodegenModal, setShowCodegenModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'designer' | 'playground'>('designer');
   const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'performance' | 'investigate'>('json');
   const [ruleViewMode, setRuleViewMode] = useState<'list' | 'graph'>('list');
@@ -223,7 +178,6 @@ export default function App() {
   const [copiedMap, setCopiedMap] = useState<Record<string, boolean>>({});
   const [cursorPosition, setCursorPosition] = useState({ line: 1, col: 1, offset: 0 });
   const editorScrollContainerRef = useRef<HTMLDivElement>(null);
-  const diskFileInputRef = useRef<HTMLInputElement>(null);
   const testEditorRef = useRef<any>(null);
   const grammarEditorRef = useRef<any>(null);
 
@@ -433,120 +387,127 @@ export default function App() {
     document.addEventListener('mouseup', stopDrag);
   };
 
-  // Load projects from localStorage on mount
+  // File-based project state: the file this project came from (if any), the
+  // recent files list (Tauri only) and whether there are unsaved changes.
+  const [fileTarget, setFileTarget] = useState<FileTarget | null>(null);
+  const [recentFiles, setRecentFiles] = useState<string[]>([]);
+  const [showOpenMenu, setShowOpenMenu] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  // Signature of the last opened/saved state; null means "adopt the next one".
+  const savedSignature = useRef<string | null>(null);
+
   useEffect(() => {
-    const saved = localStorage.getItem('syntax_engine_projects');
-    if (saved) {
-      try {
-        setSavedProjects(JSON.parse(saved));
-      } catch (e) {
-        console.error("Failed to load projects", e);
-      }
-    }
+    loadRecentFiles().then(setRecentFiles);
   }, []);
 
-  // Save projects to localStorage whenever they change
+  const projectSignature = `${projectName}\u0000${grammarCode}\u0000${testInput}`;
+
   useEffect(() => {
-    localStorage.setItem('syntax_engine_projects', JSON.stringify(savedProjects));
-  }, [savedProjects]);
+    if (savedSignature.current === null) {
+      savedSignature.current = projectSignature;
+      return;
+    }
+    setDirty(projectSignature !== savedSignature.current);
+  }, [projectSignature]);
 
-  const saveProjectToDisk = () => {
-    const name = prompt("Project Name:", projectName) || projectName;
-    if (!name) return;
-    
-    const newProject: SavedProject = {
-      id: Math.random().toString(36).substring(2, 9),
-      name,
-      grammar: grammarCode,
-      input: testInput,
-      updatedAt: Date.now()
-    };
-    
-    // Save locally to localStorage index
-    setSavedProjects(prev => {
-      const filtered = prev.filter(p => p.name !== name);
-      return [newProject, ...filtered];
-    });
-    setProjectName(name);
+  const confirmDiscard = () => !dirty || confirm("You have unsaved changes. Discard them?");
 
-    // Trigger local disk file download
+  const applyProjectContent = (content: string, target: FileTarget | null) => {
     try {
-      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(newProject, null, 2));
-      const downloadAnchor = document.createElement('a');
-      downloadAnchor.setAttribute("href", dataStr);
-      downloadAnchor.setAttribute("download", `${name.toLowerCase().replace(/[^a-z0-9]/g, '_')}_syntax_project.json`);
-      document.body.appendChild(downloadAnchor);
-      downloadAnchor.click();
-      downloadAnchor.remove();
-    } catch (e) {
-      console.error("Failed to save project to disk", e);
-      alert("Error saving project to disk: " + (e as Error).message);
+      const project = JSON.parse(content);
+      if (typeof project.grammar !== 'string') {
+        throw new Error("Invalid project file: missing 'grammar' text.");
+      }
+      setGrammarCode(project.grammar);
+      setTestInput(typeof project.input === 'string' ? project.input : "");
+      setProjectName(
+        typeof project.name === 'string' && project.name
+          ? project.name
+          : (target?.name ?? "Untitled Project").replace(/\.(syntax\.)?json$/i, '')
+      );
+      setFileTarget(target);
+      savedSignature.current = null;
+      setDirty(false);
+    } catch (err) {
+      console.error("Failed to parse project file.", err);
+      alert("Failed to load project: " + (err as Error).message);
     }
   };
 
-  const triggerLoadProjectFromDisk = () => {
-    diskFileInputRef.current?.click();
+  const openProject = async () => {
+    if (!confirmDiscard()) return;
+    setShowOpenMenu(false);
+    try {
+      const opened = await openProjectFile();
+      if (!opened) return;
+      applyProjectContent(opened.content, opened);
+      if (opened.path) setRecentFiles(await pushRecentFile(opened.path));
+    } catch (e) {
+      console.error("Open failed", e);
+      alert("Failed to open project: " + (e as Error).message);
+    }
   };
 
-  const handleLoadProjectFromDisk = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const content = event.target?.result as string;
-        const project = JSON.parse(content) as SavedProject;
-        
-        if (!project.name || typeof project.grammar !== 'string') {
-          throw new Error("Invalid project file structure. Missing 'name' or 'grammar' text.");
-        }
-
-        // Apply loaded states
-        setGrammarCode(project.grammar);
-        setTestInput(project.input || "");
-        setProjectName(project.name);
-
-        // Also add/update in our local memory library
-        setSavedProjects(prev => {
-          const filtered = prev.filter(p => p.name !== project.name);
-          const projectWithId = {
-            ...project,
-            id: project.id || Math.random().toString(36).substring(2, 9),
-            updatedAt: project.updatedAt || Date.now()
-          };
-          return [projectWithId, ...filtered];
-        });
-
-        alert(`Successfully imported and loaded "${project.name}" from disk.`);
-      } catch (err) {
-        console.error("Failed to parse project file.", err);
-        alert("Failed to load project from disk: " + (err as Error).message);
-      }
-      e.target.value = "";
-    };
-    reader.readAsText(file);
+  const openRecentProject = async (path: string) => {
+    if (!confirmDiscard()) return;
+    setShowOpenMenu(false);
+    const opened = await readProjectFile(path);
+    if (!opened) {
+      alert(`Could not read ${path}. It may have been moved or deleted.`);
+      return;
+    }
+    applyProjectContent(opened.content, opened);
+    setRecentFiles(await pushRecentFile(path));
   };
 
-  const loadProject = (project: SavedProject) => {
-    setGrammarCode(project.grammar);
-    setTestInput(project.input);
-    setProjectName(project.name);
-    setShowLibrary(false);
+  const saveProject = async (saveAs: boolean = false) => {
+    try {
+      const content = JSON.stringify({ name: projectName, grammar: grammarCode, input: testInput, updatedAt: Date.now() }, null, 2);
+      const target = await saveProjectFile(saveAs ? null : fileTarget, `${projectName.replace(/[^a-zA-Z0-9_-]+/g, '_')}.syntax.json`, content);
+      if (!target) return;
+      setFileTarget(target);
+      savedSignature.current = projectSignature;
+      setDirty(false);
+      if (target.path) setRecentFiles(await pushRecentFile(target.path));
+    } catch (e) {
+      console.error("Save failed", e);
+      alert("Failed to save project: " + (e as Error).message);
+    }
   };
 
-  const deleteProject = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setSavedProjects(prev => prev.filter(p => p.id !== id));
+  const loadExample = (example: ExampleGrammar) => {
+    if (!confirmDiscard()) return;
+    setShowOpenMenu(false);
+    setGrammarCode(example.grammar);
+    setTestInput(example.input);
+    setProjectName(example.name);
+    setFileTarget(null);
+    savedSignature.current = null;
+    setDirty(false);
   };
 
   const newProject = () => {
-    if (confirm("Clear current grammar and start fresh?")) {
-      setGrammarCode("");
-      setTestInput("");
-      setProjectName("Untitled Project");
-    }
+    if (!confirmDiscard()) return;
+    setGrammarCode("");
+    setTestInput("");
+    setProjectName("Untitled Project");
+    setFileTarget(null);
+    savedSignature.current = null;
+    setDirty(false);
   };
+
+  // Conventional editor shortcuts: Ctrl+S, Ctrl+Shift+S (Save As), Ctrl+O, Ctrl+N.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === 's') { e.preventDefault(); saveProject(e.shiftKey); }
+      else if (key === 'o') { e.preventDefault(); openProject(); }
+      else if (key === 'n') { e.preventDefault(); newProject(); }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   // Sync Code -> Engine
   useEffect(() => {
@@ -576,11 +537,14 @@ export default function App() {
       })\n//# sourceURL=grammar-code.js`;
       
       const executionFunc = eval(codeToRun);
-      const root = executionFunc(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex);
-      if (root instanceof SyntaxElement) {
-        root.autoInjectLoopBoundaries();
-        setRootElement(root);
-        setHierarchy(root.getHierarchy());
+      // Not named `root`: the grammar's own `root` binding would shadow it,
+      // but an empty grammar would leave the eval looking at this variable in
+      // its temporal dead zone (typeof throws before initialization).
+      const parsedRoot = executionFunc(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex);
+      if (parsedRoot instanceof SyntaxElement) {
+        parsedRoot.autoInjectLoopBoundaries();
+        setRootElement(parsedRoot);
+        setHierarchy(parsedRoot.getHierarchy());
       } else {
         setCodeError("Variable 'root' (SyntaxElement) not found in code.");
       }
@@ -822,10 +786,9 @@ export default function App() {
     return { line: lines.length, col: lines[lines.length - 1].length + 1 };
   };
 
-  const generateCSharp = () => {
+  const openCodegen = () => {
     if (!rootElement) return;
-    setCsSelectedFileIndex(0);
-    setShowCSharpModal(true);
+    setShowCodegenModal(true);
   };
 
   return (
@@ -881,52 +844,86 @@ export default function App() {
             <button 
               onClick={newProject}
               className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5"
-              title="New Project"
+              title="New Project (Ctrl+N)"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
-            <button 
-              onClick={() => setShowLibrary(true)}
-              className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 border-l border-white/10"
-              title="Open Library"
+            <div 
+              className="relative border-l border-white/10"
+              onMouseEnter={() => setShowOpenMenu(true)}
+              onMouseLeave={() => setShowOpenMenu(false)}
             >
-              <FolderOpen className="w-3.5 h-3.5" />
+              <button 
+                onClick={openProject}
+                className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5"
+                title="Open Project (Ctrl+O). Hover for recent files."
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+              </button>
+              {showOpenMenu && (
+                <div className="absolute top-full left-0 mt-2 w-72 bg-slate-900 border border-white/10 rounded-xl shadow-2xl p-2 z-50">
+                  <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 px-2 py-1 font-mono">Recent Files</div>
+                  {recentFiles.length === 0 ? (
+                    <div className="px-2 py-1.5 text-[11px] text-slate-600">No recent files</div>
+                  ) : (
+                    recentFiles.map(p => (
+                      <button
+                        key={p}
+                        onClick={() => openRecentProject(p)}
+                        title={p}
+                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-[11px] text-slate-300 truncate transition-colors"
+                      >
+                        {fileLabel(p)}
+                      </button>
+                    ))
+                  )}
+                  {EXAMPLE_GRAMMARS.length > 0 && (
+                    <>
+                      <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 px-2 py-1 mt-1 pt-2 border-t border-white/5 font-mono">Example Grammars</div>
+                      {EXAMPLE_GRAMMARS.map(example => (
+                        <button
+                          key={example.id}
+                          onClick={() => loadExample(example)}
+                          title={example.description}
+                          className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-[11px] text-slate-300 truncate transition-colors"
+                        >
+                          {example.name}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+            <button 
+              onClick={() => saveProject(false)}
+              className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 border-l border-white/10"
+              title="Save (Ctrl+S)"
+            >
+              <Save className="w-3.5 h-3.5" />
             </button>
             <button 
-              onClick={saveProjectToDisk}
+              onClick={() => saveProject(true)}
               className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 border-l border-white/10"
-              title="Save Project to Disk"
+              title="Save As (Ctrl+Shift+S)"
             >
-              <Download className="w-3.5 h-3.5" />
+              <SaveAll className="w-3.5 h-3.5" />
             </button>
-            <button 
-              onClick={triggerLoadProjectFromDisk}
-              className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 border-l border-white/10"
-              title="Load Project from Disk"
-            >
-              <Upload className="w-3.5 h-3.5" />
-            </button>
-
-            <input 
-              type="file"
-              ref={diskFileInputRef}
-              onChange={handleLoadProjectFromDisk}
-              accept=".json"
-              style={{ display: 'none' }}
-            />
           </div>
 
-          <div className="flex bg-white/5 rounded-lg border border-white/10 p-1">
-            <button 
-              onClick={generateCSharp}
-              className="px-3 py-1 text-[10px] font-bold text-slate-400 hover:text-white transition-colors flex items-center gap-1.5"
-            >
-              <Code2 className="w-3 h-3 text-indigo-400" /> C#
-            </button>
-          </div>
-          <button className="flex items-center gap-2 px-4 py-1.5 bg-indigo-500 hover:bg-indigo-400 text-white text-sm font-semibold rounded-lg shadow-lg shadow-indigo-500/30 transition-colors">
-            <Rocket className="w-4 h-4" />
-            Deploy Engine
+          <button 
+            onClick={openCodegen}
+            disabled={!rootElement}
+            title={rootElement ? "Generate code for any target" : "Define a valid grammar first"}
+            className={cn(
+              "flex items-center gap-2 px-4 py-1.5 text-sm font-semibold rounded-lg shadow-lg transition-colors",
+              rootElement
+                ? "bg-indigo-500 hover:bg-indigo-400 text-white shadow-indigo-500/30"
+                : "bg-white/5 text-slate-500 border border-white/10 cursor-not-allowed shadow-none"
+            )}
+          >
+            <Code2 className="w-4 h-4" />
+            Generate Code
           </button>
         </div>
       </header>
@@ -961,6 +958,9 @@ export default function App() {
                       </button>
                       <Terminal className="w-3.5 h-3.5 text-indigo-400" />
                       <span className="text-[10px] font-bold text-slate-200 uppercase tracking-widest">{projectName}</span>
+                      {dirty && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400" title="Unsaved changes" />
+                      )}
                       
                       {designerEditorTab === 'grammar' && codeError && (
                         <div className="flex items-center gap-1.5 text-rose-400 text-[10px] font-bold animate-pulse ml-2 border border-rose-500/20 bg-rose-500/5 px-2 py-0.5 rounded-full">
@@ -1238,33 +1238,16 @@ export default function App() {
 
       {/* Footer has been removed and vital stats moved to header */}
 
-      {/* Library Modal Overlay */}
-      <ProjectLibraryModal
-        showLibrary={showLibrary}
-        setShowLibrary={setShowLibrary}
-        savedProjects={savedProjects}
-        loadProject={loadProject}
-        deleteProject={deleteProject}
-        newProject={newProject}
-        importFromDisk={triggerLoadProjectFromDisk}
-      />
-
-      {/* C# Export Modal */}
-      <CSharpExportModal
-        showCSharpModal={showCSharpModal}
-        setShowCSharpModal={setShowCSharpModal}
-        csNamespace={csNamespace}
-        setCsNamespace={setCsNamespace}
-        csExportMode={csExportMode}
-        setCsExportMode={setCsExportMode}
-        csGeneratedFiles={csGeneratedFiles}
-        csSelectedFileIndex={csSelectedFileIndex}
-        setCsSelectedFileIndex={setCsSelectedFileIndex}
-        downloadAllFiles={downloadAllFiles}
-        downloadSingleFile={downloadSingleFile}
-        copiedFileIndex={copiedFileIndex}
-        setCopiedFileIndex={setCopiedFileIndex}
-      />
+      {/* Code Generation Modal (all targets), loaded on demand */}
+      {showCodegenModal && (
+        <React.Suspense fallback={null}>
+          <CodegenExportModal
+            open={showCodegenModal}
+            onClose={() => setShowCodegenModal(false)}
+            rootElement={rootElement}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 }
