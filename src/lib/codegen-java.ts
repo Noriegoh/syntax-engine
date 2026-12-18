@@ -834,31 +834,6 @@ ${generateSyntaxFactory(visibleElements)}
 ${generateNodeVisitorAndRewriter(visibleElements, rootName)}
 `;
 }
-export class JavaCodeGenerator extends BaseCodeGenerator {
-  private packageName: string;
-
-  constructor(rootElement: SyntaxElement, packageName: string = "syntaxengine") {
-    super(rootElement);
-    this.packageName = packageName;
-  }
-
-  public generate(): string {
-    // Java cannot hold a whole program in one file. The primary output is the
-    // grammar-specific parser file; generateModularJava returns the file set.
-    const files = generateModularJava(this.rootElement, { package: this.packageName });
-    const rootName = sanitize(this.rootElement.name);
-    const mainFile = files.find(f => f.name === `${rootName}Parser.java`);
-    return mainFile ? mainFile.content : files.map(f => f.content).join("\n");
-  }
-}
-
-/**
- * Generates the complete, self-contained Java code string in Allman style.
- */
-export function generateFullJava(rootElement: SyntaxElement, packageName: string = "syntaxengine"): string {
-  const generator = new JavaCodeGenerator(rootElement, packageName);
-  return generator.generate();
-}
 /**
  * Custom file export interface representing independent Java compiler files.
  */

@@ -58,10 +58,10 @@ interface GenerateOptions {
 interface Target {
   /** Split output: one or more files. */
   modular: (root: SyntaxElement, o: GenerateOptions) => { name: string; content: string }[];
-  /** Single self-contained file. */
-  full: (root: SyntaxElement, o: GenerateOptions) => string;
+  /** Single self-contained file (absent when the language needs a split). */
+  full?: (root: SyntaxElement, o: GenerateOptions) => string;
   /** Extension of the single-file output (the name is <RootName>Parser<ext>). */
-  fullExtension: string;
+  fullExtension?: string;
 }
 
 const TARGETS: Record<string, Target> = {
@@ -71,10 +71,8 @@ const TARGETS: Record<string, Target> = {
     fullExtension: '.cs',
   },
   java: {
+    // Java cannot hold the whole program in one file: modular only.
     modular: (root, o) => codegenJava.generateModularJava(root, { package: o.namespace, includeProfiler: o.profiler }),
-    // generateFullJava takes no profiler option.
-    full: (root, o) => codegenJava.generateFullJava(root, o.namespace),
-    fullExtension: '.java',
   },
   cpp: {
     modular: (root, o) => codegenCpp.generateModularCpp(root, { namespace: o.namespace, includeProfiler: o.profiler }),
@@ -263,8 +261,10 @@ function cmdGenerate(args: string[]): void {
   const outDir = option(options, '--out', '-o') ?? path.join('generated', target);
   const generateOptions = { namespace, profiler: flag(options, '--profiler') };
   // Modular is the default; --combined/--full emits one self-contained file.
-  const files = flag(options, '--combined', '--full')
-    ? [{ name: `${rootName}Parser${generate.fullExtension}`, content: generate.full(root, generateOptions) }]
+  const combined = flag(options, '--combined', '--full');
+  if (combined && !generate.full) fail(`target '${target}' is modular only: drop --combined/--full`);
+  const files = combined
+    ? [{ name: `${rootName}Parser${generate.fullExtension}`, content: generate.full!(root, generateOptions) }]
     : generate.modular(root, generateOptions);
   for (const file of files) {
     const full = path.join(outDir, file.name);
