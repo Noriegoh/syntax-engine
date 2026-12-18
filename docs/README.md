@@ -1,33 +1,105 @@
 # SyntaxEngine Workbench
 
-An interactive developer environment and debugger for designing **scannerless, error-resilient parsers** with a code-first, fluent JavaScript/TypeScript API. 
+An interactive developer environment and debugger for designing **scannerless, error-resilient parsers** with a code-first, fluent JavaScript/TypeScript API.
 
-The **SyntaxEngine Workbench** empowers language and tool creators to rapidly prototype, visualize, and debug complex context-free grammars. 
+The **SyntaxEngine Workbench** empowers language and tool creators to rapidly prototype, visualize, and debug complex context-free grammars.
 
-Similar to ANTLR, SyntaxEngine lets you export an highly optimize parser code on various language (only c# supported at the moment :) )
+One grammar can be exported as an optimized parser for **ten languages**: C#, Java, C++, Go, TypeScript, JavaScript, Python 3, Dart, Rust and Swift. Each generated runtime is a verified 1:1 port of the C# reference runtime, and every target is checked against C# with a `--dump` conformance driver.
 
-This project is still in its development phase, bugs are inevitable.
----
-
-## 🚀 Key Architectural Advantages
-
-### 1. Scannerless, Single-Phase Parsing
-Conventional compilers separate lexing (tokenizing) and grammatical parsing into two independent passes. SyntaxEngine uses a **scannerless parser design** where rules operate directly on the raw text character stream using character-level literals, regular expressions, and fluent chains. This simplifies rule authoring and preserves precise byte locations of syntactical constructs during phase changes.
-
-### 2. Industry-Grade Built-In Error Recovery
-Typical compiler pipelines crash on the first syntactic error (such as a missing closing curly brace or semicolon).
-SyntaxEngine grammars detects and recovers errors at critical positions, giving you a valid syntax tree even with forgivable errors.
+This project is still in its development phase; bugs are inevitable.
 
 ---
 
-## 🛠️ Feature Overview & Workspace Modules
+## ⚙️ Technical Features
+
+### Scannerless, single-phase parsing
+
+Conventional compilers separate lexing (tokenizing) and grammatical parsing into two passes. SyntaxEngine parses the **raw character stream directly**: every rule is a character-level literal, a regular expression, or a fluent chain of rules, so there is no hidden lexer and no second grammar to keep in sync.
+
+Trivia (whitespace, comments) is not stripped before parsing - it is explicit grammar (`DefaultLeadingTrivia` / `DefaultTrailingTrivia`), which keeps every offset in the tree aligned with the source text. It also removes the classic lexer/parser mismatch bugs (context-sensitive tokens, keyword-vs-identifier, indentation), and makes it natural to model languages whose tokens depend on context.
+
+### Red-green trees (inspired by Roslyn)
+
+The syntax tree is the two-layer design Roslyn popularized:
+
+- **Green nodes** are immutable, structure-only nodes (`GreenNode`): type, value, width, children. They are **hash-consed** in a process-wide cache, so structurally identical subtrees share one instance, and an edit never mutates a green node - it produces a new one for the changed path only.
+- **Red nodes** (`RedNode`) are lightweight facades over a green node plus a parent pointer and an absolute offset. They are created lazily, only for the parts of the tree you actually walk, and resolve children on demand. Grammar labels become typed fields (`node.fields['key']`, `As("key")`).
+
+The architectural payoff is incremental work: positions live only on red nodes, so after an edit no offsets need shifting in the green tree; untouched subtrees are reused by identity (pointer equality); and comparing two trees is comparing green references. This is the same reason Roslyn's IDE can reparse a keystroke in a million-line document.
+
+### DFA-compiled terminals and the green-node cache
+
+Each regex terminal is compiled **at code generation time** into an NFA and then a **minimized DFA**, emitted as a state-machine `switch` (one method per distinct pattern, shared across rules by a `DfaRegistry`). At runtime there is no regex engine on the hot path - just table-driven character comparisons, with longest-match semantics and first-accept handling for lazy quantifiers; very large transitions are emitted guarded by the complement of their ranges.
+
+The generated runtime also keeps a **green-node cache**: hash-consing means repeated parses of the same text structure return the same green instance, which keeps the incremental tree stable across reparses.
+
+### Keyword trie and first-set dispatch
+
+Before trying the alternatives of a choice or loop, the parser consults a **keyword trie** built from the literal prefixes each alternative must start with (plus first-set character ranges). Alternatives whose start cannot possibly match at the current offset are skipped entirely, turning long keyword-led choices into a single trie walk.
+
+Dispatch is deliberately side-effect free and only active when recovery is armed in a way that cannot change the furthest-failure bookkeeping - a skipped alternative must never change which error is reported.
+
+### Built-in error recovery
+
+When a rule fails after the parser has committed, it does not unwind to a crash. Instead it:
+
+1. derives **synchronization candidates** from the static next siblings of the failed rule, enclosing loop rules and the active rule stack;
+2. scans forward for the first offset where one of those candidate rules parses successfully;
+3. inserts an **error node** carrying the skipped text and records a recovered error (offset, recovered offset, expected rules);
+4. continues parsing from the recovered position.
+
+Error messages are canonical: they come from the grammar's expected-rule descriptions refined by static next siblings - never from accumulated exploration state - so the same broken input always reports the same message. The result is a valid tree with structured error nodes even for badly broken input, which is exactly what an IDE needs.
+
+### Packrat memoization
+
+Every rule result is memoized by `(rule id, offset)` in a **spatial index** (`SpatialCSTIndex`): successes, failures, recovered errors and dependency limits. Re-parsing the same rule at the same offset is never repeated, which bounds backtracking cost. The index is organized by offset, so an edit invalidates exactly the entries whose span it touched, and queued edits are translated lazily on lookup and compacted periodically instead of rebuilding the whole memo per keystroke.
+
+### Convergence incremental parsing
+
+After an edit, the parser finds the **smallest element containing the change** and re-parses only that element, at its start offset, against a transactional view of the memo:
+
+- If the re-parse succeeds and ends exactly where the old node ended (plus the edit delta), the new green node is **spliced into the old tree** - the rest of the document is reused untouched.
+- Otherwise it falls back to a full parse, with the failed attempt discarded safely.
+
+Incremental modes are selectable per parser (`None`, `PackratMemo`, `Convergence`, `Both`), and batched edits (several keystrokes at once) are supported. The invariants are enforced by a fuzz harness: after random edit scripts, the incremental tree must equal a fresh parse.
+
+### Multi-target code generation
+
+The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.ts`), then each target emitter formats the result into its own language. The C# runtime/emitter pair is the reference; every other target is a 1:1 port of it, and `tests/gen_all_targets.ts --compile` generates all targets, compiles them and requires each `--dump` output to match C#.
+
+---
+
+## 🆚 How it compares
+
+| | **SyntaxEngine** | **tree-sitter** | **ANTLR 4** |
+| --- | --- | --- | --- |
+| **Parsing strategy** | Scannerless recursive descent with ordered choice, packrat memoization, DFA-compiled terminals | Bottom-up LR/GLR over a generated C parser | Adaptive LL(*) over a token stream (ALL(*)) |
+| **Lexing** | None - rules match raw text | Separate lexer rules, plus an optional C external scanner | Separate lexer grammar, often a combined `.g4` |
+| **Grammar language** | Fluent JavaScript/TypeScript DSL | `grammar.js` DSL | ANTLR `.g4` notation |
+| **Tree model** | Red-green (Roslyn-inspired): immutable hash-consed green nodes, lazy red facades | Immutable CST with incremental node reuse | Mutable parse tree + visitor/listener |
+| **Incremental parsing** | Yes - packrat memo + convergence splicing | Yes - a design goal (node reuse) | No - full reparse |
+| **Error recovery** | Sync-set scanning with structured error nodes and canonical messages | Heuristic error recovery | Error strategies (sync/follow sets, bail) |
+| **Indentation-sensitive languages** | Needs an external matcher rule (roadmap); a fixed indent unit works today | External scanner | Handled by the lexer (e.g. the Python3 lexer) |
+| **Output languages** | 10 targets from one grammar (C#, Java, C++, Go, TS, JS, Python, Dart, Rust, Swift) | Generated C parser with bindings | Many targets via StringTemplate |
+
+Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based and reparses from scratch. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree, real error recovery, and a single grammar that emits native parsers for many languages.
+
+---
+
+## 🧠 Built with long-context model analysis
+
+The multi-target runtime (ten languages, each a 1:1 port of the reference C# implementation) was developed with the help of **SubQ Savant's long-context analysis**: holding the full runtime templates, the emitters and the conformance outputs in one context made it possible to keep every target behaviorally identical and to carry a change consistently across all languages in a single pass.
+
+---
+
+## 🛠️ Workbench Modules
 
 The workbench is divided into two highly tailored workflows, optimized for development, visualization, and validation:
 
 ### 1. Grammar Designer View
 The primary environment for writing and mapping syntax element logic:
 *   **Live Fluent Rule Editor**: An embedded code editor featuring Prism syntax highlighting, matching helper brackets, and reactive compiling. As you change your fluent chains, the engine rebuilds.
-*   **Visual Grammar Flow**: Stagger-animated rule detail panels, visual dependencies lists, and custom cross-rule references (`referencedBy` and `references`).
+*   **Visual Grammar Flow**: Stagger-animated rule detail panels, visual dependency lists, and custom cross-rule references (`referencedBy` and `references`).
 
 ### 2. Interactive Parser Playground
 A live feedback loop for pasting and checking actual source scripts:
@@ -41,21 +113,47 @@ A live feedback loop for pasting and checking actual source scripts:
 
 ---
 
-## 🧩 Fluent API Reference & Pattern Engine
+## 🧩 Grammar authoring
 
-SyntaxEngine structures parsing chains with a human-scannable fluent builder interface
-See [SKILL.md](SKILL.md) for more info.
+Grammars are written with the fluent builder API (`Element`, `Token`, `Expects`, `OneOffToken`, `SeparatedByToken`, `BeginScope`/`EndScope`, `As`, `WithError`, ...).
+See [SKILL.md](SKILL.md) for the full API reference and guidance.
 
 ---
 
-## 💻 Technical Core & Setup
+## 💻 CLI
 
-The workbench is modern, fast, and light, powered by the following stack:
-*   **Frontend Core**: [React JS](https://react.dev) with [Vite](https://vite.dev) and fully strict TypeScript static type checks.
-*   **Animation**: Physics transitions and staggered entrance menus styled with [Motion](https://motion.dev).
-*   **Icons**: Scalable vector icons powered by `lucide-react`.
-*   **Tree Engine**: Collapsible nodes and custom scrollbars for deep inspect scopes.
-*   **Bundling**: Configured using Tailwind CSS and Vite asset bundlers.
+The workbench is also available as a command-line tool (`syntax-engine`, bundled to `dist/cli.cjs`):
+
+```bash
+# Install globally (or run with npx syntax-engine ...)
+npm install -g syntax-engine
+
+# Analyze a grammar and print its diagnostics
+syntax-engine validate grammar.txt
+
+# Generate code for a target (cs, java, cpp, go, ts, js, python, dart, rust, swift)
+syntax-engine generate grammar.txt --target cs
+syntax-engine generate grammar.txt --target rust --combined --out generated/rust
+
+# Parse a file with a grammar: print the diagnostics and the CST
+syntax-engine parse grammar.txt shader.shader
+syntax-engine parse grammar.txt shader.shader --errors-only
+```
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--target, -t <target>` | Target language: `cs`, `java`, `cpp`, `go`, `ts`, `js`, `python`, `dart`, `rust`, `swift` |
+| `--out, -o <dir>` | Output directory (default `generated/<target>`) |
+| `--namespace, -n <name>` | Namespace/package (default `SyntaxEngine.<RootName>`, adapted per language) |
+| `--combined` / `--full` | One self-contained file instead of the modular split (not available for Java) |
+| `--profiler` | Include the per-element profiler in the generated code |
+| `--errors-only` | `parse`: print only the diagnostics, not the CST |
+
+A grammar file is the same DSL snippet you write in the workbench editor - read [SKILL.md](SKILL.md) for how to author one.
+
+---
 
 ### Project Scripts
 

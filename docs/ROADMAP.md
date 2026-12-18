@@ -202,6 +202,14 @@ Idea backlog (not committed):
 - [x] C# query fixes found by the parity harness: `GetPreOrderCandidates`
       recursed forever (it re-added each node as its own child), and the
       child-pattern scan could match the parent node itself.
+- [ ] External matcher / semantic-predicate rule (indentation-sensitive
+      languages such as Python): a custom rule implemented by the runtime
+      that can keep state while matching (an indent stack for INDENT/DEDENT),
+      like tree-sitter's external scanner or ANTLR semantic predicates. Today
+      a grammar can only model a fixed indent unit; real Python indentation
+      depends on the actual whitespace text, which a static rule cannot
+      compare. Alternatives: pre-tokenize the input (CPython does this) or
+      extend the DSL.
 - [ ] Capturing lookahead (e.g. `Peek` that fills an AST field without
       consuming): blocked by the tree invariant - fields are derived from
       children, and a captured node with width would make a parent's width
