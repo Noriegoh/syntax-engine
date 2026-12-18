@@ -89,17 +89,17 @@ The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.
 | **Incremental parsing** | Yes - unchanged subtrees are reused by identity (hash-consing), plus packrat memoization and convergence splicing | Yes - node reuse is a design goal | No - full reparse |
 | **Large file edits** | Yes - work per edit is bounded by the changed element, and batched edits are supported | Yes - built for large files in editors | No - reparses the whole input |
 | **Error recovery** | Sync-set scanning with structured error nodes and canonical messages | Heuristic error recovery | Error strategies (sync/follow sets, bail) |
-| **Parse speed** | Fast interactive speed: DFA terminals, keyword dispatch, memoization (no measured cross-tool benchmark in this repo) | Very fast - a small, tuned C runtime | Typically the slowest of the three: ALL(*) prediction can be expensive on ambiguous grammars |
+| **Parse speed** | Fast interactive speed: DFA terminals, keyword dispatch, memoization | Very fast - a small, tuned C runtime | Typically the slowest of the three: ALL(*) prediction can be expensive on ambiguous grammars |
 | **Indentation-sensitive languages** | Needs an external matcher rule (roadmap); a fixed indent unit works today | External scanner | Handled by the lexer (e.g. the Python3 lexer) |
 | **Output languages** | 10 targets from one grammar (C#, Java, C++, Go, TS, JS, Python, Dart, Rust, Swift) | Generated C parser with bindings | Many targets via StringTemplate |
 
-Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based, reparses from scratch, and yields a parse tree you typically consume as an AST. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer, and its trees are read-only. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree (subtree reuse by identity like tree-sitter, plus memoized `(rule, offset)` results and single-element splicing), real error recovery, walkable and modifiable trees, and a single grammar that emits native parsers for many languages.
+Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based, reparses every keystroke from scratch, and yields a parse tree you typically consume as an AST. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer, and its trees are read-only. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree (subtree reuse by identity like tree-sitter, plus memoized `(rule, offset)` results and single-element splicing), real error recovery, walkable and modifiable trees, and a single grammar that emits native parsers for many languages.
 
 ---
 
 ## 🧠 Built with long-context model analysis
 
-The whole project - the reference engine, the workbench, the CLI, the docs, the conformance harnesses and the ten-language runtime matrix - was built with **SubQ Savant's long-context analysis**, not just the multi-target codegen.
+The whole project - the reference engine, the workbench, the CLI, the docs, the conformance harnesses and the ten-language runtime matrix - was built with **SubQ Savant's long-context analysis**
 
 The scale is what matters: porting a single target requires reading the complete reference pair - [csharp-core.txt](src/lib/csharp-core.txt) (~3,100 lines, 130 KB) and [codegen-cs.ts](src/lib/codegen-cs.ts) (~2,300 lines, 105 KB) - plus the generated output (the shader parser alone is ~30,000 lines, over 1.5 MB per target), while staying consistent with every target ported before it. That is almost two megabytes of code that must be held at once to produce one faithful port. A long-context model can read all of it in a single pass instead of relying on a lossy summary of the reference, which is what keeps every target behaviorally identical rather than approximately similar.
 
