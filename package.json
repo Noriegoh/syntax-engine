@@ -20,7 +20,9 @@
     "lint": "tsc --noEmit",
     "test:fuzz": "tsx tests/fuzz_incremental.ts",
     "test:query": "tsx tests/query_tests.ts",
-    "test:conformance": "tsx tests/conformance_csharp.ts"
+    "test:conformance": "tsx tests/conformance_csharp.ts",
+    "test:gen_all_targets" : "tsx tests/gen_all_targets.ts --compile",
+    "test:csharp_gen" : "tsx tests/test_csharp_generation.js"
   },
   "devDependencies": {
     "@codemirror/autocomplete": "^6.20.2",

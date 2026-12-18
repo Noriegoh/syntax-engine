@@ -158,8 +158,8 @@ editors and AI agents.
   into child elements once an ancestor committed, and is reset by
   choice/optional/trivia/loops (oneOrMore keeps it for the first iteration).
   Generated code sets it per rule in `codegen-cs.ts`; keep the two in step.
-- `generated.cs` is a build artifact of `run_node_test_v2.js`; don't hand-edit
-  or commit manual changes to it.
+- `generated.cs` is a build artifact of `tests/gen_all_targets.ts`; don't
+  hand-edit or commit manual changes to it.
 - The generated C# now compiles with 0 errors / 0 warnings and produces token
   streams identical to the TS engine on the conformance inputs. When
   validating C# changes, regenerate and build the generated project (see
@@ -171,8 +171,10 @@ editors and AI agents.
 - `npm run test:fuzz` - incremental results must equal fresh parses (TS).
 - `npm run test:query` - CST query patterns, caching, incremental reuse and
   grammar-reload invalidation (TS).
-- `node run_node_test_v2.js` - regenerates the C# output, verifies every
-  called DFA method is declared, and compiles the generated C#.
+- `npx tsx tests/gen_all_targets.ts --compile` - generates every target,
+  compiles each one and requires each `--dump` output to match C# (needs
+  `JDK_HOME`, `DART_HOME`, `SWIFT_SDK` and the MSVC toolchain). Without
+  `--compile` it only generates and prints per-target hashes.
 - `npm run test:conformance` - parses the same inputs with TS and C# and
   requires matching terminal streams, offsets and recovered offsets; compares
   CST query matches across both engines; then runs the C# self-check

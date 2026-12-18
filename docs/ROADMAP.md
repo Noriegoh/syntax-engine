@@ -18,7 +18,8 @@ conformance gates new targets.
 
 - [x] Fix generated C# compilation - all 8 blocker groups below are resolved;
       the generated project builds with 0 errors / 0 warnings.
-- [x] Add a real compile check for generated C# to `run_node_test_v2.js`:
+- [x] Add a real compile check for generated C# (now in
+      `tests/gen_all_targets.ts --compile`):
       after generating, it builds the `conformance` project (which compiles
       `generated.cs`) and fails if the build fails.
 - [x] Build a cross-language conformance harness: `tests/conformance/` (C# dump +
@@ -151,6 +152,10 @@ Python 3, Swift, TypeScript and Rust.**
       this project).
 - [x] Each target ships with a compile check and the conformance harness
       (`tests/conformance/<target>/`, inputs shared in `tests/conformance/inputs/`).
+- [ ] Benchmarks and CST query tests for every target: today only C# has
+      benchmarks and query parity, so each generated target should get both
+      (query drivers in its conformance folder, a benchmark project mirroring
+      `tests/benchmarks/csharp`).
 
 ## Phase 5 - DSL / SyntaxElement exploration
 

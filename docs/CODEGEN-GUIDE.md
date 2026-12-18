@@ -40,7 +40,7 @@ compiler); the workbench never imports it.
 | `src/lib/codegen-core.ts` | Target-neutral codegen: element collection, `ICodeGenerator`/`BaseCodeGenerator`, NFA construction, DFA minimization, DFA transition compilation, regex ids, `sanitize`/`escapeString`. |
 | `src/lib/codegen-cs.ts` | C# emitter (~2.2k lines): DFA methods, strongly-typed node classes, `CSharpCodeGenerator`, `generateFullCSharp`, `generateModularCSharp`, the `ParseRule` switch, `RuleExpectations` table, green cache, options. |
 | `src/lib/csharp-core.txt` | Hand-written C# runtime template (~2.2k lines), imported as raw text and spliced into the output: `GreenNode` + cache, `SpatialCSTIndex`, `ParserContext`/`ParserOptions`, `IncrementalParser` (with the convergence check), `CSTQuery`, `RedNode`, `ParserExtensions` (speculation helpers, `MatchLiteral`, trivia). |
-| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx`, verifies every called DFA method is declared, then compiles the `tests/conformance/csharp` project as a real build check. |
+| `tests/gen_all_targets.ts` | Generates every target and prints hashes; with `--compile` it builds each target and compares its `--dump` output against C#. This is the cross-target gate. |
 | `generated.cs` | Build artifact (git-ignored, kept locally). Never hand-edit or commit manual changes. |
 | `tests/conformance/csharp/` | C# side of the conformance harness: `Program.cs` (`--dump <file>` normalized parse JSON, `--selfcheck <dir>` incremental-vs-fresh across memo modes, `--query` for query parity, `--profile`/`--bench` for timing). Inputs are shared under `tests/conformance/inputs/`; one folder per target. |
 | `tests/conformance_csharp.ts` | Node driver (`npm run test:conformance`): builds the C# project, compares TS vs C# per input and for CST queries, then runs the C# self-check. |
@@ -206,9 +206,10 @@ by `--profile`) is a generation-time option, off by default:
 `generateFullCSharp(root, ns, true)` / `generateModularJava(root, { includeProfiler: true })`.
 When off, the `Parse<Element>` wrapper and the runtime profiler members are
 not emitted at all (marker regions in the runtime templates), so the hot path
-pays neither the call nor the branch. The dev harnesses (`tests/test_csharp_generation.js`,
-`tests/test_java_shader.ts`) generate with it on; the workbench export uses
-the default.
+pays neither the call nor the branch. The conformance generation in
+`tests/gen_all_targets.ts` enables it for C#, Java, Dart and Swift (so
+`--profile`/`--bench` keep working there); the workbench export uses the
+default.
 
 ## Verification commands
 
@@ -216,11 +217,11 @@ the default.
 npx tsc --noEmit                  # type check
 npm run test:fuzz                # incremental == fresh parse (TS)
 npm run test:query               # CST query engine (TS)
-node run_node_test_v2.js         # regenerate generated.cs, verify DFAs, compile C#
 npm run test:conformance         # TS vs C# per input + query parity + C# self-check
+npx tsx tests/gen_all_targets.ts --compile   # all targets: generate, compile, dump parity
 dotnet run -c Release --project tests/benchmarks/csharp
 
-# Parsing-time deep dive (after run_node_test_v2.js):
+# Parsing-time deep dive (after generating):
 dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --bench <file> [rounds]
 dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --profile <file> [top]
 ```

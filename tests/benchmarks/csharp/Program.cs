@@ -5,7 +5,7 @@
  * valid input, scaling input, error-heavy input. Prints ms/op and KB/op.
  *
  * Run:
- *   node run_node_test_v2.js            # regenerate generated.cs first
+ *   npx tsx tests/gen_all_targets.ts    # regenerate generated.cs first
  *   dotnet run -c Release --project tests/benchmarks/csharp -- [iterations]
  */
 using System;

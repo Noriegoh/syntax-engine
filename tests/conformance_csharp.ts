@@ -11,7 +11,7 @@
  * memo modes).
  *
  * Run:
- *   node run_node_test_v2.js      # regenerate generated.cs first
+ *   npx tsx tests/gen_all_targets.ts   # regenerate generated.cs first
  *   npm run test:conformance
  */
 import fs from 'fs';
