@@ -73,4 +73,11 @@ npm run build
 
 # Run the TypeScript type check and linter
 npm run lint
+
+# Desktop app (Tauri): dev window, or a packaged build
+npm run tauri dev
+npm run tauri build
+
+# Build the syntax-engine CLI (npm bin, dist/cli.cjs)
+npm run build:cli
 ```
