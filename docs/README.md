@@ -27,11 +27,17 @@ The syntax tree is the two-layer design Roslyn popularized:
 
 The architectural payoff is incremental work: positions live only on red nodes, so after an edit no offsets need shifting in the green tree; untouched subtrees are reused by identity (pointer equality); and comparing two trees is comparing green references. This is the same reason Roslyn's IDE can reparse a keystroke in a million-line document.
 
-### DFA-compiled terminals and the green-node cache
+### DFA-compiled terminals
 
 Each regex terminal is compiled **at code generation time** into an NFA and then a **minimized DFA**, emitted as a state-machine `switch` (one method per distinct pattern, shared across rules by a `DfaRegistry`). At runtime there is no regex engine on the hot path - just table-driven character comparisons, with longest-match semantics and first-accept handling for lazy quantifiers; very large transitions are emitted guarded by the complement of their ranges.
 
-The generated runtime also keeps a **green-node cache**: hash-consing means repeated parses of the same text structure return the same green instance, which keeps the incremental tree stable across reparses.
+### The DFA cache
+
+Backtracking and speculative parsing retry the same terminal at the same offset over and over. During a parse, every terminal match result is therefore cached in `ParserContext.DfaCache`, keyed by `(offset, dfa id)` (a single packed `long`), so a retry is a dictionary hit instead of re-running the state machine. It is per parse (never stale across edits) and toggleable with `ParserOptions.EnableDfaCache`.
+
+### The green-node cache
+
+Separately from the DFA cache, green nodes are **hash-consed** in a process-wide cache keyed by `(type, structure, width, value)`: structurally identical subtrees share one instance. This is what gives incremental parsing identity-based reuse - an unchanged subtree is the *same object* after an edit, so the new tree reuses it by pointer equality, and the cache survives reparses.
 
 ### Keyword trie and first-set dispatch
 
@@ -76,19 +82,26 @@ The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.
 | **Parsing strategy** | Scannerless recursive descent with ordered choice, packrat memoization, DFA-compiled terminals | Bottom-up LR/GLR over a generated C parser | Adaptive LL(*) over a token stream (ALL(*)) |
 | **Lexing** | None - rules match raw text | Separate lexer rules, plus an optional C external scanner | Separate lexer grammar, often a combined `.g4` |
 | **Grammar language** | Fluent JavaScript/TypeScript DSL | `grammar.js` DSL | ANTLR `.g4` notation |
-| **Tree model** | Red-green (Roslyn-inspired): immutable hash-consed green nodes, lazy red facades | Immutable CST with incremental node reuse | Mutable parse tree + visitor/listener |
-| **Incremental parsing** | Yes - packrat memo + convergence splicing | Yes - a design goal (node reuse) | No - full reparse |
+| **Tree model** | Red-green (Roslyn-inspired): immutable hash-consed green nodes, lazy red facades | Immutable CST with incremental node reuse | Mutable parse tree, usually reduced to an AST with listeners/visitors |
+| **Tree kind** | CST (plus typed AST views and `.Hide()`) | CST | Parse tree, consumed as an AST |
+| **Walkable / modifiable** | Yes - generated `SyntaxVisitor` and `SyntaxRewriter` (rewriting produces a new tree) | Read-only; edits come from incremental reparsing | Yes - mutable tree with visitor/listener |
+| **Input** | `ITextDocument` (length + indexed access), so a piece table / piece tree plugs in directly | `TSInput` read callback | `CharStream` (usually a plain string) |
+| **Incremental parsing** | Yes - unchanged subtrees are reused by identity (hash-consing), plus packrat memoization and convergence splicing | Yes - node reuse is a design goal | No - full reparse |
+| **Large file edits** | Yes - work per edit is bounded by the changed element, and batched edits are supported | Yes - built for large files in editors | No - reparses the whole input |
 | **Error recovery** | Sync-set scanning with structured error nodes and canonical messages | Heuristic error recovery | Error strategies (sync/follow sets, bail) |
+| **Parse speed** | Fast interactive speed: DFA terminals, keyword dispatch, memoization (no measured cross-tool benchmark in this repo) | Very fast - a small, tuned C runtime | Typically the slowest of the three: ALL(*) prediction can be expensive on ambiguous grammars |
 | **Indentation-sensitive languages** | Needs an external matcher rule (roadmap); a fixed indent unit works today | External scanner | Handled by the lexer (e.g. the Python3 lexer) |
 | **Output languages** | 10 targets from one grammar (C#, Java, C++, Go, TS, JS, Python, Dart, Rust, Swift) | Generated C parser with bindings | Many targets via StringTemplate |
 
-Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based and reparses from scratch. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree, real error recovery, and a single grammar that emits native parsers for many languages.
+Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based, reparses from scratch, and yields a parse tree you typically consume as an AST. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer, and its trees are read-only. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree (subtree reuse by identity like tree-sitter, plus memoized `(rule, offset)` results and single-element splicing), real error recovery, walkable and modifiable trees, and a single grammar that emits native parsers for many languages.
 
 ---
 
 ## 🧠 Built with long-context model analysis
 
-The multi-target runtime (ten languages, each a 1:1 port of the reference C# implementation) was developed with the help of **SubQ Savant's long-context analysis**: holding the full runtime templates, the emitters and the conformance outputs in one context made it possible to keep every target behaviorally identical and to carry a change consistently across all languages in a single pass.
+The whole project - the reference engine, the workbench, the CLI, the docs, the conformance harnesses and the ten-language runtime matrix - was built with **SubQ Savant's long-context analysis**, not just the multi-target codegen.
+
+The scale is what matters: porting a single target requires reading the complete reference pair - [csharp-core.txt](src/lib/csharp-core.txt) (~3,100 lines, 130 KB) and [codegen-cs.ts](src/lib/codegen-cs.ts) (~2,300 lines, 105 KB) - plus the generated output (the shader parser alone is ~30,000 lines, over 1.5 MB per target), while staying consistent with every target ported before it. That is almost two megabytes of code that must be held at once to produce one faithful port. A long-context model can read all of it in a single pass instead of relying on a lossy summary of the reference, which is what keeps every target behaviorally identical rather than approximately similar.
 
 ---
 
@@ -152,6 +165,7 @@ Options:
 | `--errors-only` | `parse`: print only the diagnostics, not the CST |
 
 A grammar file is the same DSL snippet you write in the workbench editor - read [SKILL.md](SKILL.md) for how to author one.
+To build and run the code it emits, see [USING-GENERATED-CODE.md](USING-GENERATED-CODE.md).
 
 ---
 
