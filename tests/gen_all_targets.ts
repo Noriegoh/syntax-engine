@@ -18,10 +18,8 @@ import {
 } from '../src/lib/syntax-element.js';
 
 const compile = process.argv.includes('--compile');
-const jdk = process.env.JDK_HOME;
-const dartSdk = process.env.DART_HOME;
-const swiftSdk = process.env.SWIFT_SDK;
 const vc = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
+const MAX_BUFFER = 64 * 1024 * 1024;
 
 function nodeVariant(emitter: string, template: string): string {
   const src = `src/lib/${emitter}`;
@@ -58,6 +56,85 @@ function collectFiles(dir: string, ext: string): string[] {
     else if (entry.name.endsWith(ext)) out.push(full);
   }
   return out;
+}
+
+/** True when a probe command runs successfully (a toolchain is present). */
+function commandWorks(command: string): boolean {
+  try {
+    execSync(command, { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Versioned subdirectories of parent (e.g. Swift toolchains), oldest first. */
+function versionedDirs(parent: string): string[] {
+  if (!fs.existsSync(parent)) return [];
+  return fs.readdirSync(parent).filter(name => /^\d/.test(name)).sort((a, b) =>
+    a.localeCompare(b, undefined, { numeric: true }));
+}
+
+/** Reports a target that cannot be built, then the run continues. */
+function skipTarget(target: string, toolchain: string, hint?: string): void {
+  console.log(`skip ${target}: not built, the ${toolchain} toolchain is not installed${hint ? ` (${hint})` : ''}`);
+}
+
+/** JDK_HOME, or javac/java on PATH. */
+function findJava(): { javac: string; java: string } | null {
+  if (process.env.JDK_HOME) {
+    const bin = path.join(process.env.JDK_HOME, 'bin');
+    const javac = path.join(bin, 'javac.exe');
+    if (fs.existsSync(javac)) return { javac: `"${javac}"`, java: `"${path.join(bin, 'java.exe')}"` };
+  }
+  if (commandWorks('javac -version')) return { javac: 'javac', java: 'java' };
+  return null;
+}
+
+/** DART_HOME, or dart on PATH. */
+function findDart(): string | null {
+  if (process.env.DART_HOME) {
+    const exe = path.join(process.env.DART_HOME, 'bin', 'dart.exe');
+    if (fs.existsSync(exe)) return `"${exe}"`;
+  }
+  return commandWorks('dart --version') ? 'dart' : null;
+}
+
+/**
+ * Swift needs the compiler, the Windows SDK and the runtime directory.
+ * SWIFT_SDK overrides the SDK; otherwise the toolchain is looked for on PATH
+ * and in the standard install locations.
+ */
+function findSwift(): { swiftc: string; sdk: string; runtimeDir: string | null } | null {
+  const roots = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Swift') : '',
+    'C:\\Program Files\\Swift',
+  ].filter(Boolean);
+  let swiftc: string | null = commandWorks('swiftc --version') ? 'swiftc' : null;
+  let sdk: string | null = process.env.SWIFT_SDK ?? null;
+  let runtimeDir: string | null = null;
+  for (const root of roots) {
+    if (!swiftc) {
+      for (const version of versionedDirs(path.join(root, 'Toolchains')).reverse()) {
+        const candidate = path.join(root, 'Toolchains', version, 'usr', 'bin', 'swiftc.exe');
+        if (fs.existsSync(candidate)) { swiftc = candidate; break; }
+      }
+    }
+    if (!sdk) {
+      for (const version of versionedDirs(path.join(root, 'Platforms')).reverse()) {
+        const candidate = path.join(root, 'Platforms', version, 'Windows.platform', 'Developer', 'SDKs', 'Windows.sdk');
+        if (fs.existsSync(candidate)) { sdk = candidate; break; }
+      }
+    }
+    if (!runtimeDir) {
+      for (const version of versionedDirs(path.join(root, 'Runtimes')).reverse()) {
+        const candidate = path.join(root, 'Runtimes', version, 'usr', 'bin');
+        if (fs.existsSync(candidate)) { runtimeDir = candidate; break; }
+      }
+    }
+  }
+  if (!swiftc || !sdk) return null;
+  return { swiftc, sdk, runtimeDir };
 }
 
 const grammarCode = fs.readFileSync('tests/default-grammar.txt', 'utf8');
@@ -184,79 +261,150 @@ async function main() {
   }
 
   if (compile) {
-    if (!jdk) throw new Error('JDK_HOME is required for --compile');
     console.log('\nCompiling...');
-    const javaSources = collectFiles('tests/conformance/java/src', '.java');
-    execSync(`"${jdk}\\bin\\javac.exe" -d tests/conformance/java/out ${javaSources.join(' ')} tests/conformance/java/driver/Conformance.java 2>&1`, { shell: 'cmd.exe' });
-    console.log('javac ok');
-    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\tests\\conformance\\cpp && cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\\cpp_check.exe"`, { stdio: 'inherit' });
-    console.log('MSVC ok');
-    fs.mkdirSync('tests/conformance/go/src/driver', { recursive: true });
-    fs.copyFileSync('tests/conformance/go/driver/main.go', 'tests/conformance/go/src/driver/main.go');
-    fs.writeFileSync('tests/conformance/go/src/go.mod', 'module syntaxengine\n\ngo 1.23\n');
-    execSync('go build -o driver/conformance.exe ./driver', { cwd: 'tests/conformance/go/src', stdio: 'inherit' });
-    console.log('go build ok');
-    execSync('npx tsc -p tests/conformance/ts/tsconfig.json', { stdio: 'inherit' });
-    console.log('tsc ok');
-    execSync('python -m compileall -q tests/conformance/python/generated tests/conformance/python/driver', { stdio: 'inherit' });
-    console.log('python compile ok');
-    if (!dartSdk) throw new Error('DART_HOME is required for --compile');
-    // `dart analyze` exits nonzero for warnings too, so capture its output and
-    // fail only on actual errors.
-    let dartOut = '';
-    try {
-      dartOut = execSync(`"${dartSdk}\\bin\\dart.exe" analyze tests/conformance/dart 2>&1`, { encoding: 'utf8' }) as string;
-    } catch (e: any) {
-      dartOut = String(e.stdout ?? '');
+    // Toolchains are discovered automatically. A missing one skips its target
+    // with a clear message instead of failing the whole run, so no paths need
+    // to be configured to use --compile.
+    const dotnetOk = commandWorks('dotnet --version');
+    const nodeOk = commandWorks('node --version');
+    const pythonOk = commandWorks('python --version');
+    const goOk = commandWorks('go version');
+    const cargoOk = commandWorks('cargo --version');
+    const msvcOk = fs.existsSync(vc);
+    const java = findJava();
+    const dart = findDart();
+    const swift = findSwift();
+    // One runner per built target, executed for every input.
+    const runners: [string, (input: string) => string][] = [];
+
+    if (!dotnetOk) {
+      skipTarget('C#', '.NET');
+    } else {
+      execSync('dotnet build tests/conformance/csharp -c Release --nologo -v q', { stdio: 'inherit' });
+      console.log('dotnet build ok');
     }
-    const dartErrors = dartOut.split('\n').filter(l => /^\s*error/.test(l));
-    if (dartErrors.length > 0) throw new Error(`dart analyze reported ${dartErrors.length} error(s):\n${dartErrors.slice(0, 10).join('\n')}`);
-    console.log('dart analyze ok');
-    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\tests\\conformance\\rust && cargo build 2>&1"`, { stdio: 'inherit' });
-    console.log('cargo ok');
-    for (const f of fs.readdirSync('tests/conformance/js/generated')) {
-      execSync(`node --check tests/conformance/js/generated/${f}`, { stdio: 'inherit' });
+
+    if (!java) {
+      skipTarget('Java', 'Java (JDK)', 'set JDK_HOME or put javac on PATH');
+    } else {
+      const javaSources = collectFiles('tests/conformance/java/src', '.java');
+      execSync(`${java.javac} -d tests/conformance/java/out ${javaSources.join(' ')} tests/conformance/java/driver/Conformance.java 2>&1`, { shell: 'cmd.exe' });
+      console.log('javac ok');
+      runners.push(['Java', input => execSync(`${java.java} -cp tests/conformance/java/out syntaxengine.Conformance --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
     }
-    execSync('node --check tests/conformance/js/driver/main.js', { stdio: 'inherit' });
-    console.log('node --check ok');
-    if (!swiftSdk) throw new Error('SWIFT_SDK is required for --compile (path to Windows.sdk); put the Swift toolchain and runtime on PATH');
-    fs.mkdirSync('tests/conformance/swift/build', { recursive: true });
-    const swiftSources = collectFiles('tests/conformance/swift/generated', '.swift');
-    execSync(`swiftc -sdk "${swiftSdk}" -O ${swiftSources.join(' ')} tests/conformance/swift/driver/main.swift -o tests/conformance/swift/build/conformance.exe 2>&1`, { stdio: 'inherit' });
-    console.log('swiftc ok');
+
+    if (!msvcOk) {
+      skipTarget('C++', 'MSVC', 'Visual Studio Build Tools not found');
+    } else {
+      execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\tests\\conformance\\cpp && cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\\cpp_check.exe"`, { stdio: 'inherit' });
+      console.log('MSVC ok');
+      runners.push(['C++', input => execSync(`tests\\conformance\\cpp\\build\\cpp_check.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+    }
+
+    if (!goOk) {
+      skipTarget('Go', 'Go');
+    } else {
+      fs.mkdirSync('tests/conformance/go/src/driver', { recursive: true });
+      fs.copyFileSync('tests/conformance/go/driver/main.go', 'tests/conformance/go/src/driver/main.go');
+      fs.writeFileSync('tests/conformance/go/src/go.mod', 'module syntaxengine\n\ngo 1.23\n');
+      execSync('go build -o driver/conformance.exe ./driver', { cwd: 'tests/conformance/go/src', stdio: 'inherit' });
+      console.log('go build ok');
+      runners.push(['Go', input => execSync(`tests\\conformance\\go\\src\\driver\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+    }
+
+    if (!nodeOk) {
+      skipTarget('TypeScript', 'Node.js');
+      skipTarget('JavaScript', 'Node.js');
+    } else {
+      execSync('npx tsc -p tests/conformance/ts/tsconfig.json', { stdio: 'inherit' });
+      console.log('tsc ok');
+      runners.push(['TS', input => execSync(`npx tsx tests/conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+      for (const f of fs.readdirSync('tests/conformance/js/generated')) {
+        execSync(`node --check tests/conformance/js/generated/${f}`, { stdio: 'inherit' });
+      }
+      execSync('node --check tests/conformance/js/driver/main.js', { stdio: 'inherit' });
+      console.log('node --check ok');
+      runners.push(['JS', input => execSync(`node tests/conformance/js/driver/main.js --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+    }
+
+    if (!pythonOk) {
+      skipTarget('Python', 'Python');
+    } else {
+      execSync('python -m compileall -q tests/conformance/python/generated tests/conformance/python/driver', { stdio: 'inherit' });
+      console.log('python compile ok');
+      runners.push(['Python', input => execSync(`python tests/conformance/python/driver/main.py --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+    }
+
+    if (!dart) {
+      skipTarget('Dart', 'Dart', 'set DART_HOME or put dart on PATH');
+    } else {
+      // `dart analyze` exits nonzero for warnings too, so capture its output
+      // and fail only on actual errors.
+      let dartOut = '';
+      try {
+        dartOut = execSync(`${dart} analyze tests/conformance/dart 2>&1`, { encoding: 'utf8' }) as string;
+      } catch (e: any) {
+        dartOut = String(e.stdout ?? '');
+      }
+      const dartErrors = dartOut.split('\n').filter(l => /^\s*error/.test(l));
+      if (dartErrors.length > 0) throw new Error(`dart analyze reported ${dartErrors.length} error(s):\n${dartErrors.slice(0, 10).join('\n')}`);
+      console.log('dart analyze ok');
+      runners.push(['Dart', input => execSync(`${dart} run tests/conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+    }
+
+    if (!cargoOk) {
+      skipTarget('Rust', 'Rust (cargo)');
+    } else {
+      // On Windows the linker comes from the MSVC environment when available.
+      if (msvcOk) {
+        execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\tests\\conformance\\rust && cargo build 2>&1"`, { stdio: 'inherit' });
+      } else {
+        execSync('cargo build 2>&1', { cwd: 'tests/conformance/rust', stdio: 'inherit' });
+      }
+      console.log('cargo ok');
+      runners.push(['Rust', input => execSync(`tests\\conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER })]);
+    }
+
+    if (!swift) {
+      skipTarget('Swift', 'Swift', 'install Swift or set SWIFT_SDK');
+    } else {
+      const swiftPathDirs = [swift.runtimeDir, swift.swiftc === 'swiftc' ? null : path.dirname(swift.swiftc)].filter(Boolean) as string[];
+      // Override the existing PATH key whatever its casing: a second key
+      // differing only in case leaves the stale value in effect.
+      const pathKey = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') ?? 'Path';
+      const swiftEnv = { ...process.env, [pathKey]: `${swiftPathDirs.join(';')};${process.env[pathKey] ?? ''}` };
+      fs.mkdirSync('tests/conformance/swift/build', { recursive: true });
+      const swiftSources = collectFiles('tests/conformance/swift/generated', '.swift');
+      execSync(`swiftc -sdk "${swift.sdk}" -O ${swiftSources.join(' ')} tests/conformance/swift/driver/main.swift -o tests/conformance/swift/build/conformance.exe 2>&1`, { stdio: 'inherit', env: swiftEnv });
+      console.log('swiftc ok');
+      runners.push(['Swift', input => execSync(`tests\\conformance\\swift\\build\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER, env: swiftEnv })]);
+    }
 
     // Cross-target dump comparison: every target must produce the same tree,
     // offsets and recovered offsets as the C# engine (the TS-verified reference).
-    console.log('\nComparing --dump output against C#...');
-    const inputs = fs.readdirSync('tests/conformance/inputs').filter(f => f.endsWith('.txt')).sort();
-    let mismatches = 0;
-    for (const file of inputs) {
-      const input = `tests/conformance/inputs/${file}`;
-      const cs = JSON.parse(execSync(`dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
-      const runners: [string, string][] = [
-        ['Java', execSync(`"${jdk}\\bin\\java.exe" -cp tests/conformance/java/out syntaxengine.Conformance --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['C++', execSync(`tests\\conformance\\cpp\\build\\cpp_check.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Go', execSync(`tests\\conformance\\go\\src\\driver\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['TS', execSync(`npx tsx tests/conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Python', execSync(`python tests/conformance/python/driver/main.py --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Dart', execSync(`"${dartSdk}\\bin\\dart.exe" run tests/conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Rust', execSync(`tests\\conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['JS', execSync(`node tests/conformance/js/driver/main.js --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Swift', execSync(`tests\\conformance\\swift\\build\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-      ];
-      for (const [target, raw] of runners) {
-        const other = JSON.parse(raw);
-        const diff = compareDumps(cs, other);
-        if (diff) {
-          mismatches++;
-          console.log(`FAIL ${target} ${file}: ${diff}`);
-        } else {
-          console.log(`ok   ${target} ${file}`);
+    if (!dotnetOk) {
+      console.log('\nSkipping the dump comparison: the C# reference could not be built.');
+    } else {
+      console.log('\nComparing --dump output against C#...');
+      const inputs = fs.readdirSync('tests/conformance/inputs').filter(f => f.endsWith('.txt')).sort();
+      let mismatches = 0;
+      for (const file of inputs) {
+        const input = `tests/conformance/inputs/${file}`;
+        const cs = JSON.parse(execSync(`dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: MAX_BUFFER }));
+        for (const [target, run] of runners) {
+          const other = JSON.parse(run(input));
+          const diff = compareDumps(cs, other);
+          if (diff) {
+            mismatches++;
+            console.log(`FAIL ${target} ${file}: ${diff}`);
+          } else {
+            console.log(`ok   ${target} ${file}`);
+          }
         }
       }
+      console.log(mismatches === 0 ? 'cross-target dumps: all match C#' : `cross-target dumps: ${mismatches} mismatch(es)`);
+      if (mismatches > 0) process.exitCode = 1;
     }
-    console.log(mismatches === 0 ? 'cross-target dumps: all match C#' : `cross-target dumps: ${mismatches} mismatch(es)`);
-    if (mismatches > 0) process.exitCode = 1;
   }
 }
 
