@@ -25,6 +25,38 @@ Trivia is woven between elements without cluttering the grammar:
 * **Global wrapper (`Token(pattern, tokenName?)`):** creates a token marker that, inside `.Expects()` or `.Token()`, wraps the pattern with trivia handling and tags it with a token name.
 * **Field labels (`.As(name)`):** maps the last matched (non-trivia) rule's result into a typed field of the parent node. There is no separate token-name setter: token names come from `Token(pattern, "Name")` / `Regex(pattern, "Name")`.
 
+### 3. Trivia assignment (Roslyn's line rule)
+The engine never assigns trivia by itself - it matches whatever your trivia patterns match. But the convention that makes the resulting tree pleasant to consume is Roslyn's **line rule**:
+
+> A token's **trailing trivia** runs to the end of its line - including the newline. Everything after that newline is the **leading trivia** of the next token.
+
+```ts
+int x = 5; // Comment 2   <- "// Comment 2" is trailing trivia of ';'
+// Comment 1              <- and this is leading trivia of 'int' on the next line
+int y = 6;
+```
+
+The recommended definitions (this is what the c# grammar does):
+
+```typescript
+const ws = /\s+/;              // any layout, vertical included
+const lineWs = /[ \t]+/;       // horizontal layout only
+const comment = /\/\/.*|\/\*[\s\S]*?\*\//;
+
+const leadingTrivia = Element('LeadingTriva')
+  .ZeroOrMore(ws, comment);
+const trailingTrivia = Element('TrailingTriva')
+  .ZeroOrMore(lineWs, comment)
+  .Optional(/\r?\n/);          // the line ends here
+
+DefaultLeadingTrivia(leadingTrivia);
+DefaultTrailingTrivia(trailingTrivia);
+```
+
+Why it matters: a comment at the end of a line belongs to the token before it (trailing), not to the token on the next line - so folding, comment toggling, hover and highlighting all attach to the right thing, and each newline is consumed exactly once (no token owns two lines).
+
+This is a convention, not a requirement. A grammar may use a single broad pattern instead - e.g. everything as leading trivia (`DefaultLeadingTrivia(/\s+|\/\/[^\n]*/)` with empty trailing trivia) - which parses the same text but attaches comments to the following token. Offsets stay exact either way, since trivia is part of the tree.
+
 ---
 
 ## 🛑 The Symmetrical Triad: `Token`, `LiteralMatch` and `Literal`
