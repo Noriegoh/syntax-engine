@@ -42,7 +42,7 @@ Options:
   --target, -t    One of: cs, java, cpp, go, ts, js, python, dart, rust, swift
   --out, -o       Output directory (default: generated/<target>)
   --namespace, -n Namespace/package name for the generated code
-                  (default per target: SyntaxEngine for cs/cpp/ts/js, syntaxengine otherwise)
+                  (default: SyntaxEngine.<RootName>; C++ uses ::, Go uses _)
   --profiler      Include the profiler in the generated code
   --combined      Generate one self-contained file instead of the modular
       --full      split (default: modular)
@@ -60,69 +60,76 @@ interface Target {
   modular: (root: SyntaxElement, o: GenerateOptions) => { name: string; content: string }[];
   /** Single self-contained file. */
   full: (root: SyntaxElement, o: GenerateOptions) => string;
-  /** File name for the single-file output. */
-  fullFileName: string;
+  /** Extension of the single-file output (the name is <RootName>Parser<ext>). */
+  fullExtension: string;
 }
 
 const TARGETS: Record<string, Target> = {
   cs: {
     modular: (root, o) => codegenCs.generateModularCSharp(root, { namespace: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenCs.generateFullCSharp(root, o.namespace, o.profiler),
-    fullFileName: 'SyntaxEngine.cs',
+    fullExtension: '.cs',
   },
   java: {
     modular: (root, o) => codegenJava.generateModularJava(root, { package: o.namespace, includeProfiler: o.profiler }),
     // generateFullJava takes no profiler option.
     full: (root, o) => codegenJava.generateFullJava(root, o.namespace),
-    fullFileName: 'SyntaxEngine.java',
+    fullExtension: '.java',
   },
   cpp: {
     modular: (root, o) => codegenCpp.generateModularCpp(root, { namespace: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenCpp.generateFullCpp(root, o.namespace, o.profiler),
-    fullFileName: 'SyntaxEngine.h',
+    fullExtension: '.h',
   },
   go: {
     modular: (root, o) => codegenGo.generateModularGo(root, { package: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenGo.generateFullGo(root, o.namespace, o.profiler),
-    fullFileName: 'syntaxengine.go',
+    fullExtension: '.go',
   },
   ts: {
     modular: (root, o) => codegenTs.generateModularTS(root, { namespace: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenTs.generateFullTS(root, { namespace: o.namespace, includeProfiler: o.profiler }),
-    fullFileName: 'SyntaxEngine.ts',
+    fullExtension: '.ts',
   },
   js: {
     modular: (root, o) => codegenJs.generateModularJS(root, { namespace: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenJs.generateFullJS(root, { namespace: o.namespace, includeProfiler: o.profiler }),
-    fullFileName: 'SyntaxEngine.js',
+    fullExtension: '.js',
   },
   python: {
     modular: (root, o) => codegenPython.generateModularPython(root, { package: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenPython.generateFullPython(root, { package: o.namespace, includeProfiler: o.profiler }),
-    fullFileName: 'syntaxengine.py',
+    fullExtension: '.py',
   },
   dart: {
     modular: (root, o) => codegenDart.generateModularDart(root, { package: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenDart.generateFullDart(root, { package: o.namespace, includeProfiler: o.profiler }),
-    fullFileName: 'syntaxengine.dart',
+    fullExtension: '.dart',
   },
   rust: {
     modular: (root, o) => codegenRust.generateModularRust(root, { includeProfiler: o.profiler }),
     full: (root, o) => codegenRust.generateFullRust(root, { includeProfiler: o.profiler }),
-    fullFileName: 'syntaxengine.rs',
+    fullExtension: '.rs',
   },
   swift: {
     modular: (root, o) => codegenSwift.generateModularSwift(root, { module: o.namespace, includeProfiler: o.profiler }),
     full: (root, o) => codegenSwift.generateFullSwift(root, { module: o.namespace, includeProfiler: o.profiler }),
-    fullFileName: 'SyntaxEngine.swift',
+    fullExtension: '.swift',
   },
 };
 
-const DEFAULT_NAMESPACE: Record<string, string> = {
-  cs: 'SyntaxEngine', cpp: 'SyntaxEngine', ts: 'SyntaxEngine', js: 'SyntaxEngine',
-  java: 'syntaxengine', go: 'syntaxengine', python: 'syntaxengine',
-  dart: 'syntaxengine', rust: 'syntaxengine', swift: 'syntaxengine',
-};
+/**
+ * Default namespace/package: SyntaxEngine.<RootName>, adapted to each
+ * language's syntax (C++ uses `::`, Go needs a plain identifier).
+ */
+function defaultNamespace(target: string, rootName: string): string {
+  const base = `SyntaxEngine.${rootName}`;
+  switch (target) {
+    case 'cpp': return base.replace(/\./g, '::');
+    case 'go': return base.replace(/\./g, '_');
+    default: return base;
+  }
+}
 
 function fail(message: string): never {
   console.error(message);
@@ -251,12 +258,13 @@ function cmdGenerate(args: string[]): void {
   const generate = TARGETS[target];
   if (!generate) fail(`unknown target '${target}' (expected one of: ${Object.keys(TARGETS).join(', ')})`);
   const root = loadGrammar(grammarFile);
-  const namespace = option(options, '--namespace', '-n', '--package') ?? DEFAULT_NAMESPACE[target];
+  const rootName = root.name || 'Root';
+  const namespace = option(options, '--namespace', '-n', '--package') ?? defaultNamespace(target, rootName);
   const outDir = option(options, '--out', '-o') ?? path.join('generated', target);
   const generateOptions = { namespace, profiler: flag(options, '--profiler') };
   // Modular is the default; --combined/--full emits one self-contained file.
   const files = flag(options, '--combined', '--full')
-    ? [{ name: generate.fullFileName, content: generate.full(root, generateOptions) }]
+    ? [{ name: `${rootName}Parser${generate.fullExtension}`, content: generate.full(root, generateOptions) }]
     : generate.modular(root, generateOptions);
   for (const file of files) {
     const full = path.join(outDir, file.name);
