@@ -69,6 +69,12 @@ After an edit, the parser finds the **smallest element containing the change** a
 
 Incremental modes are selectable per parser (`None`, `PackratMemo`, `Convergence`, `Both`), and batched edits (several keystrokes at once) are supported. The invariants are enforced by a fuzz harness: after random edit scripts, the incremental tree must equal a fresh parse.
 
+### CST query engine
+
+The generated runtime (and the TS engine) ships a query engine over the red tree with a tree-sitter-style S-expression language: node patterns `(TagEntry)`, captures `@name`, descendant `..`, alternation `[(PassBlock) (TagsBlock)]`, quantifiers `* + ?`, field patterns `key: (Identifier)`, wildcards `_`, literals `"Tags"`, and predicates `(#eq? @x "text")`, `(#not-eq? ...)`, `(#match? @x "regex")`.
+
+It is built for speed: results are cached per green node and keyed by query text plus grammar version (so a fresh `CSTQuery` per render is cheap and untouched subtrees are never re-walked), matches are stored relative to the node so any red-tree instance with the same green tree reuses them, candidate traversal is lazy, and backtracking truncates one capture stack instead of copying arrays.
+
 ### Multi-target code generation
 
 The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.ts`), then each target emitter formats the result into its own language. The C# runtime/emitter pair is the reference; every other target is a 1:1 port of it, and `tests/gen_all_targets.ts --compile` generates all targets, compiles them and requires each `--dump` output to match C#.
@@ -89,11 +95,12 @@ The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.
 | **Incremental parsing** | Yes - unchanged subtrees are reused by identity (hash-consing), plus packrat memoization and convergence splicing | Yes - node reuse is a design goal | No - full reparse |
 | **Large file edits** | Yes - work per edit is bounded by the changed element, and batched edits are supported | Yes - built for large files in editors | No - reparses the whole input |
 | **Error recovery** | Sync-set scanning with structured error nodes and canonical messages | Heuristic error recovery | Error strategies (sync/follow sets, bail) |
+| **Tree queries** | Yes - S-expression query language (captures, predicates, fields, quantifiers) with per-green-node caching | Yes - S-expression query language, highly optimized | No native query DSL (XPath-like matching via the `tree.xpath` package) |
 | **Parse speed** | Fast interactive speed: DFA terminals, keyword dispatch, memoization | Very fast - a small, tuned C runtime | Typically the slowest of the three: ALL(*) prediction can be expensive on ambiguous grammars |
 | **Indentation-sensitive languages** | Needs an external matcher rule (roadmap); a fixed indent unit works today | External scanner | Handled by the lexer (e.g. the Python3 lexer) |
 | **Output languages** | 10 targets from one grammar (C#, Java, C++, Go, TS, JS, Python, Dart, Rust, Swift) | Generated C parser with bindings | Many targets via StringTemplate |
 
-Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based, reparses every keystroke from scratch, and yields a parse tree you typically consume as an AST. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer, and its trees are read-only. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree (subtree reuse by identity like tree-sitter, plus memoized `(rule, offset)` results and single-element splicing), real error recovery, walkable and modifiable trees, and a single grammar that emits native parsers for many languages.
+Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based, reparses every keystroke from scratch, and yields a parse tree you typically consume as an AST. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer, and its trees are read-only. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree (subtree reuse by identity like tree-sitter, plus memoized `(rule, offset)` results and single-element splicing), real error recovery, walkable and modifiable trees, a fast S-expression query engine like tree-sitter's, and a single grammar that emits native parsers for many languages.
 
 ---
 
@@ -193,3 +200,9 @@ npm run tauri build
 # Build the syntax-engine CLI (npm bin, dist/cli.cjs)
 npm run build:cli
 ```
+
+---
+
+## 🎯 What it is for
+
+SyntaxEngine was built for **designing programming languages and IDE features**. A parser you can inspect, query, edit incrementally and recover errors from is the foundation for both: language design needs quick iterations over a grammar plus a real implementation to try, and IDE features need exactly what the engine provides - a lossless CST, a red-green tree that survives edits, structured error nodes with precise squiggle ranges, a query engine for syntax highlighting and structural search, and visitors/rewriters for refactorings and code actions.
