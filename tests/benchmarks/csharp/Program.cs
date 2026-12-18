@@ -6,7 +6,7 @@
  *
  * Run:
  *   node run_node_test_v2.js            # regenerate generated.cs first
- *   dotnet run -c Release --project benchmarks/csharp -- [iterations]
+ *   dotnet run -c Release --project tests/benchmarks/csharp -- [iterations]
  */
 using System;
 using System.Collections.Generic;

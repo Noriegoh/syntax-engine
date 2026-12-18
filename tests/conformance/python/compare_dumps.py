@@ -50,12 +50,12 @@ def compare(a, b):
 
 def main():
     mismatches = 0
-    for path in sorted(glob.glob("conformance/inputs/*.txt")):
+    for path in sorted(glob.glob("tests/conformance/inputs/*.txt")):
         cs_raw = subprocess.run(
-            ["dotnet", "conformance/csharp/bin/Release/net10.0/Conformance.dll", "--dump", path],
+            ["dotnet", "tests/conformance/csharp/bin/Release/net10.0/Conformance.dll", "--dump", path],
             capture_output=True, text=True, check=True).stdout
         py_raw = subprocess.run(
-            [sys.executable, "conformance/python/driver/main.py", "--dump", path],
+            [sys.executable, "tests/conformance/python/driver/main.py", "--dump", path],
             capture_output=True, text=True, check=True).stdout
         cs = json.loads(cs_raw)
         py = json.loads(py_raw)

@@ -1,5 +1,5 @@
 // Temporary incremental self-check (deleted when done), mirroring the
-// --selfcheck pass of conformance/csharp/Program.cs: every incremental edit
+// --selfcheck pass of tests/conformance/csharp/Program.cs: every incremental edit
 // result must equal a fresh parse of the same text.
 import fs from 'fs';
 import {
@@ -70,11 +70,11 @@ function edits(text: string): [number, number, string][] {
 
 const modes = [IncrementalMode.None, IncrementalMode.PackratMemo, IncrementalMode.Convergence, IncrementalMode.Both];
 const modeNames = ['None', 'PackratMemo', 'Convergence', 'Both'];
-const files = fs.readdirSync('conformance/inputs').filter(f => f.endsWith('.txt')).sort();
+const files = fs.readdirSync('tests/conformance/inputs').filter(f => f.endsWith('.txt')).sort();
 let failures = 0;
 
 for (const file of files) {
-  const text = normalize(fs.readFileSync('conformance/inputs/' + file, 'utf8'));
+  const text = normalize(fs.readFileSync('tests/conformance/inputs/' + file, 'utf8'));
   for (let mi = 0; mi < modes.length; mi++) {
     const mode = modes[mi];
     const runner = new ShaderBodyParser();
@@ -105,7 +105,7 @@ for (const file of files) {
 // Batched pass: several edits per parse call, alternating explicit edits with
 // ApplyEdit/ApplyEdits + Parse(parser).
 for (const file of files) {
-  const text = normalize(fs.readFileSync('conformance/inputs/' + file, 'utf8'));
+  const text = normalize(fs.readFileSync('tests/conformance/inputs/' + file, 'utf8'));
   for (let mi = 0; mi < modes.length; mi++) {
     const mode = modes[mi];
     const runner = new ShaderBodyParser();

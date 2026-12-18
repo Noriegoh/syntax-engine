@@ -33,7 +33,7 @@ function deepEqual(a: any, b: any): boolean {
 const files = ['valid_shader.txt', 'large_shader.txt', 'broken_structure.txt', 'invalid_token.txt', 'missing_subshader_opener.txt'];
 let failures = 0;
 for (const file of files) {
-  const text = fs.readFileSync('conformance/inputs/' + file, 'utf8').replace(/\r\n/g, '\n');
+  const text = fs.readFileSync('tests/conformance/inputs/' + file, 'utf8').replace(/\r\n/g, '\n');
   const parser = new ShaderBodyParser();
   const res = parser.Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
   const redRoot = RedNode.CreateRedNode(res!.Node, null, 0)!;
@@ -47,7 +47,7 @@ for (const file of files) {
       c: m.Captures.map(c => ({ n: c.Name, s: c.Node?.Start ?? -1, e: c.Node?.End ?? -1 }))
     })));
   }
-  const csRaw = execFileSync('dotnet', ['conformance/csharp/bin/Release/net10.0/Conformance.dll', '--query', 'conformance/inputs/' + file, ...queries], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const csRaw = execFileSync('dotnet', ['tests/conformance/csharp/bin/Release/net10.0/Conformance.dll', '--query', 'tests/conformance/inputs/' + file, ...queries], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const cs = JSON.parse(csRaw);
   if (deepEqual(all, cs)) {
     console.log(`ok   ${file}`);

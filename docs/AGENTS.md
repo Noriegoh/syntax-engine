@@ -178,6 +178,9 @@ editors and AI agents.
   CST query matches across both engines; then runs the C# self-check
   (incremental vs fresh in every memo mode, single edits and edit batches).
   Known allowances are documented in `CODEGEN-GUIDE.md`.
-- The default shader grammar (`src/components/default-grammar.txt`) is the
+- The default shader grammar (`tests/default-grammar.txt`) is the
   best stress input: parse it, edit it, and diff incremental results against a
   fresh parse.
+- The workbench's `src/components/default-grammar.txt` is intentionally empty
+  for now (the UI default is being reworked); the shader grammar lives in
+  `tests/default-grammar.txt`.

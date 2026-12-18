@@ -21,9 +21,9 @@ conformance gates new targets.
 - [x] Add a real compile check for generated C# to `run_node_test_v2.js`:
       after generating, it builds the `conformance` project (which compiles
       `generated.cs`) and fails if the build fails.
-- [x] Build a cross-language conformance harness: `conformance/` (C# dump +
+- [x] Build a cross-language conformance harness: `tests/conformance/` (C# dump +
       self-check) driven by `tests/conformance_csharp.ts`
-      (`npm run test:conformance`). It parses `conformance/inputs/*.txt` with
+      (`npm run test:conformance`). It parses `tests/conformance/inputs/*.txt` with
       both engines and compares the final offset, error presence, recovered
       offsets and the terminal stream; the full normalized tree is compared
       strictly for clean parses. Message text is reported as info only (see
@@ -102,7 +102,7 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
 ### C# runtime performance
 
 - [x] Benchmark suite (parse, incremental edit, error-heavy input):
-      `benchmarks/csharp` (`dotnet run -c Release --project benchmarks/csharp`).
+      `tests/benchmarks/csharp` (`dotnet run -c Release --project tests/benchmarks/csharp`).
 - [x] Profile hot paths with `dotnet-trace` (installed as a global tool;
       `dotnet-trace report <trace> topN` on a `dotnet-sampled-thread-time`
       collection).
@@ -139,18 +139,18 @@ Target languages (planned): **C++, C#, Dart, Go, Java, JavaScript, PHP,
 Python 3, Swift, TypeScript and Rust.**
 
 - [x] First generated target: C# (runtime in `src/lib/csharp-core.txt`,
-      emitter in `src/lib/codegen-cs.ts`, harness in `conformance/csharp/`).
+      emitter in `src/lib/codegen-cs.ts`, harness in `tests/conformance/csharp/`).
 - [ ] Extract shared codegen layers (grammar model -> target emitters);
       avoid duplicating structure between targets.
 - [x] Recreate the TypeScript codegen from scratch on the shared layers
-      (`ts-core.txt` + `codegen-ts.ts`, harness in `conformance/ts/`).
+      (`ts-core.txt` + `codegen-ts.ts`, harness in `tests/conformance/ts/`).
 - [x] Add further targets from the list above: Java, C++, Go, Python 3, Dart,
       Rust, Swift and JavaScript (transpiled from the TypeScript output) are
       generated and verified against C# by
       `tests/gen_all_targets.ts --compile`. PHP was dropped (not relevant for
       this project).
 - [x] Each target ships with a compile check and the conformance harness
-      (`conformance/<target>/`, inputs shared in `conformance/inputs/`).
+      (`tests/conformance/<target>/`, inputs shared in `tests/conformance/inputs/`).
 
 ## Phase 5 - DSL / SyntaxElement exploration
 

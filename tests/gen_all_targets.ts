@@ -60,7 +60,7 @@ function collectFiles(dir: string, ext: string): string[] {
   return out;
 }
 
-const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');
+const grammarCode = fs.readFileSync('tests/default-grammar.txt', 'utf8');
 function buildRoot(): SyntaxElement {
   SyntaxElement.Reset();
   const root = eval(`(function(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex) {
@@ -87,7 +87,7 @@ async function main() {
     variants.push(javaNode);
     const java = await import(`../src/lib/${javaNode.split('/').pop()!.replace('.ts', '')}.js`);
     const javaFiles = java.generateModularJava(buildRoot(), { package: 'syntaxengine', includeProfiler: true });
-    writeGeneratedFiles('conformance/java/src', javaFiles);
+    writeGeneratedFiles('tests/conformance/java/src', javaFiles);
     const javaHash = createHash('md5').update(javaFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Java  ${javaHash} (${javaFiles.length} files)`);
 
@@ -96,9 +96,9 @@ async function main() {
     variants.push(cppNode);
     const cpp = await import(`../src/lib/${cppNode.split('/').pop()!.replace('.ts', '')}.js`);
     const cppFiles = cpp.generateModularCpp(buildRoot(), { namespace: 'syntaxengine' });
-    fs.rmSync('conformance/cpp/src', { recursive: true, force: true });
-    fs.mkdirSync('conformance/cpp/src', { recursive: true });
-    for (const f of cppFiles) fs.writeFileSync('conformance/cpp/src/' + f.name, f.content);
+    fs.rmSync('tests/conformance/cpp/src', { recursive: true, force: true });
+    fs.mkdirSync('tests/conformance/cpp/src', { recursive: true });
+    for (const f of cppFiles) fs.writeFileSync('tests/conformance/cpp/src/' + f.name, f.content);
     const cppHash = createHash('md5').update(cppFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`C++   ${cppHash} (${cppFiles.length} files)`);
 
@@ -107,7 +107,7 @@ async function main() {
     variants.push(goNode);
     const go = await import(`../src/lib/${goNode.split('/').pop()!.replace('.ts', '')}.js`);
     const goFiles = go.generateModularGo(buildRoot(), { package: 'syntaxengine' });
-    writeGeneratedFiles('conformance/go/src', goFiles);
+    writeGeneratedFiles('tests/conformance/go/src', goFiles);
     const goHash = createHash('md5').update(goFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Go    ${goHash} (${goFiles.length} files)`);
 
@@ -116,9 +116,9 @@ async function main() {
     variants.push(tsNode);
     const ts = await import(`../src/lib/${tsNode.split('/').pop()!.replace('.ts', '')}.js`);
     const tsFiles = ts.generateModularTS(buildRoot(), { namespace: 'SyntaxEngine' });
-    fs.rmSync('conformance/ts/generated', { recursive: true, force: true });
-    fs.mkdirSync('conformance/ts/generated', { recursive: true });
-    for (const f of tsFiles) fs.writeFileSync('conformance/ts/generated/' + f.name, f.content);
+    fs.rmSync('tests/conformance/ts/generated', { recursive: true, force: true });
+    fs.mkdirSync('tests/conformance/ts/generated', { recursive: true });
+    for (const f of tsFiles) fs.writeFileSync('tests/conformance/ts/generated/' + f.name, f.content);
     const tsHash = createHash('md5').update(tsFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`TS    ${tsHash} (${tsFiles.length} files)`);
 
@@ -127,9 +127,9 @@ async function main() {
     variants.push(pyNode);
     const py = await import(`../src/lib/${pyNode.split('/').pop()!.replace('.ts', '')}.js`);
     const pyFiles = py.generateModularPython(buildRoot(), { package: 'syntaxengine' });
-    fs.rmSync('conformance/python/generated', { recursive: true, force: true });
-    fs.mkdirSync('conformance/python/generated', { recursive: true });
-    for (const f of pyFiles) fs.writeFileSync('conformance/python/generated/' + f.name, f.content);
+    fs.rmSync('tests/conformance/python/generated', { recursive: true, force: true });
+    fs.mkdirSync('tests/conformance/python/generated', { recursive: true });
+    for (const f of pyFiles) fs.writeFileSync('tests/conformance/python/generated/' + f.name, f.content);
     const pyHash = createHash('md5').update(pyFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Py    ${pyHash} (${pyFiles.length} files)`);
 
@@ -138,9 +138,9 @@ async function main() {
     variants.push(dartNode);
     const dart = await import(`../src/lib/${dartNode.split('/').pop()!.replace('.ts', '')}.js`);
     const dartFiles = dart.generateModularDart(buildRoot(), { package: 'syntaxengine' });
-    fs.rmSync('conformance/dart/generated', { recursive: true, force: true });
-    fs.mkdirSync('conformance/dart/generated', { recursive: true });
-    for (const f of dartFiles) fs.writeFileSync('conformance/dart/generated/' + f.name, f.content);
+    fs.rmSync('tests/conformance/dart/generated', { recursive: true, force: true });
+    fs.mkdirSync('tests/conformance/dart/generated', { recursive: true });
+    for (const f of dartFiles) fs.writeFileSync('tests/conformance/dart/generated/' + f.name, f.content);
     const dartHash = createHash('md5').update(dartFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Dart  ${dartHash} (${dartFiles.length} files)`);
 
@@ -149,9 +149,9 @@ async function main() {
     variants.push(rustNode);
     const rust = await import(`../src/lib/${rustNode.split('/').pop()!.replace('.ts', '')}.js`);
     const rustFiles = rust.generateModularRust(buildRoot(), {});
-    fs.rmSync('conformance/rust/src/generated', { recursive: true, force: true });
-    fs.mkdirSync('conformance/rust/src/generated', { recursive: true });
-    for (const f of rustFiles) fs.writeFileSync('conformance/rust/src/generated/' + f.name, f.content);
+    fs.rmSync('tests/conformance/rust/src/generated', { recursive: true, force: true });
+    fs.mkdirSync('tests/conformance/rust/src/generated', { recursive: true });
+    for (const f of rustFiles) fs.writeFileSync('tests/conformance/rust/src/generated/' + f.name, f.content);
     const rustHash = createHash('md5').update(rustFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Rust  ${rustHash} (${rustFiles.length} files)`);
 
@@ -162,12 +162,12 @@ async function main() {
     variants.push(jsOut);
     const js = await import(`../src/lib/${jsOut.split('/').pop()!.replace('.ts', '')}.js`);
     const jsFiles = js.generateModularJS(buildRoot(), { namespace: 'SyntaxEngine' });
-    fs.rmSync('conformance/js/generated', { recursive: true, force: true });
-    fs.mkdirSync('conformance/js/generated', { recursive: true });
-    for (const f of jsFiles) fs.writeFileSync('conformance/js/generated/' + f.name, f.content);
+    fs.rmSync('tests/conformance/js/generated', { recursive: true, force: true });
+    fs.mkdirSync('tests/conformance/js/generated', { recursive: true });
+    for (const f of jsFiles) fs.writeFileSync('tests/conformance/js/generated/' + f.name, f.content);
     // The driver is single-sourced from the TS driver and transpiled too.
-    fs.mkdirSync('conformance/js/driver', { recursive: true });
-    fs.writeFileSync('conformance/js/driver/main.js', js.transpileTSFile('main.ts', fs.readFileSync('conformance/ts/driver/main.ts', 'utf8')));
+    fs.mkdirSync('tests/conformance/js/driver', { recursive: true });
+    fs.writeFileSync('tests/conformance/js/driver/main.js', js.transpileTSFile('main.ts', fs.readFileSync('tests/conformance/ts/driver/main.ts', 'utf8')));
     const jsHash = createHash('md5').update(jsFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`JS    ${jsHash} (${jsFiles.length} files)`);
 
@@ -176,7 +176,7 @@ async function main() {
     variants.push(swiftNode);
     const swift = await import(`../src/lib/${swiftNode.split('/').pop()!.replace('.ts', '')}.js`);
     const swiftFiles = swift.generateModularSwift(buildRoot(), { includeProfiler: true });
-    writeGeneratedFiles('conformance/swift/generated', swiftFiles);
+    writeGeneratedFiles('tests/conformance/swift/generated', swiftFiles);
     const swiftHash = createHash('md5').update(swiftFiles.map((f: any) => f.name + f.content).join('\n')).digest('hex').toUpperCase().slice(0, 12);
     console.log(`Swift ${swiftHash} (${swiftFiles.length} files)`);
   } finally {
@@ -186,63 +186,63 @@ async function main() {
   if (compile) {
     if (!jdk) throw new Error('JDK_HOME is required for --compile');
     console.log('\nCompiling...');
-    const javaSources = collectFiles('conformance/java/src', '.java');
-    execSync(`"${jdk}\\bin\\javac.exe" -d conformance/java/out ${javaSources.join(' ')} conformance/java/driver/Conformance.java 2>&1`, { shell: 'cmd.exe' });
+    const javaSources = collectFiles('tests/conformance/java/src', '.java');
+    execSync(`"${jdk}\\bin\\javac.exe" -d tests/conformance/java/out ${javaSources.join(' ')} tests/conformance/java/driver/Conformance.java 2>&1`, { shell: 'cmd.exe' });
     console.log('javac ok');
-    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\conformance\\cpp && cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\\cpp_check.exe"`, { stdio: 'inherit' });
+    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\tests\\conformance\\cpp && cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\\cpp_check.exe"`, { stdio: 'inherit' });
     console.log('MSVC ok');
-    fs.mkdirSync('conformance/go/src/driver', { recursive: true });
-    fs.copyFileSync('conformance/go/driver/main.go', 'conformance/go/src/driver/main.go');
-    fs.writeFileSync('conformance/go/src/go.mod', 'module syntaxengine\n\ngo 1.23\n');
-    execSync('go build -o driver/conformance.exe ./driver', { cwd: 'conformance/go/src', stdio: 'inherit' });
+    fs.mkdirSync('tests/conformance/go/src/driver', { recursive: true });
+    fs.copyFileSync('tests/conformance/go/driver/main.go', 'tests/conformance/go/src/driver/main.go');
+    fs.writeFileSync('tests/conformance/go/src/go.mod', 'module syntaxengine\n\ngo 1.23\n');
+    execSync('go build -o driver/conformance.exe ./driver', { cwd: 'tests/conformance/go/src', stdio: 'inherit' });
     console.log('go build ok');
-    execSync('npx tsc -p conformance/ts/tsconfig.json', { stdio: 'inherit' });
+    execSync('npx tsc -p tests/conformance/ts/tsconfig.json', { stdio: 'inherit' });
     console.log('tsc ok');
-    execSync('python -m compileall -q conformance/python/generated conformance/python/driver', { stdio: 'inherit' });
+    execSync('python -m compileall -q tests/conformance/python/generated tests/conformance/python/driver', { stdio: 'inherit' });
     console.log('python compile ok');
     if (!dartSdk) throw new Error('DART_HOME is required for --compile');
     // `dart analyze` exits nonzero for warnings too, so capture its output and
     // fail only on actual errors.
     let dartOut = '';
     try {
-      dartOut = execSync(`"${dartSdk}\\bin\\dart.exe" analyze conformance/dart 2>&1`, { encoding: 'utf8' }) as string;
+      dartOut = execSync(`"${dartSdk}\\bin\\dart.exe" analyze tests/conformance/dart 2>&1`, { encoding: 'utf8' }) as string;
     } catch (e: any) {
       dartOut = String(e.stdout ?? '');
     }
     const dartErrors = dartOut.split('\n').filter(l => /^\s*error/.test(l));
     if (dartErrors.length > 0) throw new Error(`dart analyze reported ${dartErrors.length} error(s):\n${dartErrors.slice(0, 10).join('\n')}`);
     console.log('dart analyze ok');
-    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\conformance\\rust && cargo build 2>&1"`, { stdio: 'inherit' });
+    execSync(`cmd /c "call \"${vc}\" >nul && cd /d ${process.cwd()}\\tests\\conformance\\rust && cargo build 2>&1"`, { stdio: 'inherit' });
     console.log('cargo ok');
-    for (const f of fs.readdirSync('conformance/js/generated')) {
-      execSync(`node --check conformance/js/generated/${f}`, { stdio: 'inherit' });
+    for (const f of fs.readdirSync('tests/conformance/js/generated')) {
+      execSync(`node --check tests/conformance/js/generated/${f}`, { stdio: 'inherit' });
     }
-    execSync('node --check conformance/js/driver/main.js', { stdio: 'inherit' });
+    execSync('node --check tests/conformance/js/driver/main.js', { stdio: 'inherit' });
     console.log('node --check ok');
     if (!swiftSdk) throw new Error('SWIFT_SDK is required for --compile (path to Windows.sdk); put the Swift toolchain and runtime on PATH');
-    fs.mkdirSync('conformance/swift/build', { recursive: true });
-    const swiftSources = collectFiles('conformance/swift/generated', '.swift');
-    execSync(`swiftc -sdk "${swiftSdk}" -O ${swiftSources.join(' ')} conformance/swift/driver/main.swift -o conformance/swift/build/conformance.exe 2>&1`, { stdio: 'inherit' });
+    fs.mkdirSync('tests/conformance/swift/build', { recursive: true });
+    const swiftSources = collectFiles('tests/conformance/swift/generated', '.swift');
+    execSync(`swiftc -sdk "${swiftSdk}" -O ${swiftSources.join(' ')} tests/conformance/swift/driver/main.swift -o tests/conformance/swift/build/conformance.exe 2>&1`, { stdio: 'inherit' });
     console.log('swiftc ok');
 
     // Cross-target dump comparison: every target must produce the same tree,
     // offsets and recovered offsets as the C# engine (the TS-verified reference).
     console.log('\nComparing --dump output against C#...');
-    const inputs = fs.readdirSync('conformance/inputs').filter(f => f.endsWith('.txt')).sort();
+    const inputs = fs.readdirSync('tests/conformance/inputs').filter(f => f.endsWith('.txt')).sort();
     let mismatches = 0;
     for (const file of inputs) {
-      const input = `conformance/inputs/${file}`;
-      const cs = JSON.parse(execSync(`dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+      const input = `tests/conformance/inputs/${file}`;
+      const cs = JSON.parse(execSync(`dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
       const runners: [string, string][] = [
-        ['Java', execSync(`"${jdk}\\bin\\java.exe" -cp conformance/java/out syntaxengine.Conformance --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['C++', execSync(`conformance\\cpp\\build\\cpp_check.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Go', execSync(`conformance\\go\\src\\driver\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['TS', execSync(`npx tsx conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Python', execSync(`python conformance/python/driver/main.py --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Dart', execSync(`"${dartSdk}\\bin\\dart.exe" run conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Rust', execSync(`conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['JS', execSync(`node conformance/js/driver/main.js --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
-        ['Swift', execSync(`conformance\\swift\\build\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Java', execSync(`"${jdk}\\bin\\java.exe" -cp tests/conformance/java/out syntaxengine.Conformance --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['C++', execSync(`tests\\conformance\\cpp\\build\\cpp_check.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Go', execSync(`tests\\conformance\\go\\src\\driver\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['TS', execSync(`npx tsx tests/conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Python', execSync(`python tests/conformance/python/driver/main.py --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Dart', execSync(`"${dartSdk}\\bin\\dart.exe" run tests/conformance/dart/driver/main.dart --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Rust', execSync(`tests\\conformance\\rust\\target\\debug\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['JS', execSync(`node tests/conformance/js/driver/main.js --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
+        ['Swift', execSync(`tests\\conformance\\swift\\build\\conformance.exe --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })],
       ];
       for (const [target, raw] of runners) {
         const other = JSON.parse(raw);

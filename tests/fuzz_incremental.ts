@@ -20,7 +20,7 @@ const STEPS = argValue('--steps', 60);
 const SEED_COUNT = argValue('--seeds', 2);
 
 function loadRoot(): SyntaxElement {
-  const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');
+  const grammarCode = fs.readFileSync('tests/default-grammar.txt', 'utf8');
   SyntaxElement.Reset();
   const root = eval(`(function(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex) {
 ${grammarCode}

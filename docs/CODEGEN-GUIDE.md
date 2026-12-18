@@ -14,16 +14,16 @@ generates every target and compares each `--dump` output against C#.
 
 | Target | Runtime template | Emitter | Driver |
 | --- | --- | --- | --- |
-| C# (reference) | `csharp-core.txt` | `codegen-cs.ts` | `conformance/csharp/` |
-| Java | `java-core.txt` | `codegen-java.ts` | `conformance/java/` |
-| C++ | `cpp-core.txt` | `codegen-cpp.ts` | `conformance/cpp/` |
-| Go | `go-core.txt` | `codegen-go.ts` | `conformance/go/` |
-| TypeScript | `ts-core.txt` | `codegen-ts.ts` | `conformance/ts/` |
-| Python 3 | `python-core.txt` | `codegen-python.ts` | `conformance/python/` |
-| Dart | `dart-core.txt` | `codegen-dart.ts` | `conformance/dart/` |
-| Rust | `rust-core.txt` | `codegen-rust.ts` | `conformance/rust/` |
-| Swift | `swift-core.txt` | `codegen-swift.ts` | `conformance/swift/` |
-| JavaScript | (transpiled from TS) | `codegen-js.ts` | `conformance/js/` |
+| C# (reference) | `csharp-core.txt` | `codegen-cs.ts` | `tests/conformance/csharp/` |
+| Java | `java-core.txt` | `codegen-java.ts` | `tests/conformance/java/` |
+| C++ | `cpp-core.txt` | `codegen-cpp.ts` | `tests/conformance/cpp/` |
+| Go | `go-core.txt` | `codegen-go.ts` | `tests/conformance/go/` |
+| TypeScript | `ts-core.txt` | `codegen-ts.ts` | `tests/conformance/ts/` |
+| Python 3 | `python-core.txt` | `codegen-python.ts` | `tests/conformance/python/` |
+| Dart | `dart-core.txt` | `codegen-dart.ts` | `tests/conformance/dart/` |
+| Rust | `rust-core.txt` | `codegen-rust.ts` | `tests/conformance/rust/` |
+| Swift | `swift-core.txt` | `codegen-swift.ts` | `tests/conformance/swift/` |
+| JavaScript | (transpiled from TS) | `codegen-js.ts` | `tests/conformance/js/` |
 
 JavaScript is produced by transpiling the TypeScript output per module
 (`codegen-js.ts` uses the TypeScript compiler's `transpileModule`), so there is
@@ -40,11 +40,11 @@ compiler); the workbench never imports it.
 | `src/lib/codegen-core.ts` | Target-neutral codegen: element collection, `ICodeGenerator`/`BaseCodeGenerator`, NFA construction, DFA minimization, DFA transition compilation, regex ids, `sanitize`/`escapeString`. |
 | `src/lib/codegen-cs.ts` | C# emitter (~2.2k lines): DFA methods, strongly-typed node classes, `CSharpCodeGenerator`, `generateFullCSharp`, `generateModularCSharp`, the `ParseRule` switch, `RuleExpectations` table, green cache, options. |
 | `src/lib/csharp-core.txt` | Hand-written C# runtime template (~2.2k lines), imported as raw text and spliced into the output: `GreenNode` + cache, `SpatialCSTIndex`, `ParserContext`/`ParserOptions`, `IncrementalParser` (with the convergence check), `CSTQuery`, `RedNode`, `ParserExtensions` (speculation helpers, `MatchLiteral`, trivia). |
-| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx`, verifies every called DFA method is declared, then compiles the `conformance/csharp` project as a real build check. |
+| `run_node_test_v2.js` | Regenerates `generated.cs` through `tsx`, verifies every called DFA method is declared, then compiles the `tests/conformance/csharp` project as a real build check. |
 | `generated.cs` | Build artifact (git-ignored, kept locally). Never hand-edit or commit manual changes. |
-| `conformance/csharp/` | C# side of the conformance harness: `Program.cs` (`--dump <file>` normalized parse JSON, `--selfcheck <dir>` incremental-vs-fresh across memo modes, `--query` for query parity, `--profile`/`--bench` for timing). Inputs are shared under `conformance/inputs/`; one folder per target. |
+| `tests/conformance/csharp/` | C# side of the conformance harness: `Program.cs` (`--dump <file>` normalized parse JSON, `--selfcheck <dir>` incremental-vs-fresh across memo modes, `--query` for query parity, `--profile`/`--bench` for timing). Inputs are shared under `tests/conformance/inputs/`; one folder per target. |
 | `tests/conformance_csharp.ts` | Node driver (`npm run test:conformance`): builds the C# project, compares TS vs C# per input and for CST queries, then runs the C# self-check. |
-| `benchmarks/csharp/` | Runtime benchmarks (full parse, incremental edits, error-heavy input, option toggles). |
+| `tests/benchmarks/csharp/` | Runtime benchmarks (full parse, incremental edits, error-heavy input, option toggles). |
 
 ## Pipeline
 
@@ -103,7 +103,7 @@ must be checked for the mirror of that change.
 9. **Incremental result == fresh parse.** `fuzz_incremental.ts` compares tree
    shape, offsets and error text for every memo mode. The C# convergence check
    mirrors the TS one: deepest candidate only, and the candidate must fully
-   contain the edited span. `conformance/ --selfcheck` enforces the same
+   contain the edited span. `tests/conformance/ --selfcheck` enforces the same
    invariant in C# for every memo mode.
 10. **Cross-language: same terminals, same offsets.** `npm run test:conformance`
    requires identical terminal streams, final offsets and recovered offsets
@@ -127,7 +127,7 @@ must be checked for the mirror of that change.
 
 ## Performance log
 
-Measured on the shader grammar (`benchmarks/csharp`). Numbers are
+Measured on the shader grammar (`tests/benchmarks/csharp`). Numbers are
 approximate and methodology-dependent.
 
 - **Thread-local green node cache** (was one global cache behind a lock,
@@ -218,11 +218,11 @@ npm run test:fuzz                # incremental == fresh parse (TS)
 npm run test:query               # CST query engine (TS)
 node run_node_test_v2.js         # regenerate generated.cs, verify DFAs, compile C#
 npm run test:conformance         # TS vs C# per input + query parity + C# self-check
-dotnet run -c Release --project benchmarks/csharp
+dotnet run -c Release --project tests/benchmarks/csharp
 
 # Parsing-time deep dive (after run_node_test_v2.js):
-dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --bench <file> [rounds]
-dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --profile <file> [top]
+dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --bench <file> [rounds]
+dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --profile <file> [top]
 ```
 
 Benchmark caveat: tiered JIT makes microbenchmarks non-comparable run to run.

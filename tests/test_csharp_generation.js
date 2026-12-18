@@ -3,7 +3,7 @@ import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, Lite
 import { generateFullCSharp } from '../src/lib/codegen-cs.js';
 
 async function main() {
-  const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');
+  const grammarCode = fs.readFileSync('tests/default-grammar.txt', 'utf8');
 
   SyntaxElement.Reset();
   

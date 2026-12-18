@@ -1,7 +1,7 @@
 /**
  * Cross-language conformance harness: TS engine vs generated C# runtime.
  *
- * For every input in conformance/inputs it parses with both engines and
+ * For every input in tests/conformance/inputs it parses with both engines and
  * compares the normalized results (tree shape/widths, final offset, recovered
  * error offsets). Message text is reported but not compared: the TS and C#
  * recovery payloads deliberately differ (DESIGN-NOTES "Recovery payload
@@ -20,9 +20,9 @@ import { execFileSync } from 'child_process';
 import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort, RedNode } from '../src/lib/syntax-element.js';
 import { CSTQuery } from '../src/lib/query.js';
 
-const inputsDir = path.resolve('conformance/inputs');
-// Target-specific harnesses live in conformance/<target>; inputs stay shared.
-const projectDir = path.resolve('conformance/csharp');
+const inputsDir = path.resolve('tests/conformance/inputs');
+// Target-specific harnesses live in tests/conformance/<target>; inputs stay shared.
+const projectDir = path.resolve('tests/conformance/csharp');
 const dllPath = path.join(projectDir, 'bin', 'Release', 'net10.0', 'Conformance.dll');
 
 type Dump = {
@@ -118,7 +118,7 @@ function firstTreeDiff(a: any, b: any, path = 'root'): string | null {
 }
 
 function buildRoot(): SyntaxElement {
-  const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');
+  const grammarCode = fs.readFileSync('tests/default-grammar.txt', 'utf8');
   SyntaxElement.Reset();
   const codeToRun = `(function(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex) {
 ` + grammarCode + `

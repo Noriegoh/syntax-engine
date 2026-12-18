@@ -29,12 +29,12 @@ function compareDumps(a: any, b: any): string | null {
   return walk(norm(a.tree), norm(b.tree), 'root');
 }
 
-const inputs = fs.readdirSync('conformance/inputs').filter((f: string) => f.endsWith('.txt')).sort();
+const inputs = fs.readdirSync('tests/conformance/inputs').filter((f: string) => f.endsWith('.txt')).sort();
 let mismatches = 0;
 for (const file of inputs) {
-  const input = `conformance/inputs/${file}`;
-  const cs = JSON.parse(execSync(`dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
-  const ts = JSON.parse(execSync(`npx tsx conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+  const input = `tests/conformance/inputs/${file}`;
+  const cs = JSON.parse(execSync(`dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+  const ts = JSON.parse(execSync(`npx tsx tests/conformance/ts/driver/main.ts --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
   const diff = compareDumps(cs, ts);
   if (diff) {
     mismatches++;

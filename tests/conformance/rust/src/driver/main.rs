@@ -4,7 +4,7 @@
 //                   harness format: { newOffset, hasError, tree, recovered }
 //                   where tree is { t: type, w: width, v: leaf value, c: children }.
 //
-// This mirrors conformance/go/driver/main.go exactly.
+// This mirrors tests/conformance/go/driver/main.go exactly.
 #[path = "../generated/mod.rs"]
 mod generated;
 

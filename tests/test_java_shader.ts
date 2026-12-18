@@ -16,15 +16,15 @@ import fs from 'fs';
 import { SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex } from '../src/lib/syntax-element.js';
 import { generateModularJava } from '../src/lib/codegen-java-node.js';
 
-const grammarCode = fs.readFileSync('src/components/default-grammar.txt', 'utf8');
+const grammarCode = fs.readFileSync('tests/default-grammar.txt', 'utf8');
 SyntaxElement.Reset();
 const root = eval('(function(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex) {\\n' + grammarCode + '\\n    return typeof root !== "undefined" ? root : null;\\n  })')(SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex);
 root.autoInjectLoopBoundaries();
 // Profiler on so the Java output matches the committed baseline harness behavior.
 const files = generateModularJava(root, { package: 'syntaxengine', includeProfiler: true });
-fs.rmSync('conformance/java/src', { recursive: true, force: true });
+fs.rmSync('tests/conformance/java/src', { recursive: true, force: true });
 for (const f of files) {
-  const full = 'conformance/java/src/' + f.name;
+  const full = 'tests/conformance/java/src/' + f.name;
   fs.mkdirSync(path.dirname(full), { recursive: true });
   fs.writeFileSync(full, f.content);
 }

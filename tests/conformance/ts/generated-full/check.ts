@@ -31,13 +31,13 @@ function compareDumps(a: any, b: any): string | null {
   return walk(norm(a.tree), norm(b.tree), 'root');
 }
 
-const inputs = fs.readdirSync('conformance/inputs').filter(f => f.endsWith('.txt')).sort();
+const inputs = fs.readdirSync('tests/conformance/inputs').filter(f => f.endsWith('.txt')).sort();
 for (const file of inputs) {
-  const input = `conformance/inputs/${file}`;
+  const input = `tests/conformance/inputs/${file}`;
   const text = fs.readFileSync(input, 'utf8').replace(/\r\n/g, '\n');
   const res = new ShaderBodyParser().Parse(new StringTextDocument(text), 0, new SpatialCSTIndex(), new ParserContext());
   const ts = { newOffset: res!.NewOffset, recovered: (res!.RecoveredErrors ?? []).map(e => ({ o: e.Offset, r: e.RecoveredOffset ?? -1 })), tree: dumpNode(res!.Node) };
-  const cs = JSON.parse(execSync(`dotnet conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+  const cs = JSON.parse(execSync(`dotnet tests/conformance/csharp/bin/Release/net10.0/Conformance.dll --dump ${input}`, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
   const diff = compareDumps(cs, ts);
   console.log(diff ? `FAIL ${file}: ${diff}` : `ok   ${file}`);
   if (diff) process.exitCode = 1;

@@ -5,7 +5,7 @@
 //	                where tree is { t: type, w: width, v: leaf value, c: children }.
 //
 // The driver lives inside the generated module: tests/test_go_shader.ts copies
-// it into conformance/go/src/driver next to the generated package.
+// it into tests/conformance/go/src/driver next to the generated package.
 package main
 
 import (

@@ -4,7 +4,7 @@
 //                   harness format: { newOffset, hasError, tree, recovered }
 //                   where tree is { t: type, w: width, v: leaf value, c: children }.
 //
-// Build (MSVC, from conformance/cpp):
+// Build (MSVC, from tests/conformance/cpp):
 //   cl /nologo /EHsc /std:c++20 /bigobj /O2 main.cpp /Fe:build\cpp_check.exe
 #include "src/ShaderBodyParser.h"
 

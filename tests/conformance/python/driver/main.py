@@ -4,7 +4,7 @@
 #                   harness format: { newOffset, hasError, tree, recovered }
 #                   where tree is { t: type, w: width, v: leaf value, c: children }.
 #
-# Mirrors conformance/go/driver/main.go.
+# Mirrors tests/conformance/go/driver/main.go.
 import json
 import os
 import sys

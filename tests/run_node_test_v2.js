@@ -39,7 +39,7 @@ try {
 if (!hasDotnet) {
   console.warn('\ndotnet not found: skipping the generated C# compile check.');
 } else {
-  console.log('\nCompiling the generated C# (conformance/csharp)...');
-  execSync('dotnet build conformance/csharp -c Release --nologo -v q', { stdio: 'inherit' });
+  console.log('\nCompiling the generated C# (tests/conformance/csharp)...');
+  execSync('dotnet build tests/conformance/csharp -c Release --nologo -v q', { stdio: 'inherit' });
   console.log('Compile check passed: generated C# builds with no errors.');
 }

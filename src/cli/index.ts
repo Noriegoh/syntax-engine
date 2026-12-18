@@ -8,7 +8,7 @@
  *   parse <grammar> <file> [--errors-only]
  *
  * A grammar file is the same DSL snippet the workbench editor takes (the
- * contents of src/components/default-grammar.txt): plain statements that
+ * contents of tests/default-grammar.txt): plain statements that
  * define `root` through the SyntaxElement DSL.
  */
 import fs from 'fs';
