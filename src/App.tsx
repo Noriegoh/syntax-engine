@@ -802,7 +802,7 @@ export default function App() {
       </div>
 
       {/* Header */}
-      <header className="relative z-10 h-16 border-b border-white/10 backdrop-blur-md bg-white/5 px-6 flex items-center justify-between shrink-0">
+      <header className="relative z-30 h-16 border-b border-white/10 backdrop-blur-md bg-white/5 px-6 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 bg-indigo-500 rounded-lg flex items-center justify-center shadow-lg shadow-indigo-500/20">
@@ -858,51 +858,56 @@ export default function App() {
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
-            <div 
-              className="relative border-l border-white/10"
-              onMouseEnter={() => setShowOpenMenu(true)}
-              onMouseLeave={() => setShowOpenMenu(false)}
-            >
+            <div className="relative border-l border-white/10">
               <button 
-                onClick={openProject}
+                onClick={() => setShowOpenMenu(v => !v)}
                 className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5"
-                title="Open Project (Ctrl+O). Hover for recent files."
+                title="Open Project (Ctrl+O)"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
               </button>
               {showOpenMenu && (
-                <div className="absolute top-full left-0 mt-2 w-72 bg-slate-900 border border-white/10 rounded-xl shadow-2xl p-2 z-50">
-                  <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 px-2 py-1 font-mono">Recent Files</div>
-                  {recentFiles.length === 0 ? (
-                    <div className="px-2 py-1.5 text-[11px] text-slate-600">No recent files</div>
-                  ) : (
-                    recentFiles.map(p => (
-                      <button
-                        key={p}
-                        onClick={() => openRecentProject(p)}
-                        title={p}
-                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-[11px] text-slate-300 truncate transition-colors"
-                      >
-                        {fileLabel(p)}
-                      </button>
-                    ))
-                  )}
-                  {EXAMPLE_GRAMMARS.length > 0 && (
-                    <>
-                      <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 px-2 py-1 mt-1 pt-2 border-t border-white/5 font-mono">Example Grammars</div>
-                      {EXAMPLE_GRAMMARS.map(example => (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setShowOpenMenu(false)} />
+                  <div className="absolute top-full left-0 mt-2 w-72 bg-slate-900 border border-white/10 rounded-xl shadow-2xl p-2 z-50">
+                    <button
+                      onClick={openProject}
+                      className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-[11px] text-slate-200 font-bold transition-colors flex items-center gap-2"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-indigo-400" /> Open File...
+                    </button>
+                    <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 px-2 py-1 mt-1 pt-2 border-t border-white/5 font-mono">Recent Files</div>
+                    {recentFiles.length === 0 ? (
+                      <div className="px-2 py-1.5 text-[11px] text-slate-600">No recent files</div>
+                    ) : (
+                      recentFiles.map(p => (
                         <button
-                          key={example.id}
-                          onClick={() => loadExample(example)}
-                          title={example.description}
+                          key={p}
+                          onClick={() => openRecentProject(p)}
+                          title={p}
                           className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-[11px] text-slate-300 truncate transition-colors"
                         >
-                          {example.name}
+                          {fileLabel(p)}
                         </button>
-                      ))}
-                    </>
-                  )}
-                </div>
+                      ))
+                    )}
+                    {EXAMPLE_GRAMMARS.length > 0 && (
+                      <>
+                        <div className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 px-2 py-1 mt-1 pt-2 border-t border-white/5 font-mono">Example Grammars</div>
+                        {EXAMPLE_GRAMMARS.map(example => (
+                          <button
+                            key={example.id}
+                            onClick={() => loadExample(example)}
+                            title={example.description}
+                            className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-[11px] text-slate-300 truncate transition-colors"
+                          >
+                            {example.name}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                </>
               )}
             </div>
             <button 

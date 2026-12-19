@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SyntaxEngine &mdash; one grammar, ten native parsers</title>
+<style>
+  :root {
+    --bg: #020617;
+    --panel: #0b1220;
+    --panel-2: #0e1727;
+    --line: #1e293b;
+    --ink: #e2e8f0;
+    --muted: #8494ad;
+    --indigo: #818cf8;
+    --indigo-strong: #6366f1;
+    --sky: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+    --sans: "Segoe UI Variable Display", "Segoe UI", Inter, system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+  body { font-family: var(--sans); color: var(--ink); }
+
+  .backdrop {
+    position: fixed; inset: 0;
+    background:
+      radial-gradient(900px 620px at 12% 8%, rgba(99, 102, 241, .14), transparent 62%),
+      radial-gradient(820px 620px at 88% 92%, rgba(56, 189, 248, .10), transparent 62%),
+      radial-gradient(620px 420px at 72% 12%, rgba(52, 211, 153, .05), transparent 60%),
+      var(--bg);
+  }
+  .grid {
+    position: absolute; inset: -20%;
+    background-image:
+      linear-gradient(rgba(129, 140, 248, .055) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(129, 140, 248, .055) 1px, transparent 1px);
+    background-size: 56px 56px;
+    -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 0%, transparent 76%);
+    mask-image: radial-gradient(circle at 50% 50%, #000 0%, transparent 76%);
+    animation: drift 36s linear infinite;
+  }
+  @keyframes drift { from { background-position: 0 0, 0 0; } to { background-position: 56px 56px, 56px 56px; } }
+  body:not(.playing) .grid { animation-play-state: paused; }
+  .vignette { position: absolute; inset: 0; background: radial-gradient(ellipse at center, transparent 45%, rgba(2, 5, 10, .55) 100%); }
+
+  .stage {
+    position: absolute; left: 50%; top: 50%;
+    width: 1280px; height: 720px;
+    transform: translate(-50%, -50%);
+    transform-origin: center center;
+  }
+  .scene {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center; flex-direction: column;
+    opacity: 0; transition: opacity .45s ease; pointer-events: none;
+  }
+  .scene.active { opacity: 1; }
+
+  /* ---------- intro ---------- */
+  .brand { display: flex; flex-direction: column; align-items: center; }
+  .mark-box {
+    width: 118px; height: 118px; border-radius: 30px;
+    display: grid; place-items: center;
+    background: linear-gradient(135deg, #6366f1 0%, #4f46e5 45%, #0ea5e9 100%);
+    box-shadow: 0 24px 70px rgba(79, 70, 229, .45), 0 0 0 1px rgba(129, 140, 248, .35), inset 0 1px 0 rgba(255,255,255,.25);
+    opacity: 0; transform: translateY(14px) scale(.92);
+    transition: all .9s cubic-bezier(.2,.7,.2,1) .1s;
+  }
+  .mark-box svg { width: 66px; height: 66px; color: #fff; filter: drop-shadow(0 4px 12px rgba(2,6,23,.6)); }
+  .brand.in .mark-box { opacity: 1; transform: none; }
+  .wordmark { display: flex; margin: 26px 0 0; font-size: 92px; font-weight: 650; letter-spacing: -.045em; line-height: 1; }
+  .wordmark span { opacity: 0; transform: translateY(28px); filter: blur(8px); transition: all .8s cubic-bezier(.2,.7,.2,1); transition-delay: calc(240ms + var(--i) * 55ms); }
+  .wordmark .light { font-weight: 300; color: var(--indigo); }
+  .brand.in .wordmark span { opacity: 1; transform: none; filter: none; }
+  .tagline { margin: 24px 0 0; font-size: 27px; color: var(--ink); opacity: 0; transform: translateY(10px); transition: all .8s ease .95s; }
+  .sub { margin: 13px 0 0; font-family: var(--mono); font-size: 14px; letter-spacing: .24em; text-transform: uppercase; color: var(--muted); opacity: 0; transition: opacity .9s ease 1.25s; }
+  .brand.in .tagline, .brand.in .sub { opacity: 1; transform: none; }
+  .sub b { color: var(--indigo); font-weight: 500; }
+
+  /* ---------- terminal ---------- */
+  .term {
+    width: 920px; border-radius: 14px; overflow: hidden;
+    background: linear-gradient(180deg, #0c1422, #080e18);
+    border: 1px solid var(--line);
+    box-shadow: 0 40px 120px rgba(0,0,0,.6), 0 0 0 1px rgba(129,140,248,.05), 0 0 90px rgba(99,102,241,.08);
+    opacity: 0; transform: translateY(24px) scale(.985);
+    transition: all .6s cubic-bezier(.2,.7,.2,1);
+  }
+  .scene.active .term { opacity: 1; transform: none; }
+  .term-bar { display: flex; align-items: center; gap: 8px; padding: 13px 16px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.015); }
+  .dot { width: 11px; height: 11px; border-radius: 50%; opacity: .9; }
+  .dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
+  .term-title { margin-left: 10px; font-family: var(--mono); font-size: 13px; color: var(--muted); }
+  .term-body { padding: 30px 32px 34px; font-family: var(--mono); font-size: 19px; line-height: 1.6; }
+  .ps { color: var(--sky); }
+  .cmd { color: var(--ink); }
+  .caret { display: inline-block; width: 10px; height: 21px; margin-left: 3px; vertical-align: -3px; background: var(--indigo); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .term-note { display: flex; align-items: center; gap: 10px; margin-top: 20px; color: var(--muted); font-size: 15px; opacity: 0; transform: translateY(6px); transition: all .5s ease; }
+  .term-note.show { opacity: 1; transform: none; }
+  .spinner { width: 13px; height: 13px; border: 2px solid rgba(129,140,248,.25); border-top-color: var(--indigo); border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .term-note b { color: var(--indigo); font-weight: 500; }
+
+  /* ---------- pipeline ---------- */
+  .pl-head { margin-bottom: 54px; }
+  .eyebrow { font-family: var(--mono); font-size: 13px; letter-spacing: .34em; color: var(--muted); text-transform: uppercase; }
+  .pl-track { position: relative; display: flex; gap: 8px; width: 1100px; justify-content: space-between; }
+  .pl-line { position: absolute; left: 80px; right: 80px; top: 31px; height: 2px; background: rgba(129,140,248,.14); border-radius: 2px; }
+  .pl-fill { height: 100%; width: 0; border-radius: 2px; background: linear-gradient(90deg, var(--indigo), var(--emerald)); transition: width .7s cubic-bezier(.2,.7,.2,1); box-shadow: 0 0 14px rgba(52,211,153,.55); }
+  .pl-node { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; width: 160px; }
+  .pl-ic {
+    width: 64px; height: 64px; border-radius: 18px; display: grid; place-items: center;
+    background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+    transition: all .45s cubic-bezier(.2,.7,.2,1);
+  }
+  .pl-ic svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .pl-node.active .pl-ic { color: var(--indigo); border-color: rgba(129,140,248,.55); box-shadow: 0 0 0 5px rgba(129,140,248,.08), 0 0 34px rgba(129,140,248,.3); transform: translateY(-3px); }
+  .pl-node.done .pl-ic { color: var(--ink); border-color: rgba(52,211,153,.4); background: linear-gradient(180deg, rgba(52,211,153,.12), rgba(52,211,153,.04)); }
+  .pl-name { margin-top: 16px; font-size: 17px; font-weight: 600; }
+  .pl-cap { margin-top: 5px; font-family: var(--mono); font-size: 12.5px; color: var(--emerald); opacity: 0; transform: translateY(5px); transition: all .4s ease; white-space: nowrap; }
+  .pl-node.done .pl-cap { opacity: 1; transform: none; }
+
+  /* ---------- artifacts ---------- */
+  .files {
+    width: 760px; border-radius: 16px; border: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(14,23,39,.9), rgba(8,14,24,.92));
+    box-shadow: 0 40px 120px rgba(0,0,0,.55);
+    padding: 22px 26px 20px;
+  }
+  .files-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 15px; color: var(--muted); }
+  .folder::before { content: "▸ "; color: var(--sky); }
+  .files-badge { display: flex; align-items: center; gap: 7px; font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--emerald); padding: 4px 10px; border: 1px solid rgba(52,211,153,.35); border-radius: 999px; background: rgba(52,211,153,.07); }
+  .file { display: flex; align-items: center; gap: 14px; padding: 13px 4px; border-bottom: 1px solid rgba(30,41,59,.55); opacity: 0; transform: translateX(-14px); transition: all .5s cubic-bezier(.2,.7,.2,1); }
+  .file.in { opacity: 1; transform: none; }
+  .file:last-of-type { border-bottom: 0; }
+  .fi { width: 46px; text-align: center; font-family: var(--mono); font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; padding: 4px 0; border-radius: 6px; color: var(--sky); background: rgba(56,189,248,.1); border: 1px solid rgba(56,189,248,.25); }
+  .fi.c { color: var(--indigo); background: rgba(129,140,248,.09); border-color: rgba(129,140,248,.25); }
+  .fi.e { color: var(--emerald); background: rgba(52,211,153,.09); border-color: rgba(52,211,153,.25); }
+  .fname { font-family: var(--mono); font-size: 16.5px; }
+  .fdesc { margin-left: auto; font-size: 14px; color: var(--muted); }
+  .gate { margin-top: 30px; font-family: var(--mono); font-size: 14px; letter-spacing: .08em; color: var(--muted); opacity: 0; transform: translateY(8px); transition: all .6s ease; }
+  .gate.in { opacity: 1; transform: none; }
+  .gate b { color: var(--emerald); font-weight: 500; }
+
+  /* ---------- targets ---------- */
+  .tg-grid { display: grid; grid-template-columns: repeat(5, 190px); gap: 16px; margin-top: 40px; }
+  .chip {
+    display: flex; align-items: center; gap: 12px;
+    padding: 18px 20px; border-radius: 14px;
+    background: var(--panel); border: 1px solid var(--line);
+    font-size: 18px; font-weight: 600; color: var(--muted);
+    transition: all .45s cubic-bezier(.2,.7,.2,1);
+  }
+  .chip .tick {
+    width: 22px; height: 22px; border-radius: 999px; border: 1.5px solid var(--line);
+    display: grid; place-items: center; font-size: 13px; color: transparent;
+    transition: all .35s ease; margin-left: auto;
+  }
+  .chip.active { color: var(--ink); border-color: rgba(129,140,248,.55); box-shadow: 0 0 0 4px rgba(129,140,248,.08), 0 0 30px rgba(129,140,248,.22); transform: translateY(-2px); }
+  .chip.done { border-color: rgba(52,211,153,.45); background: linear-gradient(180deg, rgba(52,211,153,.10), rgba(52,211,153,.03)); color: var(--ink); }
+  .chip.done .tick { border-color: var(--emerald); color: var(--emerald); background: rgba(52,211,153,.12); }
+
+  /* ---------- savant ---------- */
+  .sv { display: flex; flex-direction: column; align-items: center; text-align: center; max-width: 940px; }
+  .sv-badge {
+    font-family: var(--mono); font-size: 13px; letter-spacing: .24em; text-transform: uppercase;
+    color: var(--emerald); padding: 7px 16px; border: 1px solid rgba(52,211,153,.35);
+    border-radius: 999px; background: rgba(52,211,153,.06);
+    opacity: 0; transform: translateY(10px); transition: all .7s ease .1s;
+  }
+  .sv-statement { margin: 30px 0 0; font-size: 54px; font-weight: 650; letter-spacing: -.03em; line-height: 1.15; opacity: 0; transform: translateY(12px); transition: all .8s cubic-bezier(.2,.7,.2,1) .35s; }
+  .sv-statement .light { font-weight: 300; color: var(--emerald); }
+  .sv-line { margin: 18px 0 0; font-size: 19px; color: var(--muted); max-width: 760px; line-height: 1.55; opacity: 0; transform: translateY(10px); transition: all .8s ease .75s; }
+  .sv-line b { color: var(--ink); font-weight: 600; }
+  .sv.in .sv-badge, .sv.in .sv-statement, .sv.in .sv-line { opacity: 1; transform: none; }
+
+  /* ---------- outro ---------- */
+  .outro-brand { display: flex; flex-direction: column; align-items: center; }
+  .outro-mark { opacity: 0; transform: translateY(12px); transition: all .8s ease .1s; }
+  .outro-mark svg { width: 64px; height: 64px; color: var(--indigo); filter: drop-shadow(0 0 18px rgba(129,140,248,.4)); }
+  .outro-word { margin-top: 16px; font-size: 64px; font-weight: 650; letter-spacing: -.045em; opacity: 0; transform: translateY(16px); transition: all .8s cubic-bezier(.2,.7,.2,1) .2s; }
+  .outro-word .light { font-weight: 300; color: var(--indigo); }
+  .url { margin-top: 26px; font-family: var(--mono); font-size: 19px; color: var(--ink); padding: 10px 22px; border: 1px solid var(--line); border-radius: 999px; background: rgba(14,23,39,.7); opacity: 0; transform: translateY(12px); transition: all .8s ease .45s; }
+  .url span { color: var(--indigo); }
+  .outro-line { margin-top: 22px; font-size: 17px; color: var(--muted); opacity: 0; transition: opacity .9s ease .8s; }
+  .outro-brand.in .outro-mark, .outro-brand.in .outro-word, .outro-brand.in .url { opacity: 1; transform: none; }
+  .outro-brand.in .outro-line { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="backdrop"><div class="grid"></div><div class="vignette"></div></div>
+
+  <main class="stage" id="stage">
+    <section class="scene" id="scene-intro">
+      <div class="brand" id="brand">
+        <div class="mark-box">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M8 6C8 6 5 8 5 12C5 16 8 18 8 18" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9 12H11C12.5 12 13 8 15 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9 12H11C12.5 12 13 16 15 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="17" cy="8" r="2" stroke="currentColor" stroke-width="2.5"/>
+            <circle cx="17" cy="16" r="2.5" fill="currentColor"/>
+          </svg>
+        </div>
+        <h1 class="wordmark" aria-label="SyntaxEngine">
+          <span style="--i:0">S</span><span style="--i:1">y</span><span style="--i:2">n</span><span style="--i:3">t</span><span style="--i:4">a</span><span style="--i:5">x</span><span class="light" style="--i:6">/</span><span class="light" style="--i:7">/</span><span style="--i:8">E</span><span style="--i:9">n</span><span style="--i:10">g</span><span style="--i:11">i</span><span style="--i:12">n</span><span style="--i:13">e</span>
+        </h1>
+        <p class="tagline">Parsers that never lose the source.</p>
+        <p class="sub">Scannerless · Incremental · <b>Error-resilient</b></p>
+      </div>
+    </section>
+
+    <section class="scene" id="scene-terminal">
+      <div class="term">
+        <div class="term-bar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span class="term-title">syntax-engine &middot; generate</span>
+        </div>
+        <div class="term-body">
+          <div><span class="ps">PS C:\dev&gt;</span> <span class="cmd" id="typed"></span><span class="caret"></span></div>
+          <div class="term-note" id="term-note"><span class="spinner"></span> compiling grammar &middot; <b>10 targets</b></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="scene" id="scene-pipeline">
+      <div class="pl-head"><span class="eyebrow">Pipeline</span></div>
+      <div class="pl-track">
+        <div class="pl-line"><div class="pl-fill" id="pl-fill"></div></div>
+        <div class="pl-node">
+          <div class="pl-ic"><svg viewBox="0 0 24 24"><path d="M8 5 L3 12 L8 19"/><path d="M16 5 L21 12 L16 19"/></svg></div>
+          <div class="pl-name">Grammar</div><div class="pl-cap">fluent DSL</div>
+        </div>
+        <div class="pl-node">
+          <div class="pl-ic"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div>
+          <div class="pl-name">Elements</div><div class="pl-cap">72 collected</div>
+        </div>
+        <div class="pl-node">
+          <div class="pl-ic"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.4"/><circle cx="18" cy="6" r="2.4"/><circle cx="18" cy="18" r="2.4"/><path d="M8.3 11 L15.6 6.9"/><path d="M8.3 13 L15.6 17.1"/></svg></div>
+          <div class="pl-name">DFA</div><div class="pl-cap">minimized</div>
+        </div>
+        <div class="pl-node">
+          <div class="pl-ic"><svg viewBox="0 0 24 24"><path d="M5 3 h9 l5 5 v13 h-14 z"/><path d="M14 3 v5 h5"/><path d="M8 13 h8 M8 17 h5"/></svg></div>
+          <div class="pl-name">Emit</div><div class="pl-cap">10 targets</div>
+        </div>
+        <div class="pl-node">
+          <div class="pl-ic"><svg viewBox="0 0 24 24"><path d="M14.7 6.3 a4 4 0 0 0-5.4 5.4 L4 17 l3 3 5.3-5.3 a4 4 0 0 0 5.4-5.4 l-2.6 2.6 -2.8-2.8 z"/></svg></div>
+          <div class="pl-name">Compile</div><div class="pl-cap">all green</div>
+        </div>
+        <div class="pl-node">
+          <div class="pl-ic"><svg viewBox="0 0 24 24"><path d="M12 3 l7 3 v6 c0 4.5-3 7.5-7 9 -4-1.5-7-4.5-7-9 V6 z"/><path d="M8.5 12 l2.5 2.5 4.5-5"/></svg></div>
+          <div class="pl-name">Conformance</div><div class="pl-cap">dumps match</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="scene" id="scene-artifacts">
+      <div class="files">
+        <div class="files-head"><span class="folder">generated/</span><span class="files-badge">&#10003; verified</span></div>
+        <div class="file"><span class="fi c">h</span><span class="fname">SyntaxEngine.Core.h</span><span class="fdesc">shared runtime</span></div>
+        <div class="file"><span class="fi c">cs</span><span class="fname">ShaderBodyParser.cs</span><span class="fdesc">C# parser</span></div>
+        <div class="file"><span class="fi e">go</span><span class="fname">ShaderBody_parser.go</span><span class="fdesc">Go parser</span></div>
+        <div class="file"><span class="fi e">rs</span><span class="fname">shader_body_parser.rs</span><span class="fdesc">Rust parser</span></div>
+        <div class="file"><span class="fi e">swift</span><span class="fname">ShaderBody_parser.swift</span><span class="fdesc">Swift parser</span></div>
+      </div>
+      <div class="gate" id="gate">one grammar &#8594; <b>one tree</b> &#8594; verified against C# on every target</div>
+    </section>
+
+    <section class="scene" id="scene-targets">
+      <div class="pl-head"><span class="eyebrow">Targets</span></div>
+      <div class="tg-grid" id="tg-grid">
+        <div class="chip">C#<span class="tick">&#10003;</span></div>
+        <div class="chip">Java<span class="tick">&#10003;</span></div>
+        <div class="chip">C++<span class="tick">&#10003;</span></div>
+        <div class="chip">Go<span class="tick">&#10003;</span></div>
+        <div class="chip">TypeScript<span class="tick">&#10003;</span></div>
+        <div class="chip">JavaScript<span class="tick">&#10003;</span></div>
+        <div class="chip">Python 3<span class="tick">&#10003;</span></div>
+        <div class="chip">Dart<span class="tick">&#10003;</span></div>
+        <div class="chip">Rust<span class="tick">&#10003;</span></div>
+        <div class="chip">Swift<span class="tick">&#10003;</span></div>
+      </div>
+    </section>
+
+    <section class="scene" id="scene-savant">
+      <div class="sv" id="sv">
+        <div class="sv-badge">Built with SubQ Savant</div>
+        <p class="sv-statement">Ten languages. <span class="light">One reference.</span></p>
+        <p class="sv-line">Each port reads the full C# runtime, the emitter and the generated output - <b>almost 2 MB held in one context</b>.</p>
+        <p class="sv-line">Long-context analysis keeps every target <b>identical</b>, not approximately similar.</p>
+      </div>
+    </section>
+
+    <section class="scene" id="scene-outro">
+      <div class="outro-brand" id="outro-brand">
+        <div class="outro-mark">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M8 6C8 6 5 8 5 12C5 16 8 18 8 18" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9 12H11C12.5 12 13 8 15 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9 12H11C12.5 12 13 16 15 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="17" cy="8" r="2" stroke="currentColor" stroke-width="2.5"/>
+            <circle cx="17" cy="16" r="2.5" fill="currentColor"/>
+          </svg>
+        </div>
+        <div class="outro-word">Syntax<span class="light">Engine</span></div>
+        <div class="url">github.com/<span>Noriegoh</span>/syntax-engine</div>
+        <p class="outro-line">One grammar, ten native parsers.</p>
+      </div>
+    </section>
+  </main>
+
+<script src="timeline.cjs"></script>
+<script>
+  const $ = s => document.querySelector(s);
+  const $$ = s => [...document.querySelectorAll(s)];
+  const tl = TIMELINE.build();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  function fit() {
+    const s = Math.min(innerWidth / 1280, innerHeight / 720);
+    $('#stage').style.transform = `translate(-50%, -50%) scale(${s})`;
+  }
+  addEventListener('resize', fit);
+  fit();
+
+  function show(id) {
+    $$('.scene').forEach(s => s.classList.toggle('active', s.id === id));
+  }
+
+  // Keep every chapter exactly as long as its timeline slot so the
+  // soundtrack, computed from the same timeline, stays in sync.
+  async function chapter(id, fn) {
+    const s = tl.byId[id];
+    if (!s) return;
+    const t0 = performance.now();
+    await fn(s);
+    const left = s.dur * 1000 - (performance.now() - t0);
+    if (left > 0) await sleep(left);
+  }
+
+  async function intro() {
+    show('scene-intro');
+    $('#brand').classList.remove('in');
+    await sleep(120);
+    $('#brand').classList.add('in');
+  }
+
+  async function terminal(s) {
+    show('scene-terminal');
+    const typed = $('#typed');
+    typed.textContent = '';
+    $('#term-note').classList.remove('show');
+    await sleep(s.type.start * 1000);
+    for (const ch of s.type.text) {
+      typed.textContent += ch;
+      await sleep(s.type.charMs + (ch === ' ' ? s.type.spaceExtraMs : 0));
+    }
+    await sleep(380);
+    $('#term-note').classList.add('show');
+  }
+
+  async function pipeline(s) {
+    show('scene-pipeline');
+    const nodes = $$('.pl-node');
+    nodes.forEach(n => n.classList.remove('active', 'done'));
+    $('#pl-fill').style.width = '0%';
+    await sleep(s.nodeStart * 1000);
+    for (let i = 0; i < nodes.length; i++) {
+      nodes[i].classList.add('active');
+      await sleep(680);
+      nodes[i].classList.add('done');
+      $('#pl-fill').style.width = (i / (nodes.length - 1) * 100) + '%';
+      await sleep(s.nodeStep * 1000 - 680);
+    }
+  }
+
+  async function artifacts(s) {
+    show('scene-artifacts');
+    const rows = $$('.file');
+    rows.forEach(r => r.classList.remove('in'));
+    $('#gate').classList.remove('in');
+    const t0 = performance.now();
+    await sleep(s.fileStart * 1000);
+    for (const r of rows) {
+      r.classList.add('in');
+      await sleep(s.fileStep * 1000);
+    }
+    const wait = s.gate * 1000 - (performance.now() - t0);
+    if (wait > 0) await sleep(wait);
+    $('#gate').classList.add('in');
+  }
+
+  async function targets(s) {
+    show('scene-targets');
+    const chips = $$('.chip');
+    chips.forEach(c => c.classList.remove('active', 'done'));
+    await sleep(s.chipStart * 1000);
+    for (const chip of chips) {
+      chip.classList.add('active');
+      await sleep(300);
+      chip.classList.add('done');
+      await sleep(s.chipStep * 1000 - 300);
+    }
+  }
+
+  async function savant() {
+    show('scene-savant');
+    $('#sv').classList.remove('in');
+    await sleep(140);
+    $('#sv').classList.add('in');
+  }
+
+  async function outro() {
+    show('scene-outro');
+    $('#outro-brand').classList.remove('in');
+    await sleep(140);
+    $('#outro-brand').classList.add('in');
+  }
+
+  const chapters = { intro, terminal, pipeline, artifacts, targets, savant, outro };
+
+  async function run() {
+    document.body.classList.add('playing');
+    for (const s of tl.scenes) await chapter(s.id, chapters[s.id]);
+    window.__advertDone = true;
+  }
+
+  window.startAdvert = run;
+  window.__advertReady = true;
+  document.fonts && document.fonts.ready.then(() => { window.__advertReady = true; });
+</script>
+</body>
+</html>

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>SyntaxEngine presentations</title>
+<style>
+  :root { --accent: #818cf8; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: #020617; color: #e2e8f0; overflow: hidden;
+  }
+  #stage { position: relative; width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  .blob { position: absolute; border-radius: 9999px; filter: blur(120px); opacity: 0.35; pointer-events: none; }
+  .blob.a { width: 45vw; height: 45vw; background: #4f46e5; top: -12%; left: -10%; }
+  .blob.b { width: 40vw; height: 40vw; background: #0284c7; bottom: -15%; right: -8%; }
+  .blob.c { width: 30vw; height: 30vw; background: #059669; top: 25%; right: 18%; opacity: 0.22; }
+  .slide {
+    position: relative; z-index: 1; width: min(1100px, 88vw); padding: 24px 32px;
+    opacity: 0; transform: translateY(18px); transition: opacity 0.5s ease, transform 0.5s ease;
+  }
+  .slide.visible { opacity: 1; transform: none; }
+  .kicker {
+    font-family: Consolas, monospace; font-size: 13px; letter-spacing: 0.25em; text-transform: uppercase;
+    color: var(--accent); font-weight: 700; margin-bottom: 18px;
+  }
+  h1 { font-size: clamp(40px, 6vw, 72px); margin: 0 0 14px; letter-spacing: -0.02em; line-height: 1.05; }
+  h1 .light { font-weight: 300; color: var(--accent); }
+  h2 { font-size: clamp(30px, 4.2vw, 52px); margin: 0 0 22px; letter-spacing: -0.02em; line-height: 1.1; }
+  h2 .light { font-weight: 300; color: var(--accent); }
+  .subtitle { font-size: clamp(16px, 1.8vw, 22px); color: #94a3b8; margin: 0 0 10px; max-width: 60ch; line-height: 1.5; }
+  ul { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 12px; }
+  li { font-size: clamp(15px, 1.6vw, 20px); color: #cbd5e1; line-height: 1.5; padding-left: 22px; position: relative; max-width: 75ch; }
+  li::before { content: ""; position: absolute; left: 0; top: 0.55em; width: 8px; height: 8px; border-radius: 2px; background: var(--accent); }
+  li b { color: #fff; }
+  li code, .subtitle code, p code { font-family: Consolas, monospace; font-size: 0.92em; color: #a5b4fc; background: rgba(129, 140, 248, 0.12); padding: 1px 6px; border-radius: 4px; }
+  .footer {
+    position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 8px; align-items: center; z-index: 2;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 9999px; background: rgba(148, 163, 184, 0.3); transition: background 0.3s; }
+  .dot.active { background: var(--accent); }
+  .counter { margin-left: 10px; font-family: Consolas, monospace; font-size: 12px; color: #475569; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="blob a"></div><div class="blob b"></div><div class="blob c"></div>
+  <div class="slide visible" id="slide"></div>
+  <div class="footer" id="footer"></div>
+</div>
+<script>
+  // Three decks in one file. A recorder (or a human) opens
+  // slides.html#app|tech|savant and steps through with showSlide(i).
+  const DECKS = {
+    app: {
+      accent: '#818cf8',
+      slides: [
+        { kicker: 'SyntaxEngine Workbench', title: 'Syntax<span class="light">//</span>Engine', subtitle: 'A grammar-first workbench for designing, debugging and shipping parsers.' },
+        { kicker: 'What it is', title: 'Design parsers like you debug them', bullets: [
+          '<b>Fluent TypeScript DSL</b> - every rule is code: <code>Element(...).Token(...).Expects(...)</code>.',
+          '<b>Scannerless</b> - rules match the raw character stream; trivia is explicit grammar.',
+          '<b>Error resilient</b> - broken input still yields a structured tree with error nodes.',
+          '<b>Live feedback</b> - edit the grammar, watch the parser rebuild and the CST redraw.',
+        ] },
+        { kicker: 'The workbench', title: 'Two tightly coupled views', bullets: [
+          '<b>Designer</b> - live editor, rule dependency graph, per-rule step inspector, console diagnostics.',
+          '<b>Playground</b> - paste a document: parse performance, CST canvas with zoom/pan, AST explorer, S-expression queries, profiler.',
+          '<b>Projects</b> - New / Open / Save / Save As with recent files, exactly like a desktop editor.',
+        ] },
+        { kicker: 'Code generation', title: 'One grammar, ten native runtimes', bullets: [
+          '<b>C#, Java, C++, Go, TypeScript, JavaScript, Python 3, Dart, Rust, Swift</b> - generated from the same grammar.',
+          'Each runtime is a verified 1:1 port of the C# reference, checked by a <code>--dump</code> conformance driver.',
+          'Bundle (single file) or modular (core + parser) output, with an optional profiler.',
+        ] },
+        { kicker: 'Delivery', title: 'Workbench, CLI and desktop app', bullets: [
+          '<b>CLI</b> - <code>syntax-engine validate | generate | parse</code>, published as an npm bin.',
+          '<b>Desktop</b> - the same UI in a Tauri shell with native file dialogs.',
+          '<b>Assistant</b> - a built-in agent that reads your grammar, runs diagnostics and tries your input.',
+        ] },
+        { kicker: 'Query engine', title: 'Ask the tree questions', subtitle: 'S-expression queries with captures, fields, quantifiers and predicates - cached per green node.', bullets: [
+          '<code>(TagEntry)</code> · <code>(List .. (Item) @i)</code> · <code>[(PassBlock) (TagsBlock)]</code>',
+          '<code>(Pair key: (Identifier) @k (#eq? @k "a"))</code>',
+        ] },
+        { kicker: 'Why it exists', title: 'Built for language design and IDE features', subtitle: 'Lossless CST, edit-surviving trees, precise error ranges, queries and rewriters - the foundation both need.' },
+      ],
+    },
+    tech: {
+      accent: '#38bdf8',
+      slides: [
+        { kicker: 'Technical workflow', title: 'From grammar to <span class="light">native parser</span>', subtitle: 'The pipeline behind every generated target.' },
+        { kicker: 'Step 1 - Parsing', title: 'Scannerless, single-phase', bullets: [
+          'No separate lexer: rules work directly on characters with literals, regexes and sub-rules.',
+          'Trivia (whitespace, comments) is grammar, not stripped - offsets stay aligned with the source.',
+          'Ordered choice + packrat memoization bound the backtracking cost.',
+        ] },
+        { kicker: 'Step 2 - Trees', title: 'Red-green trees, inspired by Roslyn', bullets: [
+          '<b>Green nodes</b>: immutable, structure only, <b>hash-consed</b> - identical subtrees are one instance.',
+          '<b>Red nodes</b>: lazy facades with parent pointer + absolute offset; typed fields from <code>.As(...)</code>.',
+          'Payoff: positions never shift in the green tree, unchanged subtrees are reused by identity.',
+        ] },
+        { kicker: 'Step 3 - Terminals', title: 'DFA-compiled terminals and two caches', bullets: [
+          'Each regex becomes an NFA, then a <b>minimized DFA</b>, emitted as a state-machine switch.',
+          '<b>DFA cache</b>: match results memoized per <code>(offset, dfa)</code> for the duration of a parse.',
+          '<b>Green-node cache</b>: hash-consing, so reparses share structure.',
+          '<b>Keyword trie</b>: alternatives whose literal start cannot match are skipped - side-effect free.',
+        ] },
+        { kicker: 'Step 4 - Recovery', title: 'Errors never end the parse', bullets: [
+          'On a committed failure, recovery derives sync candidates (next siblings, enclosing loops, active stack).',
+          'Scans forward to the first offset a candidate parses, inserts an <b>error node</b>, resumes.',
+          'Messages are canonical - the same broken input always reports the same error.',
+        ] },
+        { kicker: 'Step 5 - Incrementality', title: 'Packrat memo + convergence', bullets: [
+          'The spatial memo stores every rule result by <code>(rule id, offset)</code>, organized by offset.',
+          'An edit invalidates exactly the entries it touches; queued edits translate lazily.',
+          'The smallest element containing the change is re-parsed and <b>spliced</b> into the old tree.',
+          'A fuzz harness proves: incremental result == fresh parse, after random edit scripts.',
+        ] },
+        { kicker: 'Step 6 - Emit', title: 'Shared analysis, per-target emitters', bullets: [
+          '<code>GrammarAnalysis</code> + <code>DfaRegistry</code> run once; each emitter formats the result.',
+          'C# is the reference runtime/emitter pair; every target is a 1:1 port.',
+          '<code>gen_all_targets --compile</code>: generate, compile and compare every target dump against C#.',
+        ] },
+      ],
+    },
+    savant: {
+      accent: '#34d399',
+      slides: [
+        { kicker: 'Built with SubQ Savant', title: 'Long-context analysis in the loop', subtitle: 'How the project and its ten-language runtime were built.' },
+        { kicker: 'The scale', title: 'Almost 2 MB of code per target', bullets: [
+          'Reference pair: <code>csharp-core.txt</code> ~3,100 lines / 130 KB + <code>codegen-cs.ts</code> ~2,300 lines / 105 KB.',
+          'Generated output: the shader parser alone is ~30,000 lines / over 1.5 MB per target.',
+          'Plus every target ported before it, to stay consistent.',
+        ] },
+        { kicker: 'Why that matters', title: 'Read all of it, not a summary', bullets: [
+          'A lossy summary of the reference is exactly how ports drift.',
+          'Holding the whole reference in one context lets a port be <b>1:1</b> - same ids, same switch order, same recovery.',
+          'It also lets one change be carried across all targets in a single pass.',
+        ] },
+        { kicker: 'The workflow', title: 'Port, then verify independently', bullets: [
+          'A fresh agent reads only the C# sources and ports one target.',
+          'The orchestrator verifies: compile, output hash, and <code>--dump</code> parity against C#.',
+          'Ten targets, five inputs - all matching.',
+        ] },
+        { kicker: 'The result', title: 'A whole project, not just a parser', subtitle: 'The engine, the workbench, the CLI, the Tauri desktop app, the docs and the ten-language runtime matrix were all built with Savant in the loop.', bullets: [
+          'Long context is what makes "identical across ten languages" a testable claim instead of an aspiration.',
+        ] },
+      ],
+    },
+  };
+
+  let deckName = (location.hash || '#app').slice(1);
+  let deck = DECKS[deckName] || DECKS.app;
+  let index = 0;
+
+  function render() {
+    document.documentElement.style.setProperty('--accent', deck.accent);
+    const s = deck.slides[index];
+    const bullets = s.bullets ? `<ul>${s.bullets.map(b => `<li>${b}</li>`).join('')}</ul>` : '';
+    const titleTag = index === 0 ? 'h1' : 'h2';
+    const el = document.getElementById('slide');
+    el.classList.remove('visible');
+    setTimeout(() => {
+      el.innerHTML = `<div class="kicker">${s.kicker}</div><${titleTag}>${s.title}</${titleTag}>${s.subtitle ? `<p class="subtitle">${s.subtitle}</p>` : ''}${bullets}`;
+      el.classList.add('visible');
+    }, 120);
+    document.getElementById('footer').innerHTML =
+      deck.slides.map((_, i) => `<span class="dot${i === index ? ' active' : ''}"></span>`).join('') +
+      `<span class="counter">${index + 1} / ${deck.slides.length}</span>`;
+  }
+
+  window.loadDeck = (name) => { deckName = name; deck = DECKS[name] || DECKS.app; index = 0; render(); };
+  window.showSlide = (i) => { index = Math.max(0, Math.min(i, deck.slides.length - 1)); render(); };
+  window.slideCount = () => deck.slides.length;
+  render();
+</script>
+</body>
+</html>
