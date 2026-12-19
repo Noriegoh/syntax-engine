@@ -1,10 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown, ChevronRight, Save } from "lucide-react";
+import { Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown, ChevronRight, Save, Plus, Trash2 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { SyntaxElement } from "../lib/syntax-element";
 import { createAssistantTools } from "../lib/assistantTools";
-import { AssistantConfig, AssistantMessage, runAssistantTurn } from "../lib/assistant";
-import { DEFAULT_ASSISTANT_CONFIG, loadAssistantConfig, saveAssistantConfig } from "../lib/assistantSettings";
+import { AssistantMessage, runAssistantTurn } from "../lib/assistant";
+import {
+  AssistantProfile, AssistantSettings, activeProfile, defaultSettings,
+  loadAssistantSettings, newProfile, saveAssistantSettings,
+} from "../lib/assistantSettings";
+import { MarkdownText } from "./MarkdownText";
 
 interface AssistantPanelProps {
   grammarCode: string;
@@ -24,7 +28,8 @@ You help the user design parsers with the fluent DSL of src/lib/syntax-element.t
 Use your tools to ground every answer: get_grammar_source and get_test_input show what the user has,
 get_grammar_diagnostics reports static problems, parse_test_input and get_error_diagnostics try the
 grammar on the input, and read_skill returns the API guide (call it before explaining or using an API
-you are not sure about). Cite concrete diagnostics and offsets. Keep answers short and actionable.`;
+you are not sure about). Cite concrete diagnostics and offsets. Keep answers short and actionable.
+Format code in fenced blocks with a language tag.`;
 
 /** A tool call card: the header is always visible, the result collapses. */
 const ToolCallCard: React.FC<{ name: string; args: string; result: string; ok: boolean }> = ({ name, args, result, ok }) => {
@@ -51,8 +56,8 @@ const ToolCallCard: React.FC<{ name: string; args: string; result: string; ok: b
 };
 
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, testInput, rootElement }) => {
-  const [config, setConfig] = useState<AssistantConfig>(DEFAULT_ASSISTANT_CONFIG);
-  const [configLoaded, setConfigLoaded] = useState(false);
+  const [settings, setSettings] = useState<AssistantSettings>(defaultSettings);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [showSettings, setShowSettings] = useState(true);
   const [input, setInput] = useState('');
@@ -63,31 +68,54 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
   const scrollRef = useRef<HTMLDivElement>(null);
   const nextId = useRef(1);
 
+  const profile: AssistantProfile = activeProfile(settings);
+
   const tools = useMemo(() => createAssistantTools({
     getRoot: () => rootElement,
     getGrammarCode: () => grammarCode,
     getTestInput: () => testInput,
   }), [rootElement, grammarCode, testInput]);
 
-  // Restore the saved settings once, then persist every change (debounced).
+  // Restore the saved profiles once, then persist every change (debounced).
   useEffect(() => {
-    loadAssistantConfig().then(saved => {
-      setConfig(saved);
-      setConfigLoaded(true);
-      if (!saved.model) setShowSettings(true);
+    loadAssistantSettings().then(saved => {
+      setSettings(saved);
+      setSettingsLoaded(true);
+      if (!activeProfile(saved).model) setShowSettings(true);
     });
   }, []);
   useEffect(() => {
-    if (!configLoaded) return;
+    if (!settingsLoaded) return;
     const handler = setTimeout(() => {
-      saveAssistantConfig(config).then(() => setSavedAt(Date.now()));
+      saveAssistantSettings(settings).then(() => setSavedAt(Date.now()));
     }, 400);
     return () => clearTimeout(handler);
-  }, [config, configLoaded]);
+  }, [settings, settingsLoaded]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [display, busy]);
+
+  const updateProfile = (patch: Partial<AssistantProfile>) => {
+    setSettings(s => ({
+      ...s,
+      profiles: s.profiles.map(p => p.id === s.activeId ? { ...p, ...patch } : p),
+    }));
+  };
+
+  const addProfile = () => {
+    const profile = newProfile(`Profile ${settings.profiles.length + 1}`);
+    setSettings(s => ({ activeId: profile.id, profiles: [...s.profiles, profile] }));
+    setShowSettings(true);
+  };
+
+  const deleteProfile = () => {
+    setSettings(s => {
+      if (s.profiles.length <= 1) return s;
+      const profiles = s.profiles.filter(p => p.id !== s.activeId);
+      return { activeId: profiles[0].id, profiles };
+    });
+  };
 
   const send = async () => {
     const text = input.trim();
@@ -104,12 +132,10 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
 
     // The streaming assistant bubble: one item whose text grows in place.
     const streamId = nextId.current++;
-    let streamStarted = false;
 
     try {
-      const result = await runAssistantTurn(config, history, tools, controller.signal, {
+      const result = await runAssistantTurn(profile, history, tools, controller.signal, {
         onText: (textSoFar) => {
-          streamStarted = true;
           setDisplay(prev => {
             const idx = prev.findIndex(item => item.id === streamId);
             const item: DisplayItem = { id: streamId, kind: 'assistant', text: textSoFar, streaming: true };
@@ -134,8 +160,6 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
         next[idx] = { ...item, streaming: false };
         return next;
       });
-      // A tool-only round may have streamed no text: nothing to settle.
-      void streamStarted;
     } catch (e: any) {
       const aborted = controller.signal.aborted;
       const errorId = nextId.current++;
@@ -178,6 +202,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
             className="flex items-center gap-2 text-[10px] font-extrabold uppercase tracking-widest text-slate-400 hover:text-white transition-colors font-mono"
           >
             <Settings className="w-3.5 h-3.5" /> Assistant settings
+            <span className="text-indigo-300 normal-case tracking-normal">{profile.name}</span>
             <ChevronDown className={cn("w-3.5 h-3.5 transition-transform", showSettings && "rotate-180")} />
           </button>
           {savedAt !== null && (
@@ -187,14 +212,32 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
           )}
         </div>
         {showSettings && (
-          <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 max-w-4xl">
-            {configField('Endpoint (OpenAI-compatible)', config.baseUrl, v => setConfig(c => ({ ...c, baseUrl: v })), 'http://localhost:11434/v1')}
-            {configField('API key', config.apiKey, v => setConfig(c => ({ ...c, apiKey: v })), 'not needed for local servers', true)}
-            {configField('Model', config.model, v => setConfig(c => ({ ...c, model: v })), 'e.g. qwen2.5-coder')}
-            <p className="md:col-span-3 text-[10px] text-slate-500 leading-relaxed">
+          <div className="mt-3 max-w-4xl flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <select
+                value={settings.activeId}
+                onChange={(e) => setSettings(s => ({ ...s, activeId: e.target.value }))}
+                className="bg-slate-950 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500/50"
+              >
+                {settings.profiles.map(p => <option key={p.id} value={p.id}>{p.name}{p.model ? ` (${p.model})` : ''}</option>)}
+              </select>
+              <button onClick={addProfile} title="New profile" className="p-1.5 rounded-lg border border-white/10 text-slate-400 hover:text-white hover:bg-white/5 transition-colors">
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+              <button onClick={deleteProfile} disabled={settings.profiles.length <= 1} title="Delete this profile" className="p-1.5 rounded-lg border border-white/10 text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              {configField('Profile name', profile.name, v => updateProfile({ name: v }), 'e.g. Ollama local')}
+              {configField('Endpoint (OpenAI-compatible)', profile.baseUrl, v => updateProfile({ baseUrl: v }), 'http://localhost:11434/v1')}
+              {configField('API key', profile.apiKey, v => updateProfile({ apiKey: v }), 'not needed for local servers', true)}
+              {configField('Model', profile.model, v => updateProfile({ model: v }), 'e.g. qwen2.5-coder')}
+            </div>
+            <p className="text-[10px] text-slate-500 leading-relaxed">
               Any OpenAI-compatible <code className="text-indigo-300">/chat/completions</code> endpoint works (Ollama, LM Studio, vLLM, OpenAI...).
-              The endpoint must allow browser requests (CORS). Settings are saved in the app data folder (desktop) or localStorage (browser);
-              the API key is stored in plain text.
+              The endpoint must allow browser requests (CORS). Profiles are saved in the app data folder (desktop) or localStorage (browser);
+              API keys are stored in plain text.
             </p>
           </div>
         )}
@@ -231,8 +274,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
               return (
                 <div key={item.id} className="flex items-start gap-2">
                   <div className="w-6 h-6 rounded-full bg-white/5 border border-white/10 flex items-center justify-center shrink-0 mt-0.5"><Bot className="w-3.5 h-3.5 text-emerald-400" /></div>
-                  <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap max-w-[85%]">
-                    {item.text}
+                  <div className="text-xs text-slate-200 leading-relaxed max-w-[85%] min-w-0">
+                    <MarkdownText text={item.text} />
                     {item.streaming && <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-emerald-400/80 animate-pulse" />}
                   </div>
                 </div>

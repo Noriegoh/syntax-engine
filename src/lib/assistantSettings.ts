@@ -1,31 +1,80 @@
 /**
  * Assistant settings persistence.
  *
- * In the Tauri desktop app the configuration is stored as a JSON file in the
- * app data directory; in a plain browser it falls back to localStorage.
+ * Several named model configurations ("profiles") are kept, one active. In
+ * the Tauri desktop app they are stored as a JSON file in the app data
+ * directory; in a plain browser it falls back to localStorage.
  *
- * Note: the API key is stored in plain text either way (a local settings file
- * or the browser's localStorage) - it never leaves the machine except in the
- * Authorization header sent to the configured endpoint.
+ * Note: the API keys are stored in plain text either way (a local settings
+ * file or the browser's localStorage) - they never leave the machine except in
+ * the Authorization header sent to the configured endpoint.
  */
-import { AssistantConfig } from './assistant';
 import { isTauri } from './fileSystem';
 
-const STORAGE_KEY = 'syntax_engine_assistant_config';
+/** One saved model configuration. */
+export interface AssistantProfile {
+  id: string;
+  name: string;
+  /** OpenAI-compatible base URL, e.g. http://localhost:11434/v1 */
+  baseUrl: string;
+  /** Bearer token; empty for local servers that do not need one. */
+  apiKey: string;
+  model: string;
+}
+
+export interface AssistantSettings {
+  activeId: string;
+  profiles: AssistantProfile[];
+}
+
+const STORAGE_KEY = 'syntax_engine_assistant_settings';
+// The first version stored a single config under this key.
+const LEGACY_STORAGE_KEY = 'syntax_engine_assistant_config';
 const FILE_NAME = 'assistant-config.json';
 
-export const DEFAULT_ASSISTANT_CONFIG: AssistantConfig = {
-  baseUrl: 'http://localhost:11434/v1',
-  apiKey: '',
-  model: '',
-};
-
-function normalizeConfig(raw: any): AssistantConfig {
+export function newProfile(name: string = 'New profile'): AssistantProfile {
   return {
-    baseUrl: typeof raw?.baseUrl === 'string' ? raw.baseUrl : DEFAULT_ASSISTANT_CONFIG.baseUrl,
-    apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey : '',
-    model: typeof raw?.model === 'string' ? raw.model : '',
+    id: Math.random().toString(36).slice(2, 10),
+    name,
+    baseUrl: 'http://localhost:11434/v1',
+    apiKey: '',
+    model: '',
   };
+}
+
+export function defaultSettings(): AssistantSettings {
+  const profile = newProfile('Default');
+  return { activeId: profile.id, profiles: [profile] };
+}
+
+export function activeProfile(settings: AssistantSettings): AssistantProfile {
+  return settings.profiles.find(p => p.id === settings.activeId) ?? settings.profiles[0];
+}
+
+/** Accepts the current shape, the legacy single config, or nothing. */
+function normalizeSettings(raw: any): AssistantSettings {
+  if (raw && Array.isArray(raw.profiles) && raw.profiles.length > 0) {
+    const profiles: AssistantProfile[] = raw.profiles.map((p: any) => ({
+      id: typeof p?.id === 'string' ? p.id : newProfile().id,
+      name: typeof p?.name === 'string' && p.name ? p.name : 'Profile',
+      baseUrl: typeof p?.baseUrl === 'string' ? p.baseUrl : 'http://localhost:11434/v1',
+      apiKey: typeof p?.apiKey === 'string' ? p.apiKey : '',
+      model: typeof p?.model === 'string' ? p.model : '',
+    }));
+    const activeId = profiles.some(p => p.id === raw.activeId) ? raw.activeId : profiles[0].id;
+    return { activeId, profiles };
+  }
+  if (raw && typeof raw === 'object' && typeof raw.baseUrl === 'string') {
+    // Legacy single config: keep it as the only profile.
+    const profile: AssistantProfile = {
+      ...newProfile('Default'),
+      baseUrl: raw.baseUrl,
+      apiKey: typeof raw.apiKey === 'string' ? raw.apiKey : '',
+      model: typeof raw.model === 'string' ? raw.model : '',
+    };
+    return { activeId: profile.id, profiles: [profile] };
+  }
+  return defaultSettings();
 }
 
 async function settingsFilePath(): Promise<string> {
@@ -34,26 +83,26 @@ async function settingsFilePath(): Promise<string> {
   return `${dir}${dir.includes('\\') ? '\\' : '/'}${FILE_NAME}`;
 }
 
-/** Loads the saved configuration, or the defaults when nothing is saved. */
-export async function loadAssistantConfig(): Promise<AssistantConfig> {
+/** Loads the saved settings (migrating older shapes), or the defaults. */
+export async function loadAssistantSettings(): Promise<AssistantSettings> {
   try {
     if (isTauri()) {
       const { exists, readTextFile } = await import('@tauri-apps/plugin-fs');
       const file = await settingsFilePath();
-      if (await exists(file)) return normalizeConfig(JSON.parse(await readTextFile(file)));
-      return DEFAULT_ASSISTANT_CONFIG;
+      if (await exists(file)) return normalizeSettings(JSON.parse(await readTextFile(file)));
+      return defaultSettings();
     }
-    const saved = localStorage.getItem(STORAGE_KEY);
-    return saved ? normalizeConfig(JSON.parse(saved)) : DEFAULT_ASSISTANT_CONFIG;
+    const saved = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+    return saved ? normalizeSettings(JSON.parse(saved)) : defaultSettings();
   } catch (e) {
     console.error('Could not load the assistant settings', e);
-    return DEFAULT_ASSISTANT_CONFIG;
+    return defaultSettings();
   }
 }
 
-/** Persists the configuration (settings file in Tauri, localStorage otherwise). */
-export async function saveAssistantConfig(config: AssistantConfig): Promise<void> {
-  const json = JSON.stringify(config, null, 2);
+/** Persists the settings (settings file in Tauri, localStorage otherwise). */
+export async function saveAssistantSettings(settings: AssistantSettings): Promise<void> {
+  const json = JSON.stringify(settings, null, 2);
   try {
     if (isTauri()) {
       const { exists, mkdir, writeTextFile } = await import('@tauri-apps/plugin-fs');
@@ -63,6 +112,7 @@ export async function saveAssistantConfig(config: AssistantConfig): Promise<void
       await writeTextFile(await settingsFilePath(), json);
     } else {
       localStorage.setItem(STORAGE_KEY, json);
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
     }
   } catch (e) {
     console.error('Could not save the assistant settings', e);
