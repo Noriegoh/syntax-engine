@@ -9,6 +9,7 @@
  * file or the browser's localStorage) - they never leave the machine except in
  * the Authorization header sent to the configured endpoint.
  */
+import { AssistantMessage } from './assistant';
 import { isTauri } from './fileSystem';
 
 /** One saved model configuration. */
@@ -31,6 +32,8 @@ const STORAGE_KEY = 'syntax_engine_assistant_settings';
 // The first version stored a single config under this key.
 const LEGACY_STORAGE_KEY = 'syntax_engine_assistant_config';
 const FILE_NAME = 'assistant-config.json';
+const CHAT_STORAGE_KEY = 'syntax_engine_assistant_chat';
+const CHAT_FILE_NAME = 'assistant-chat.json';
 
 export function newProfile(name: string = 'New profile'): AssistantProfile {
   return {
@@ -81,6 +84,54 @@ async function settingsFilePath(): Promise<string> {
   const { appDataDir } = await import('@tauri-apps/api/path');
   const dir = (await appDataDir()).replace(/[\\/]$/, '');
   return `${dir}${dir.includes('\\') ? '\\' : '/'}${FILE_NAME}`;
+}
+
+async function chatFilePath(): Promise<string> {
+  const { appDataDir } = await import('@tauri-apps/api/path');
+  const dir = (await appDataDir()).replace(/[\\/]$/, '');
+  return `${dir}${dir.includes('\\') ? '\\' : '/'}${CHAT_FILE_NAME}`;
+}
+
+/**
+ * Loads the saved conversation (without the system prompt, which is
+ * regenerated so prompt updates always apply).
+ */
+export async function loadAssistantChat(): Promise<AssistantMessage[]> {
+  try {
+    let raw: string | null = null;
+    if (isTauri()) {
+      const { exists, readTextFile } = await import('@tauri-apps/plugin-fs');
+      const file = await chatFilePath();
+      if (await exists(file)) raw = await readTextFile(file);
+    } else {
+      raw = localStorage.getItem(CHAT_STORAGE_KEY);
+    }
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((m: any) => m && typeof m.role === 'string' && m.role !== 'system');
+  } catch (e) {
+    console.error('Could not load the assistant chat', e);
+    return [];
+  }
+}
+
+/** Persists the conversation (system prompt excluded). */
+export async function saveAssistantChat(messages: AssistantMessage[]): Promise<void> {
+  const json = JSON.stringify(messages.filter(m => m.role !== 'system'));
+  try {
+    if (isTauri()) {
+      const { exists, mkdir, writeTextFile } = await import('@tauri-apps/plugin-fs');
+      const { appDataDir } = await import('@tauri-apps/api/path');
+      const dir = await appDataDir();
+      if (!(await exists(dir))) await mkdir(dir, { recursive: true });
+      await writeTextFile(await chatFilePath(), json);
+    } else {
+      localStorage.setItem(CHAT_STORAGE_KEY, json);
+    }
+  } catch (e) {
+    console.error('Could not save the assistant chat', e);
+  }
 }
 
 /** Loads the saved settings (migrating older shapes), or the defaults. */

@@ -6,7 +6,7 @@ import { createAssistantTools } from "../lib/assistantTools";
 import { AssistantMessage, runAssistantTurn } from "../lib/assistant";
 import {
   AssistantProfile, AssistantSettings, activeProfile, defaultSettings,
-  loadAssistantSettings, newProfile, saveAssistantSettings,
+  loadAssistantChat, loadAssistantSettings, newProfile, saveAssistantChat, saveAssistantSettings,
 } from "../lib/assistantSettings";
 import { MarkdownText } from "./MarkdownText";
 
@@ -30,6 +30,35 @@ get_grammar_diagnostics reports static problems, parse_test_input and get_error_
 grammar on the input, and read_skill returns the API guide (call it before explaining or using an API
 you are not sure about). Cite concrete diagnostics and offsets. Keep answers short and actionable.
 Format code in fenced blocks with a language tag.`;
+
+/** Rebuilds the visible conversation from saved messages. */
+function deriveDisplay(messages: AssistantMessage[]): DisplayItem[] {
+  const items: DisplayItem[] = [];
+  let id = 1;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'user') {
+      items.push({ id: id++, kind: 'user', text: m.content ?? '' });
+    } else if (m.role === 'assistant') {
+      if (m.content) items.push({ id: id++, kind: 'assistant', text: m.content });
+      for (const call of m.tool_calls ?? []) {
+        const toolMessage = messages.slice(i + 1).find(t => t.role === 'tool' && t.tool_call_id === call.id);
+        const result = toolMessage?.content ?? '';
+        let args: Record<string, unknown> = {};
+        try { args = call.function.arguments ? JSON.parse(call.function.arguments) : {}; } catch { /* keep empty */ }
+        items.push({
+          id: id++,
+          kind: 'tool',
+          name: call.function.name,
+          args: JSON.stringify(args),
+          result,
+          ok: !/^(Tool error:|Unknown tool )/.test(result),
+        });
+      }
+    }
+  }
+  return items;
+}
 
 /** A tool call card: the header is always visible, the result collapses. */
 const ToolCallCard: React.FC<{ name: string; args: string; result: string; ok: boolean }> = ({ name, args, result, ok }) => {
@@ -76,12 +105,19 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
     getTestInput: () => testInput,
   }), [rootElement, grammarCode, testInput]);
 
-  // Restore the saved profiles once, then persist every change (debounced).
+  // Restore the saved profiles and the saved conversation once.
   useEffect(() => {
     loadAssistantSettings().then(saved => {
       setSettings(saved);
       setSettingsLoaded(true);
       if (!activeProfile(saved).model) setShowSettings(true);
+    });
+    loadAssistantChat().then(messages => {
+      if (messages.length === 0) return;
+      historyRef.current = [{ role: 'system', content: SYSTEM_PROMPT }, ...messages];
+      const items = deriveDisplay(messages);
+      nextId.current = items.length + 2;
+      setDisplay(items);
     });
   }, []);
   useEffect(() => {
@@ -169,6 +205,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
     } finally {
       setBusy(false);
       abortRef.current = null;
+      // Persist the conversation (a failed turn dropped its dangling user message).
+      saveAssistantChat(historyRef.current);
     }
   };
 
@@ -177,6 +215,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
   const clear = () => {
     historyRef.current = [{ role: 'system', content: SYSTEM_PROMPT }];
     setDisplay([]);
+    saveAssistantChat([]);
   };
 
   const configField = (label: string, value: string, onChange: (v: string) => void, placeholder: string, secret = false) => (

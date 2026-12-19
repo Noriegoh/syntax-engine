@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as acorn from 'acorn';
+import { motion } from 'motion/react';
 import { 
   FolderOpen,
   Plus,
@@ -76,17 +77,20 @@ function fileLabel(path: string): string {
 /**
  * Keeps a tab's content mounted while it is inactive: hiding with
  * `visibility` (not `display: none`) preserves layout, so the editor keeps its
- * scroll position, selection and undo history across tab switches.
+ * scroll position, selection and undo history across tab switches. The active
+ * panel still animates in with motion.
  */
 const KeepAlive: React.FC<{ active: boolean; children: React.ReactNode }> = ({ active, children }) => (
-  <div
+  <motion.div
     className="absolute inset-0 flex overflow-hidden"
     style={{ visibility: active ? 'visible' : 'hidden' }}
+    animate={active ? { opacity: 1, x: 0 } : { opacity: 0, x: -20 }}
+    transition={{ duration: 0.2, ease: 'easeOut' }}
     aria-hidden={!active}
     inert={!active ? true : undefined}
   >
     {children}
-  </div>
+  </motion.div>
 );
 
 export default function App() {
