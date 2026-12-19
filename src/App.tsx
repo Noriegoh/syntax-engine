@@ -14,7 +14,7 @@ import {
   Save,
   SaveAll
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+
 
 import Prism from 'prismjs';
 if (typeof window !== 'undefined') {
@@ -72,6 +72,22 @@ for (let i = 0; i < STYLE_ID_TO_NAME.length; i++) {
 function fileLabel(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
+
+/**
+ * Keeps a tab's content mounted while it is inactive: hiding with
+ * `visibility` (not `display: none`) preserves layout, so the editor keeps its
+ * scroll position, selection and undo history across tab switches.
+ */
+const KeepAlive: React.FC<{ active: boolean; children: React.ReactNode }> = ({ active, children }) => (
+  <div
+    className="absolute inset-0 flex overflow-hidden"
+    style={{ visibility: active ? 'visible' : 'hidden' }}
+    aria-hidden={!active}
+    inert={!active ? true : undefined}
+  >
+    {children}
+  </div>
+);
 
 export default function App() {
   const [grammarCode, setGrammarCode] = useState(DEFAULT_CODE);
@@ -944,15 +960,7 @@ export default function App() {
       </header>
 
       <main className="relative z-10 flex-1 flex overflow-hidden">
-        <AnimatePresence mode="wait">
-          {activeTab === 'designer' ? (
-            <motion.div 
-              key="designer"
-              initial={{ opacity: 0, x: -20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -20 }}
-              className="flex-1 flex overflow-hidden"
-            >
+        <KeepAlive active={activeTab === 'designer'}>
               {/* Pillar 1: Code Editor */}
               {!designerEditorCollapsed ? (
                 <aside 
@@ -1031,8 +1039,8 @@ export default function App() {
                     </div>
                   </div>
                   <div className="flex-1 overflow-hidden flex flex-col bg-[#1a1a1a]/55 relative">
-                    {designerEditorTab === 'console' ? (
-                      <div className="p-4 flex flex-col gap-4 h-full overflow-auto custom-scrollbar bg-[#1e1e24] text-slate-200">
+                    <KeepAlive active={designerEditorTab === 'console'}>
+                      <div className="p-4 flex flex-col gap-4 h-full w-full overflow-auto custom-scrollbar bg-[#1e1e24] text-slate-200">
                         <div className="flex items-center justify-between border-b border-white/5 pb-3">
                           <div className="flex items-center gap-2">
                             <Terminal className="w-4 h-4 text-indigo-400" />
@@ -1134,7 +1142,8 @@ export default function App() {
                           </div>
                         )}
                       </div>
-                    ) : (
+                    </KeepAlive>
+                    <KeepAlive active={designerEditorTab !== 'console'}>
                       <div className="flex-1 flex min-h-0 divide-x divide-white/5 relative items-stretch">
                         <div className="flex-1 overflow-auto custom-scrollbar relative grammar-editor-container">
                           <GrammarCodeMirror
@@ -1148,7 +1157,7 @@ export default function App() {
                           />
                         </div>
                       </div>
-                    )}
+                    </KeepAlive>
                   </div>
 
                   {designerEditorTab === 'grammar' && codeError && (
@@ -1209,8 +1218,8 @@ export default function App() {
                 goBackHistory={goBackHistory}
                 onHighlightInCode={handleHighlightInCode}
               />
-            </motion.div>
-          ) : activeTab === 'playground' ? (
+        </KeepAlive>
+        <KeepAlive active={activeTab === 'playground'}>
             <PlaygroundTab
               testInput={testInput}
               setTestInput={setTestInput}
@@ -1247,22 +1256,14 @@ export default function App() {
               doCopy={doCopy}
               profileRoot={profileRoot}
             />
-          ) : (
-            <motion.div
-              key="assistant"
-              initial={{ opacity: 0, x: -20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -20 }}
-              className="flex-1 flex overflow-hidden"
-            >
+        </KeepAlive>
+        <KeepAlive active={activeTab === 'assistant'}>
               <AssistantPanel
                 grammarCode={grammarCode}
                 testInput={testInput}
                 rootElement={rootElement}
               />
-            </motion.div>
-          )}
-        </AnimatePresence>
+        </KeepAlive>
       </main>
 
       {/* Footer has been removed and vital stats moved to header */}

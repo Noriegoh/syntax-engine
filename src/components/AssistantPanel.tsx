@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown } from "lucide-react";
+import { Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown, ChevronRight, Save } from "lucide-react";
 import { cn } from "../lib/utils";
 import { SyntaxElement } from "../lib/syntax-element";
 import { createAssistantTools } from "../lib/assistantTools";
 import { AssistantConfig, AssistantMessage, runAssistantTurn } from "../lib/assistant";
+import { DEFAULT_ASSISTANT_CONFIG, loadAssistantConfig, saveAssistantConfig } from "../lib/assistantSettings";
 
 interface AssistantPanelProps {
   grammarCode: string;
@@ -11,12 +12,12 @@ interface AssistantPanelProps {
   rootElement: SyntaxElement | null;
 }
 
-/** One rendered chat entry (tool calls are flattened for display). */
+/** One rendered chat entry; tool calls are flattened for display. */
 type DisplayItem =
-  | { kind: 'user'; text: string }
-  | { kind: 'assistant'; text: string }
-  | { kind: 'tool'; name: string; args: string; result: string; ok: boolean }
-  | { kind: 'error'; text: string };
+  | { id: number; kind: 'user'; text: string }
+  | { id: number; kind: 'assistant'; text: string; streaming?: boolean }
+  | { id: number; kind: 'tool'; name: string; args: string; result: string; ok: boolean }
+  | { id: number; kind: 'error'; text: string };
 
 const SYSTEM_PROMPT = `You are the grammar-authoring assistant inside the SyntaxEngine workbench.
 You help the user design parsers with the fluent DSL of src/lib/syntax-element.ts.
@@ -25,14 +26,34 @@ get_grammar_diagnostics reports static problems, parse_test_input and get_error_
 grammar on the input, and read_skill returns the API guide (call it before explaining or using an API
 you are not sure about). Cite concrete diagnostics and offsets. Keep answers short and actionable.`;
 
-const DEFAULT_CONFIG: AssistantConfig = {
-  baseUrl: 'http://localhost:11434/v1',
-  apiKey: '',
-  model: '',
+/** A tool call card: the header is always visible, the result collapses. */
+const ToolCallCard: React.FC<{ name: string; args: string; result: string; ok: boolean }> = ({ name, args, result, ok }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="ml-8 max-w-[85%] rounded-xl border border-white/10 bg-white/[0.03] overflow-hidden">
+      <button
+        onClick={() => setOpen(v => !v)}
+        className="w-full flex items-center gap-2 px-3 py-1.5 bg-white/[0.02] hover:bg-white/[0.05] transition-colors text-left"
+      >
+        {open ? <ChevronDown className="w-3 h-3 text-slate-500 shrink-0" /> : <ChevronRight className="w-3 h-3 text-slate-500 shrink-0" />}
+        <Wrench className="w-3 h-3 text-indigo-400 shrink-0" />
+        <span className="text-[10px] font-mono font-bold text-slate-300">{name}</span>
+        <span className="text-[10px] font-mono text-slate-500 truncate">{args !== '{}' ? args : ''}</span>
+        {ok
+          ? <CheckCircle2 className="w-3 h-3 text-emerald-400 ml-auto shrink-0" />
+          : <AlertCircle className="w-3 h-3 text-rose-400 ml-auto shrink-0" />}
+      </button>
+      {open && (
+        <pre className="px-3 py-2 text-[10px] leading-relaxed text-slate-400 max-h-60 overflow-y-auto custom-scrollbar whitespace-pre-wrap font-mono border-t border-white/5">{result}</pre>
+      )}
+    </div>
+  );
 };
 
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, testInput, rootElement }) => {
-  const [config, setConfig] = useState<AssistantConfig>(DEFAULT_CONFIG);
+  const [config, setConfig] = useState<AssistantConfig>(DEFAULT_ASSISTANT_CONFIG);
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
   const [showSettings, setShowSettings] = useState(true);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -40,12 +61,29 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
   const historyRef = useRef<AssistantMessage[]>([{ role: 'system', content: SYSTEM_PROMPT }]);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const nextId = useRef(1);
 
   const tools = useMemo(() => createAssistantTools({
     getRoot: () => rootElement,
     getGrammarCode: () => grammarCode,
     getTestInput: () => testInput,
   }), [rootElement, grammarCode, testInput]);
+
+  // Restore the saved settings once, then persist every change (debounced).
+  useEffect(() => {
+    loadAssistantConfig().then(saved => {
+      setConfig(saved);
+      setConfigLoaded(true);
+      if (!saved.model) setShowSettings(true);
+    });
+  }, []);
+  useEffect(() => {
+    if (!configLoaded) return;
+    const handler = setTimeout(() => {
+      saveAssistantConfig(config).then(() => setSavedAt(Date.now()));
+    }, 400);
+    return () => clearTimeout(handler);
+  }, [config, configLoaded]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
@@ -56,28 +94,52 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
     if (!text || busy) return;
     setInput('');
     setBusy(true);
-    setDisplay(prev => [...prev, { kind: 'user', text }]);
+    const userId = nextId.current++;
+    setDisplay(prev => [...prev, { id: userId, kind: 'user', text }]);
+
     const history = [...historyRef.current, { role: 'user' as const, content: text }];
     historyRef.current = history;
     const controller = new AbortController();
     abortRef.current = controller;
+
+    // The streaming assistant bubble: one item whose text grows in place.
+    const streamId = nextId.current++;
+    let streamStarted = false;
+
     try {
-      const result = await runAssistantTurn(config, history, tools, controller.signal);
+      const result = await runAssistantTurn(config, history, tools, controller.signal, {
+        onText: (textSoFar) => {
+          streamStarted = true;
+          setDisplay(prev => {
+            const idx = prev.findIndex(item => item.id === streamId);
+            const item: DisplayItem = { id: streamId, kind: 'assistant', text: textSoFar, streaming: true };
+            if (idx === -1) return [...prev, item];
+            const next = prev.slice();
+            next[idx] = item;
+            return next;
+          });
+        },
+        onToolResult: (exec) => {
+          const toolId = nextId.current++;
+          setDisplay(prev => [...prev, { id: toolId, kind: 'tool', name: exec.name, args: JSON.stringify(exec.args), result: exec.result, ok: exec.ok }]);
+        },
+      });
       historyRef.current = [...history, ...result.messages];
-      let toolIndex = 0;
-      const items: DisplayItem[] = [];
-      for (const m of result.messages) {
-        if (m.role === 'assistant' && m.content) {
-          items.push({ kind: 'assistant', text: m.content });
-        } else if (m.role === 'tool') {
-          const exec = result.toolExecutions[toolIndex++];
-          if (exec) items.push({ kind: 'tool', name: exec.name, args: JSON.stringify(exec.args), result: exec.result, ok: exec.ok });
-        }
-      }
-      setDisplay(prev => [...prev, ...items]);
+      // Settle the streaming bubble.
+      setDisplay(prev => {
+        const idx = prev.findIndex(item => item.id === streamId);
+        if (idx === -1) return prev;
+        const item = prev[idx] as Extract<DisplayItem, { kind: 'assistant' }>;
+        const next = prev.slice();
+        next[idx] = { ...item, streaming: false };
+        return next;
+      });
+      // A tool-only round may have streamed no text: nothing to settle.
+      void streamStarted;
     } catch (e: any) {
       const aborted = controller.signal.aborted;
-      setDisplay(prev => [...prev, { kind: 'error', text: aborted ? 'Stopped.' : String(e?.message ?? e) }]);
+      const errorId = nextId.current++;
+      setDisplay(prev => [...prev, { id: errorId, kind: 'error', text: aborted ? 'Stopped.' : String(e?.message ?? e) }]);
       // Drop the user turn that never got an answer, so the next send is clean.
       historyRef.current = historyRef.current.slice(0, -1);
     } finally {
@@ -110,13 +172,20 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
     <div className="flex-1 flex flex-col overflow-hidden">
       {/* Settings */}
       <div className="border-b border-white/5 bg-black/10 px-6 py-3 shrink-0">
-        <button
-          onClick={() => setShowSettings(v => !v)}
-          className="flex items-center gap-2 text-[10px] font-extrabold uppercase tracking-widest text-slate-400 hover:text-white transition-colors font-mono"
-        >
-          <Settings className="w-3.5 h-3.5" /> Assistant settings
-          <ChevronDown className={cn("w-3.5 h-3.5 transition-transform", showSettings && "rotate-180")} />
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => setShowSettings(v => !v)}
+            className="flex items-center gap-2 text-[10px] font-extrabold uppercase tracking-widest text-slate-400 hover:text-white transition-colors font-mono"
+          >
+            <Settings className="w-3.5 h-3.5" /> Assistant settings
+            <ChevronDown className={cn("w-3.5 h-3.5 transition-transform", showSettings && "rotate-180")} />
+          </button>
+          {savedAt !== null && (
+            <span className="flex items-center gap-1 text-[9px] font-mono uppercase tracking-widest text-emerald-400/80">
+              <Save className="w-3 h-3" /> saved
+            </span>
+          )}
+        </div>
         {showSettings && (
           <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 max-w-4xl">
             {configField('Endpoint (OpenAI-compatible)', config.baseUrl, v => setConfig(c => ({ ...c, baseUrl: v })), 'http://localhost:11434/v1')}
@@ -124,7 +193,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
             {configField('Model', config.model, v => setConfig(c => ({ ...c, model: v })), 'e.g. qwen2.5-coder')}
             <p className="md:col-span-3 text-[10px] text-slate-500 leading-relaxed">
               Any OpenAI-compatible <code className="text-indigo-300">/chat/completions</code> endpoint works (Ollama, LM Studio, vLLM, OpenAI...).
-              The endpoint must allow browser requests (CORS). Settings are kept for this session only.
+              The endpoint must allow browser requests (CORS). Settings are saved in the app data folder (desktop) or localStorage (browser);
+              the API key is stored in plain text.
             </p>
           </div>
         )}
@@ -146,10 +216,10 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
               </div>
             </div>
           )}
-          {display.map((item, i) => {
+          {display.map((item) => {
             if (item.kind === 'user') {
               return (
-                <div key={i} className="flex justify-end">
+                <div key={item.id} className="flex justify-end">
                   <div className="flex items-start gap-2 max-w-[85%]">
                     <div className="bg-indigo-500/15 border border-indigo-500/25 text-slate-100 text-xs leading-relaxed rounded-2xl rounded-tr-sm px-4 py-2.5 whitespace-pre-wrap">{item.text}</div>
                     <div className="w-6 h-6 rounded-full bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center shrink-0 mt-0.5"><User className="w-3.5 h-3.5 text-indigo-300" /></div>
@@ -159,34 +229,25 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
             }
             if (item.kind === 'assistant') {
               return (
-                <div key={i} className="flex items-start gap-2">
+                <div key={item.id} className="flex items-start gap-2">
                   <div className="w-6 h-6 rounded-full bg-white/5 border border-white/10 flex items-center justify-center shrink-0 mt-0.5"><Bot className="w-3.5 h-3.5 text-emerald-400" /></div>
-                  <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap max-w-[85%]">{item.text}</div>
+                  <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap max-w-[85%]">
+                    {item.text}
+                    {item.streaming && <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-emerald-400/80 animate-pulse" />}
+                  </div>
                 </div>
               );
             }
             if (item.kind === 'tool') {
-              return (
-                <div key={i} className="ml-8 max-w-[85%] rounded-xl border border-white/10 bg-white/[0.03] overflow-hidden">
-                  <div className="flex items-center gap-2 px-3 py-1.5 border-b border-white/5 bg-white/[0.02]">
-                    <Wrench className="w-3 h-3 text-indigo-400" />
-                    <span className="text-[10px] font-mono font-bold text-slate-300">{item.name}</span>
-                    <span className="text-[10px] font-mono text-slate-500 truncate">{item.args !== '{}' ? item.args : ''}</span>
-                    {item.ok
-                      ? <CheckCircle2 className="w-3 h-3 text-emerald-400 ml-auto shrink-0" />
-                      : <AlertCircle className="w-3 h-3 text-rose-400 ml-auto shrink-0" />}
-                  </div>
-                  <pre className="px-3 py-2 text-[10px] leading-relaxed text-slate-400 max-h-48 overflow-y-auto custom-scrollbar whitespace-pre-wrap font-mono">{item.result}</pre>
-                </div>
-              );
+              return <ToolCallCard key={item.id} name={item.name} args={item.args} result={item.result} ok={item.ok} />;
             }
             return (
-              <div key={i} className="ml-8 flex items-start gap-2 text-xs text-rose-300 bg-rose-500/5 border border-rose-500/20 rounded-xl px-3 py-2 whitespace-pre-wrap">
+              <div key={item.id} className="ml-8 flex items-start gap-2 text-xs text-rose-300 bg-rose-500/5 border border-rose-500/20 rounded-xl px-3 py-2 whitespace-pre-wrap">
                 <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" /> {item.text}
               </div>
             );
           })}
-          {busy && (
+          {busy && display[display.length - 1]?.kind !== 'assistant' && (
             <div className="flex items-center gap-2 text-xs text-slate-500 ml-8">
               <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />
               Thinking...
