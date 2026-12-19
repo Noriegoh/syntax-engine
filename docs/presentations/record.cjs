@@ -2,13 +2,12 @@
 // real timestamp (CDP screencast), so the output has no padding and the
 // soundtrack can be aligned to the timeline.
 //
-//   node docs/presentations/record.js [--out <dir>]
+//   node docs/presentations/record.cjs [--out <dir>] [--html <file>] [--timeline <file>]
 //
 // Writes <out>/frames/*.jpg + <out>/manifest.txt; encode with ffmpeg afterwards
 // (see README.md).
 const fs = require('fs');
 const path = require('path');
-const TIMELINE = require('./timeline.cjs');
 
 let chromium;
 try {
@@ -18,9 +17,15 @@ try {
   process.exit(1);
 }
 
+const argOf = name => {
+  const i = process.argv.indexOf(name);
+  return i > -1 ? process.argv[i + 1] : undefined;
+};
 const EDGE = process.env.EDGE_PATH || 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const outArg = process.argv.indexOf('--out');
-const outDir = outArg > -1 ? process.argv[outArg + 1] : path.join(__dirname, 'capture');
+const outDir = argOf('--out') || path.join(__dirname, 'capture');
+const htmlFile = argOf('--html') || 'advert.html';
+const timelineFile = argOf('--timeline') || 'timeline.cjs';
+const TIMELINE = require('./' + path.basename(timelineFile));
 const W = 1280;
 const H = 720;
 const tl = TIMELINE.build();
@@ -36,7 +41,7 @@ const tl = TIMELINE.build();
 
   const browser = await chromium.launch({ executablePath: EDGE, headless: true });
   const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
-  const fileUrl = 'file:///' + path.join(__dirname, 'advert.html').replace(/\\/g, '/');
+  const fileUrl = 'file:///' + path.join(__dirname, htmlFile).replace(/\\/g, '/');
   await page.goto(fileUrl);
   await page.waitForFunction(() => window.__advertReady === true);
 
