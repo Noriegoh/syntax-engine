@@ -16,28 +16,22 @@ This project is still in its development phase.
 
 Conventional compilers separate lexing (tokenizing) and grammatical parsing into two passes. SyntaxEngine parses the **raw character stream directly**: every rule is a character-level literal, a regular expression, or a fluent chain of rules, so there is no hidden lexer and no second grammar to keep in sync.
 
-Trivia (whitespace, comments) is not stripped before parsing - it is explicit grammar (`DefaultLeadingTrivia` / `DefaultTrailingTrivia`), which keeps every offset in the tree aligned with the source text. It also removes the classic lexer/parser mismatch bugs (context-sensitive tokens, keyword-vs-identifier, indentation), and makes it natural to model languages whose tokens depend on context.
-
 ### Red-green trees (inspired by Roslyn)
 
 The syntax tree is the two-layer design Roslyn popularized:
 
 - **Green nodes** are immutable, structure-only nodes (`GreenNode`): type, value, width, children. They are **hash-consed** in a process-wide cache, so structurally identical subtrees share one instance, and an edit never mutates a green node - it produces a new one for the changed path only.
-- **Red nodes** (`RedNode`) are lightweight facades over a green node plus a parent pointer and an absolute offset. They are created lazily, only for the parts of the tree you actually walk, and resolve children on demand. Grammar labels become typed fields (`node.fields['key']`, `As("key")`).
+- **Red nodes** (`RedNode`) are lightweight facades over a green node plus a parent pointer and an absolute offset. They are created lazily, only for the parts of the tree you actually walk, and resolve children on demand. Grammar labels become typed fields (`As("key")`).
 
 The architectural payoff is incremental work: positions live only on red nodes, so after an edit no offsets need shifting in the green tree; untouched subtrees are reused by identity (pointer equality); and comparing two trees is comparing green references. This is the same reason Roslyn's IDE can reparse a keystroke in a million-line document.
 
-### DFA-compiled terminals
+### DFA-compiled regex terminals
 
-Each regex terminal is compiled **at code generation time** into an NFA and then a **minimized DFA**, emitted as a state-machine `switch` (one method per distinct pattern, shared across rules by a `DfaRegistry`). At runtime there is no regex engine on the hot path - just table-driven character comparisons, with longest-match semantics and first-accept handling for lazy quantifiers; very large transitions are emitted guarded by the complement of their ranges.
+Each regex rule is compiled **at code generation time** into an NFA and then a **minimized DFA (Deterministic Finite Automaton)**, emitted as a state-machine `switch` (one method per distinct pattern, shared across rules). At runtime there is no regex engine on the hot path - just table-driven character comparisons, with longest-match semantics and first-accept handling for lazy quantifiers; very large transitions are emitted guarded by the complement of their ranges.
 
 ### The DFA cache
 
-Backtracking and speculative parsing retry the same terminal at the same offset over and over. During a parse, every terminal match result is therefore cached in `ParserContext.DfaCache`, keyed by `(offset, dfa id)` (a single packed `long`), so a retry is a dictionary hit instead of re-running the state machine. It is per parse (never stale across edits) and toggleable with `ParserOptions.EnableDfaCache`.
-
-### The green-node cache
-
-Separately from the DFA cache, green nodes are **hash-consed** in a process-wide cache keyed by `(type, structure, width, value)`: structurally identical subtrees share one instance. This is what gives incremental parsing identity-based reuse - an unchanged subtree is the *same object* after an edit, so the new tree reuses it by pointer equality, and the cache survives reparses.
+Backtracking and speculative parsing retry the same regex terminal at the same offset over and over. To avoid this, during a parse, every match result is therefore cached in `ParserContext.DfaCache`, keyed by `(offset, dfa id)` (a single packed `long`), so a retry is a dictionary hit instead of re-running the state machine. It is per parse (never stale across edits) and toggleable with `ParserOptions.EnableDfaCache`.
 
 ### Keyword trie and first-set dispatch
 
@@ -45,9 +39,15 @@ Before trying the alternatives of a choice or loop, the parser consults a **keyw
 
 Dispatch is deliberately side-effect free and only active when recovery is armed in a way that cannot change the furthest-failure bookkeeping - a skipped alternative must never change which error is reported.
 
+### The green-node cache
+
+Separately from the DFA cache, green nodes are **hash-consed** in a process-wide cache keyed by `(type, structure, width, value)`: structurally identical subtrees share one instance. This is what gives incremental parsing identity-based reuse - an unchanged subtree is the *same object* after an edit, so the new tree reuses it by pointer equality, and the cache survives reparses.
+
+
+
 ### Built-in error recovery
 
-When a rule fails after the parser has committed, it does not unwind to a crash. Instead it:
+When a rule fails during the parse, it does not unwind to a crash. Instead it:
 
 1. derives **synchronization candidates** from the static next siblings of the failed rule, enclosing loop rules and the active rule stack;
 2. scans forward for the first offset where one of those candidate rules parses successfully;
