@@ -695,6 +695,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   const MAX_BRANCHES = 256;
   const MAX_STEPS = 100_000;
   const MAX_RECOVERY_BRANCHES = 8;
+  const MAX_RECOVERED_ERRORS = 16;
   const EMPTY_VISITED: Set<string> = new Set();
 
   const expectedNames = (row: Map<number, LrAction>): string =>
@@ -838,8 +839,9 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     }
 
     // ---- Panic-mode recovery ----
-    // Resume the furthest branches by skipping text until the state expects a
-    // terminal that matches there.
+    // Like PEG recovery, search down the state stack: any state on it is a
+    // possible resync point, so a dead end inside a nested block can unwind to
+    // the enclosing construct instead of giving up.
     const furthestHere = Math.max(...branches.map(b => skipTrivia(b.offset)), furthest);
     const survivors = branches
       .filter(b => skipTrivia(b.offset) === furthestHere)
@@ -847,41 +849,57 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       .slice(0, MAX_RECOVERY_BRANCHES);
 
     let recovered: Branch[] = [];
-    for (let d = furthestHere; d <= text.length && recovered.length === 0; d++) {
-      const lexOffset = skipTrivia(d);
-      for (const branch of survivors) {
-        const row = table.actions.get(branch.states[branch.states.length - 1]);
+    for (const branch of survivors) {
+      // Best resync: the smallest skip distance; deeper states win ties.
+      let best: { depth: number; resumeOffset: number; term: Terminal; end: number } | null = null;
+      for (let depth = branch.states.length - 1; depth >= 0; depth--) {
+        const row = table.actions.get(branch.states[depth]);
         if (!row) continue;
-        const best = bestTerminal(row, lexOffset);
-        if (!best) continue;
-        const skippedWidth = lexOffset - furthestHere;
-        const recoveredBranch: Branch = {
-          ...cloneBranch(branch),
-          offset: lexOffset,
-          pending: skippedWidth > 0
-            ? { type: 'error_node', children: [], value: text.slice(furthestHere, lexOffset), width: skippedWidth }
-            : branch.pending,
-          errors: [...branch.errors, {
-            offset: furthestHere,
-            recoveredOffset: lexOffset,
-            message: `Syntax error: unexpected ${JSON.stringify(text.slice(lexOffset, lexOffset + 12))} (expected ${expectedNames(row)})`,
-          }],
-        };
-        const recoveredMerged = new Map<string, number>();
-        const actionList = table.actionLists.get(recoveredBranch.states[recoveredBranch.states.length - 1])?.get(best.term.id) ?? [];
-        for (const action of actionList) {
-          const b = recovered.length === 0 ? recoveredBranch : cloneBranch(recoveredBranch);
-          const acc = { value: false };
-          if (!applyAction(b, action, best.term, best.end, lexOffset, acc)) continue;
-          if (acc.value) return finish(b);
-          const key = b.states.join(',');
-          if (!recoveredMerged.has(key)) {
-            recoveredMerged.set(key, recovered.length);
-            recovered.push(b);
-          }
+        for (let d = furthestHere; d <= text.length; d++) {
+          const lexOffset = skipTrivia(d);
+          const term = bestTerminal(row, lexOffset);
+          if (!term) continue;
+          if (!best || lexOffset < best.resumeOffset) best = { depth, resumeOffset: lexOffset, term: term.term, end: term.end };
+          break; // this state's earliest resync
         }
-        if (recovered.length > 0) break;
+        if (best && best.resumeOffset === furthestHere) break;
       }
+      if (!best) continue;
+
+      const skippedWidth = best.resumeOffset - furthestHere;
+      // Repeated zero-width recoveries can loop forever; cap them per branch.
+      if (branch.errors.length >= MAX_RECOVERED_ERRORS) continue;
+      const row = table.actions.get(branch.states[best.depth])!;
+      const recoveredBranch: Branch = {
+        ...cloneBranch(branch),
+        states: branch.states.slice(0, best.depth + 1),
+        // states has one more entry than nodes (the bottom state), so keep the
+        // node stack in sync with the truncated states.
+        nodes: branch.nodes.slice(0, best.depth),
+        offset: best.resumeOffset,
+        pending: skippedWidth > 0
+          ? { type: 'error_node', children: [], value: text.slice(furthestHere, best.resumeOffset), width: skippedWidth }
+          : branch.pending,
+        errors: [...branch.errors, {
+          offset: furthestHere,
+          recoveredOffset: best.resumeOffset,
+          message: `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
+        }],
+      };
+      const recoveredMerged = new Map<string, number>();
+      const actionList = table.actionLists.get(recoveredBranch.states[recoveredBranch.states.length - 1])?.get(best.term.id) ?? [];
+      for (const action of actionList) {
+        const b = recovered.length === 0 ? recoveredBranch : cloneBranch(recoveredBranch);
+        const acc = { value: false };
+        if (!applyAction(b, action, best.term, best.end, best.resumeOffset, acc)) continue;
+        if (acc.value) return finish(b);
+        const key = b.states.join(',');
+        if (!recoveredMerged.has(key)) {
+          recoveredMerged.set(key, recovered.length);
+          recovered.push(b);
+        }
+      }
+      if (recovered.length > 0) break;
     }
 
     if (recovered.length === 0) {

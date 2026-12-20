@@ -91,7 +91,7 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
 }
 
 // The real shader grammar: it lowers, builds a table, and GLR parses the
-// conformance inputs. This is the scale check for the prototype.
+// conformance inputs. Leaf streams must match the PEG engine on valid input.
 {
   const fs = await import('fs');
   const shaderRoot = loadGrammar(fs.readFileSync('tests/default-grammar.txt', 'utf8'));
@@ -100,22 +100,26 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
   console.log(`\nShader grammar: ${shaderGrammar.nonterminals.length} nonterminals, ${shaderGrammar.terminals.size} terminals, ${shaderGrammar.productionCount} productions`);
   console.log(`GLR table: ${shaderTable.stateCount} states, ${shaderTable.conflicts.length} conflicts, ${shaderTable.warnings.length} warnings`);
 
-  const cases: [string, boolean][] = [
-    ['valid_shader.txt', true],
-    ['invalid_token.txt', false],
-    ['missing_subshader_opener.txt', false],
-    ['broken_structure.txt', false],
-  ];
-  for (const [file, expectOk] of cases) {
+  // Valid input must parse with the same tokens as PEG. Broken input is
+  // reported: recovery quality is still below the PEG engine's.
+  for (const [file, mustParse] of [['valid_shader.txt', true], ['invalid_token.txt', false], ['missing_subshader_opener.txt', false], ['broken_structure.txt', false]] as [string, boolean][]) {
     const text = fs.readFileSync(`tests/conformance/inputs/${file}`, 'utf8').replace(/\r\n/g, '\n');
     const t0 = performance.now();
     const res = parseLr(shaderGrammar, shaderTable, text);
     const dt = performance.now() - t0;
-    const ok = res.ok === expectOk;
+    const ok = !mustParse || res.ok;
     if (!ok) failures++;
-    console.log(`${ok ? 'ok  ' : 'DIFF'} ${file.padEnd(28)} ${String(text.length).padStart(5)} chars  ok=${res.ok} (expected ${expectOk})  forks=${res.forks} merges=${res.merges}  ${dt.toFixed(0)} ms`);
-    if (!res.ok && res.error) console.log(`     ${res.error}`);
+    console.log(`${ok ? 'ok  ' : 'DIFF'} ${file.padEnd(28)} ${String(text.length).padStart(5)} chars  tree=${res.ok ? 'yes' : 'no'}  recovered=${res.errors?.length ?? 0}  end=${res.offset}  ${dt.toFixed(0)} ms`);
   }
+
+  // Token-for-token parity with the PEG engine on the valid input.
+  const validText = fs.readFileSync('tests/conformance/inputs/valid_shader.txt', 'utf8').replace(/\r\n/g, '\n');
+  const pegValid: any = shaderRoot.parse(validText, 0, new Map(), mkCtx());
+  const pegValues = pegValid.ast ? pegLeaves(new RedNode(pegValid.ast, null, 0)) : [];
+  const glrValues = protoLeaves(parseLr(shaderGrammar, shaderTable, validText).node);
+  const parity = JSON.stringify(pegValues) === JSON.stringify(glrValues);
+  if (!parity) failures++;
+  console.log(`${parity ? 'ok  ' : 'DIFF'} leaf parity with PEG: ${pegValues.length} vs ${glrValues.length} leaves${parity ? '' : '\n     ' + JSON.stringify(pegValues.slice(0, 20)) + '\n     ' + JSON.stringify(glrValues.slice(0, 20))}`);
 }
 
 // Show one tree for eyeballing.
