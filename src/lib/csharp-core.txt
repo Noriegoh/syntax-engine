@@ -588,7 +588,9 @@ namespace SyntaxEngine.Core
 
             if (shouldRecover && candidateRuleIds.Count > 0)
             {
-                var recoveryMemo = new SpatialCSTIndex();
+                // Shared across attempts: each one used to rebuild what earlier
+                // scans had already explored.
+                var recoveryMemo = ctx != null ? (ctx.RecoveryMemo ??= new SpatialCSTIndex()) : new SpatialCSTIndex();
                 var candidateCtx = new ParserContext { Options = ctx?.Options ?? ParserOptions.Default, CancellationToken = ctx?.CancellationToken ?? System.Threading.CancellationToken.None };
                 if (ctx != null && ctx.ActiveRuleStack != null)
                 {
@@ -1417,6 +1419,12 @@ namespace SyntaxEngine.Core
         /// <summary>Points at the shared defaults unless the owning
         /// IncrementalParser (or a direct caller) assigns its own.</summary>
         public ParserOptions Options { get; set; } = ParserOptions.Default;
+        /// <summary>
+        /// Speculative results shared by every recovery attempt of one parse
+        /// (null until the first attempt). A result depends only on rule,
+        /// offset and text, so attempts reuse each other's exploration.
+        /// </summary>
+        public SpatialCSTIndex RecoveryMemo { get; set; }
         // __PROFILER_START__
         /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
         public bool Profile { get; set; }
