@@ -57,7 +57,7 @@ const root = loadGrammar(json.grammar);
 const grammar = new LrGrammar(root);
 const table = buildLrTable(grammar);
 console.log(`JSON grammar: ${grammar.nonterminals.length} nonterminals, ${grammar.terminals.size} terminals, ${grammar.productionCount} productions`);
-console.log(`LR(1): ${table.stateCount} states, ${table.conflicts.length} conflicts`);
+console.log(`LALR(1): ${table.stateCount} states, ${table.conflicts.length} conflicts`);
 const kinds = new Map<string, number>();
 for (const c of table.conflicts) {
   const k = `${c.existing} vs ${c.incoming} -> ${c.resolved}`;
@@ -125,3 +125,4 @@ console.log(dumpProtoTree(sample.node));
 
 console.log(failures === 0 ? '\nall LR checks passed' : `\n${failures} LR check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
+

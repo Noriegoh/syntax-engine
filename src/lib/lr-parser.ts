@@ -382,6 +382,12 @@ const symbolKey = (s: SymbolRef) => (s.kind === 'nt' ? `n${s.nt.id}` : `t${s.ter
 const actionLabel = (a: LrAction) =>
   a.type === 'shift' ? `shift(${a.state})` : a.type === 'reduce' ? `reduce(p${a.prod.id})` : 'accept';
 
+/**
+ * Builds LALR(1) tables: the LR(0) automaton plus lookaheads computed by
+ * spontaneous generation and propagation (Dragon book 4.7.4). LALR has far
+ * fewer states than canonical LR(1) on large grammars; any extra conflicts
+ * that merging introduces are just branches for the GLR driver.
+ */
 export function buildLrTable(grammar: LrGrammar): LrTable {
   // FIRST and nullable sets over nonterminals.
   const first = new Map<number, Set<number>>();
@@ -414,8 +420,8 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
   }
 
   // A loop or list production whose body can match empty cannot reduce forever
-  // under GLR (the driver's no-progress guard drops the cycle), but it is worth
-  // reporting: it usually means the grammar has a pointless empty iteration.
+  // under GLR (the driver's configuration guard drops the cycle), but it is
+  // worth reporting: it usually means the grammar has a pointless empty iteration.
   const warnings: string[] = [];
   for (const nt of grammar.nonterminals) {
     for (const prod of nt.productions) {
@@ -428,76 +434,148 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
     }
   }
 
-  const firstOfSequence = (seq: SymbolRef[], lookahead: Terminal): Set<number> => {
-    const out = new Set<number>();
-    for (const s of seq) {
-      if (s.kind === 'term') { out.add(s.term.id); return out; }
-      for (const t of first.get(s.nt.id)!) out.add(t);
-      if (!nullable.get(s.nt.id)) return out;
-    }
-    out.add(lookahead.id);
-    return out;
-  };
-
   const startPrime: Nonterminal = { id: -1, name: "$accept", transparent: false, productions: [] };
   const startProd: Production = { id: -1, lhs: startPrime, rhs: [{ kind: 'nt', nt: grammar.start }] };
 
-  const closure = (items: LrItem[]): LrItem[] => {
-    const seen = new Map<string, LrItem>();
-    for (const item of items) seen.set(itemKey(item), item);
+  /** FIRST of a symbol sequence, and whether it can be empty. */
+  const firstOf = (seq: SymbolRef[]): { set: Set<number>; nullable: boolean } => {
+    const set = new Set<number>();
+    for (const s of seq) {
+      if (s.kind === 'term') { set.add(s.term.id); return { set, nullable: false }; }
+      for (const t of first.get(s.nt.id)!) set.add(t);
+      if (!nullable.get(s.nt.id)) return { set, nullable: false };
+    }
+    return { set, nullable: true };
+  };
+
+  // ---- LR(0) automaton: states are kernel item sets ----
+  type KernelItem = { prod: Production; dot: number };
+  const kernelKey = (items: KernelItem[]) => items.map(k => `${k.prod.id}:${k.dot}`).sort().join('|');
+  const states: KernelItem[][] = [];
+  const stateIndex = new Map<string, number>();
+  const transitions = new Map<number, Map<string, number>>();
+
+  const addState = (kernel: KernelItem[]): number => {
+    const key = kernelKey(kernel);
+    const existing = stateIndex.get(key);
+    if (existing !== undefined) return existing;
+    const id = states.length;
+    states.push(kernel);
+    stateIndex.set(key, id);
+    return id;
+  };
+
+  const closure0 = (kernel: KernelItem[]): KernelItem[] => {
+    const seen = new Map<string, KernelItem>();
+    for (const k of kernel) seen.set(`${k.prod.id}:${k.dot}`, k);
     const queue = [...seen.values()];
     while (queue.length) {
       const item = queue.pop()!;
       const sym = item.prod.rhs[item.dot];
       if (!sym || sym.kind !== 'nt') continue;
-      const rest = item.prod.rhs.slice(item.dot + 1);
-      const lookaheads = firstOfSequence(rest, item.lookahead);
       for (const prod of sym.nt.productions) {
-        for (const la of lookaheads) {
-          const laTerm = la === 0 ? EOF_TERMINAL : grammar.terminalById(la)!;
-          const next: LrItem = { prod, dot: 0, lookahead: laTerm };
-          const key = itemKey(next);
-          if (!seen.has(key)) { seen.set(key, next); queue.push(next); }
+        const key = `${prod.id}:0`;
+        if (!seen.has(key)) {
+          const next = { prod, dot: 0 };
+          seen.set(key, next);
+          queue.push(next);
         }
       }
     }
     return [...seen.values()];
   };
 
-  const states: LrItem[][] = [];
-  const stateIndex = new Map<string, number>();
-  const stateKey = (items: LrItem[]) => items.map(itemKey).sort().join('|');
-  const addState = (items: LrItem[]): number => {
-    const key = stateKey(items);
-    const existing = stateIndex.get(key);
-    if (existing !== undefined) return existing;
-    const id = states.length;
-    states.push(items);
-    stateIndex.set(key, id);
-    return id;
-  };
-
-  addState(closure([{ prod: startProd, dot: 0, lookahead: EOF_TERMINAL }]));
-
-  const transitions = new Map<number, Map<string, number>>(); // state -> symbolKey -> state
+  addState([{ prod: startProd, dot: 0 }]);
   for (let i = 0; i < states.length; i++) {
-    const items = states[i];
-    const bySymbol = new Map<string, { sym: SymbolRef; items: LrItem[] }>();
-    for (const item of items) {
+    const bySymbol = new Map<string, { items: KernelItem[] }>();
+    for (const item of closure0(states[i])) {
       const sym = item.prod.rhs[item.dot];
       if (!sym) continue;
       const key = symbolKey(sym);
       let entry = bySymbol.get(key);
-      if (!entry) { entry = { sym, items: [] }; bySymbol.set(key, entry); }
-      entry.items.push({ ...item, dot: item.dot + 1 });
+      if (!entry) { entry = { items: [] }; bySymbol.set(key, entry); }
+      entry.items.push({ prod: item.prod, dot: item.dot + 1 });
     }
     const row = new Map<string, number>();
     transitions.set(i, row);
-    for (const [key, entry] of bySymbol) {
-      row.set(key, addState(closure(entry.items)));
+    for (const [key, entry] of bySymbol) row.set(key, addState(entry.items));
+  }
+
+  // ---- LALR lookaheads: spontaneous generation and propagation ----
+  const HASH = -1; // the '#' lookahead used only to discover propagation links
+  const itemKey = (prod: Production, dot: number) => `${prod.id}:${dot}`;
+  const lookaheads: Set<number>[][] = states.map(k => k.map(() => new Set<number>()));
+  const propagation: { toState: number; toKernel: number }[][][] = states.map(k => k.map(() => []));
+
+  interface LookaheadItem { prod: Production; dot: number; las: Set<number> }
+
+  /** Expands one seed item, collecting lookahead sets per closure item. */
+  const expandLookaheads = (seeds: LookaheadItem[]): Map<string, LookaheadItem> => {
+    const sets = new Map<string, LookaheadItem>();
+    const queue: LookaheadItem[] = [];
+    for (const seed of seeds) {
+      const key = itemKey(seed.prod, seed.dot);
+      const entry = sets.get(key);
+      if (entry) { for (const la of seed.las) entry.las.add(la); }
+      else { sets.set(key, seed); queue.push(seed); }
+    }
+    while (queue.length) {
+      const item = queue.pop()!;
+      const sym = item.prod.rhs[item.dot];
+      if (!sym || sym.kind !== 'nt') continue;
+      const rest = firstOf(item.prod.rhs.slice(item.dot + 1));
+      for (const prod of sym.nt.productions) {
+        const key = itemKey(prod, 0);
+        let entry = sets.get(key);
+        if (!entry) { entry = { prod, dot: 0, las: new Set() }; sets.set(key, entry); queue.push(entry); }
+        const before = entry.las.size;
+        for (const t of rest.set) entry.las.add(t);
+        if (rest.nullable) for (const la of item.las) entry.las.add(la);
+        if (entry.las.size !== before && !queue.includes(entry)) queue.push(entry);
+      }
+    }
+    return sets;
+  };
+
+  for (let i = 0; i < states.length; i++) {
+    for (let ki = 0; ki < states[i].length; ki++) {
+      const start = states[i][ki];
+      const sets = expandLookaheads([{ prod: start.prod, dot: start.dot, las: new Set([HASH]) }]);
+      for (const entry of sets.values()) {
+        const sym = entry.prod.rhs[entry.dot];
+        if (!sym) continue;
+        const toState = transitions.get(i)!.get(symbolKey(sym));
+        if (toState === undefined) continue;
+        const toKernel = states[toState].findIndex(k => k.prod === entry.prod && k.dot === entry.dot + 1);
+        if (toKernel < 0) continue;
+        for (const la of entry.las) {
+          if (la === HASH) propagation[i][ki].push({ toState, toKernel });
+          else lookaheads[toState][toKernel].add(la);
+        }
+      }
     }
   }
 
+  // The start item looks ahead at the end of input.
+  lookaheads[0][0].add(0);
+  let propagating = true;
+  while (propagating) {
+    propagating = false;
+    for (let i = 0; i < states.length; i++) {
+      for (let ki = 0; ki < states[i].length; ki++) {
+        const source = lookaheads[i][ki];
+        if (source.size === 0) continue;
+        for (const link of propagation[i][ki]) {
+          const target = lookaheads[link.toState][link.toKernel];
+          for (const la of source) {
+            if (!target.has(la)) { target.add(la); propagating = true; }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- ACTION and GOTO ----
   const actions = new Map<number, Map<number, LrAction>>();
   const actionLists = new Map<number, Map<number, LrAction[]>>();
   const gotos = new Map<number, Map<number, number>>();
@@ -509,57 +587,55 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
     const list = listRow.get(termId) ?? [];
     if (!list.some(a => actionLabel(a) === actionLabel(action))) list.push(action);
     listRow.set(termId, list);
+
+    const row = actions.get(state)!;
+    const existing = row.get(termId);
+    if (!existing) { row.set(termId, action); return; }
+    if (actionLabel(existing) === actionLabel(action)) return;
+
+    // Resolve: accept > shift > the earlier production (PEG alternative order).
+    let resolved: LrAction;
+    if (existing.type === 'accept') resolved = existing;
+    else if (action.type === 'accept') resolved = action;
+    else if (existing.type === 'shift') resolved = existing;
+    else if (action.type === 'shift') resolved = action;
+    else resolved = existing.prod.id <= action.prod.id ? existing : action;
+    row.set(termId, resolved);
+    conflicts.push({
+      state,
+      terminal: termId === 0 ? '$' : (grammar.terminalById(termId)?.name ?? String(termId)),
+      existing: actionLabel(existing),
+      incoming: actionLabel(action),
+      resolved: actionLabel(resolved),
+    });
   };
 
   for (let i = 0; i < states.length; i++) {
-    const row = new Map<number, LrAction>();
-    actions.set(i, row);
-    const trans = transitions.get(i)!;
-    for (const item of states[i]) {
-      const sym = item.prod.rhs[item.dot];
-      let incoming: LrAction | null = null;
-      if (sym) {
-        if (sym.kind === 'term') incoming = { type: 'shift', state: trans.get(symbolKey(sym))! };
-      } else if (item.prod === startProd) {
-        incoming = { type: 'accept' };
-      } else {
-        incoming = { type: 'reduce', prod: item.prod };
-      }
-      if (!incoming) continue;
-      const termId = sym && sym.kind === 'term' ? sym.term.id : item.lookahead.id;
-      recordAction(i, termId, incoming);
-      const existing = row.get(termId);
-      if (!existing) { row.set(termId, incoming); continue; }
-      if (actionLabel(existing) === actionLabel(incoming)) continue;
-
-      // Resolve: accept > shift > the earlier production (PEG alternative order).
-      let resolved: LrAction;
-      if (existing.type === 'accept') resolved = existing;
-      else if (incoming.type === 'accept') resolved = incoming;
-      else if (existing.type === 'shift') resolved = existing;
-      else if (incoming.type === 'shift') resolved = incoming;
-      else resolved = existing.prod.id <= incoming.prod.id ? existing : incoming;
-      row.set(termId, resolved);
-      conflicts.push({
-        state: i,
-        terminal: termId === 0 ? '$' : (grammar.terminalById(termId)?.name ?? String(termId)),
-        existing: actionLabel(existing),
-        incoming: actionLabel(incoming),
-        resolved: actionLabel(resolved),
-      });
-    }
-    // GOTO entries.
+    actions.set(i, new Map());
     const gotoRow = new Map<number, number>();
     gotos.set(i, gotoRow);
-    for (const nt of grammar.nonterminals) {
-      const target = trans.get(`n${nt.id}`);
-      if (target !== undefined) gotoRow.set(nt.id, target);
+
+    // Shifts and GOTOs from the LR(0) transitions.
+    for (const [key, target] of transitions.get(i)!) {
+      const id = parseInt(key.slice(1), 10);
+      if (key.startsWith('t')) recordAction(i, id, { type: 'shift', state: target });
+      else gotoRow.set(id, target);
+    }
+
+    // Reduces from the kernel lookaheads expanded through the closure.
+    const seeds: LookaheadItem[] = states[i].map((k, ki) => ({ prod: k.prod, dot: k.dot, las: new Set(lookaheads[i][ki]) }));
+    for (const entry of expandLookaheads(seeds).values()) {
+      if (entry.dot !== entry.prod.rhs.length) continue;
+      if (entry.prod === startProd) {
+        for (const la of entry.las) recordAction(i, la, { type: 'accept' });
+        continue;
+      }
+      for (const la of entry.las) recordAction(i, la, { type: 'reduce', prod: entry.prod });
     }
   }
 
   return { actions, actionLists, gotos, stateCount: states.length, conflicts, warnings };
 }
-
 // ---------------------------------------------------------------------------
 // Parsing
 // ---------------------------------------------------------------------------
