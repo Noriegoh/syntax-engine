@@ -788,12 +788,23 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         // so node widths add up to the document length.
         const triviaWidth = lexOffset - b.offset;
         const terminal: ProtoNode = { type: term.name, children: [], value: text.slice(lexOffset, end), width: end - lexOffset };
-        b.nodes.push(triviaWidth > 0
+        const entry: ProtoNode[] = triviaWidth > 0
           ? [{ type: 'LeadingTrivia', children: [], value: text.slice(b.offset, lexOffset), width: triviaWidth }, terminal]
-          : [terminal]);
+          : [terminal];
+        b.offset = end;
+        // Trailing trivia belongs to this token (Roslyn's line rule), not to
+        // the next one's leading trivia.
+        const trailing = SyntaxElement.defaultTrailingTrivia;
+        if (trailing !== undefined) {
+          const trailEnd = matchTrivia(trailing, text, end, triviaMemo);
+          if (trailEnd !== null && trailEnd > end) {
+            entry.push({ type: 'TrailingTrivia', children: [], value: text.slice(end, trailEnd), width: trailEnd - end });
+            b.offset = trailEnd;
+          }
+        }
+        b.nodes.push(entry);
       }
       b.states.push(action.state);
-      b.offset = end;
       b.visited = EMPTY_VISITED;
       return true;
     }
