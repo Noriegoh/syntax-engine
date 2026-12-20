@@ -176,6 +176,26 @@ function main(): number {
     }
   }
 
+  // Deterministic regression: an empty document is a valid parsed state, and
+  // must not make the next parse take the first-parse fast path with a stale
+  // memo (which reused the empty document's failure and kept its error).
+  for (const mode of modes) {
+    runs++;
+    const parser = new IncrementalParser(new ParserOptions(mode));
+    parser.parse(root, BASE_INPUTS[0], mkCtx(), []);
+    parser.parse(root, '', mkCtx(), [{ editOffset: 0, removedLength: BASE_INPUTS[0].length, insertedText: '' }]);
+    const retypedText = BASE_INPUTS[2];
+    const retyped = parser.parse(root, retypedText, mkCtx(), [{ editOffset: 0, removedLength: 0, insertedText: retypedText }]);
+    const fresh = new IncrementalParser(new ParserOptions(IncrementalMode.None)).parse(root, retypedText, mkCtx(), []);
+    const diff = firstDiff(resultFingerprint(retyped), resultFingerprint(fresh), 'empty-then-retype');
+    if (diff) {
+      failures++;
+      console.log(`  FAIL empty-then-retype ${IncrementalMode[mode].padEnd(12)} ${diff}`);
+    } else {
+      console.log(`  ok   empty-then-retype ${IncrementalMode[mode].padEnd(12)}`);
+    }
+  }
+
   console.log(`\n${runs - failures}/${runs} runs passed (${STEPS} edits each)`);
   return failures === 0 ? 0 : 1;
 }

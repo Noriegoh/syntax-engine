@@ -528,6 +528,9 @@ class TransactionalMemo extends Map<string, ParseResult> {
 
 export class IncrementalParser {
   private lastText: string = "";
+  // Whether any parse ran since the last clear. lastText === "" is also a
+  // valid parsed state (an empty document), so it cannot be the sentinel.
+  private hasParsed: boolean = false;
   private memo: SpatialCSTIndex = new SpatialCSTIndex();
   private lastResult: ParseResult | null = null;
   private lastContext: any = null;
@@ -617,6 +620,7 @@ export class IncrementalParser {
 
   clear() {
     this.lastText = "";
+    this.hasParsed = false;
     this.memo.clear();
     this.lastResult = null;
     this.lastContext = null;
@@ -651,6 +655,8 @@ export class IncrementalParser {
     }
     const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this.lastStats = IncrementalParser.emptyStats(this.options.mode);
+    const firstParse = !this.hasParsed;
+    this.hasParsed = true;
 
     // Baseline Mode (None): Perform standard full top-down parse without persistent/backtracking memo cache
     if (this.options.mode === IncrementalMode.None) {
@@ -663,7 +669,7 @@ export class IncrementalParser {
       return this.lastResult.ast ? ({ ...this.lastResult, ast: new RedNode(this.lastResult.ast, null, 0) } as any) : this.lastResult;
     }
 
-    if (this.lastText === "") {
+    if (firstParse) {
       // First parse: build full memo
       ctx.cacheHits = 0;
       ctx.cacheMisses = 0;
