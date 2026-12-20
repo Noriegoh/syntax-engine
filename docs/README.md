@@ -1,12 +1,12 @@
-# SyntaxEngine Workbench
+# SyntaxEngine Workbench (Experimental)
 
-An interactive developer environment and debugger for designing **scannerless, error-resilient parsers** with a code-first, fluent JavaScript/TypeScript API.
+An interactive developer environment and debugger for designing **scannerless, error-resilient grammar/language parsers** with a code-first, fluent TypeScript API.
 
 The **SyntaxEngine Workbench** empowers language and tool creators to rapidly prototype, visualize, and debug complex context-free grammars.
 
-One grammar can be exported as an optimized parser for **ten languages**: C#, Java, C++, Go, TypeScript, JavaScript, Python 3, Dart, Rust and Swift. Each generated runtime is a verified 1:1 port of the C# reference runtime, and every target is checked against C# with a `--dump` conformance driver.
+One grammar can be exported as an optimized parser for **ten languages**: C#, Java, C++, Go, TypeScript, JavaScript, Python 3, Dart, Rust and Swift. Each generated runtime is a verified 1:1 port of the C# reference runtime.
 
-This project is still in its development phase; bugs are inevitable.
+This project is still in its development phase.
 
 ---
 
@@ -98,7 +98,7 @@ The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.
 | **Tree queries** | Yes - S-expression query language (captures, predicates, fields, quantifiers) with per-green-node caching | Yes - S-expression query language, highly optimized | No native query DSL (XPath-like matching via the `tree.xpath` package) |
 | **Parse speed** | Fast interactive speed: DFA terminals, keyword dispatch, memoization | Very fast - a small, tuned C runtime | Typically the slowest of the three: ALL(*) prediction can be expensive on ambiguous grammars |
 | **Indentation-sensitive languages** | Needs an external matcher rule (roadmap); a fixed indent unit works today | External scanner | Handled by the lexer (e.g. the Python3 lexer) |
-| **Output languages** | 10 targets from one grammar (C#, Java, C++, Go, TS, JS, Python, Dart, Rust, Swift) | Generated C parser with bindings | Many targets via StringTemplate |
+| **Output languages** | 10 targets from one grammar (C#, Java, C++, Go, TS, JS, Python, Dart, Rust, Swift) | Generated C parser with bindings | 9 official targets (C#, Java, C++, Go, TS, JS, Python, Dart, Swift)|
 
 Short version: **ANTLR** is the mature general-purpose parser generator with excellent tooling, but it is token-based, reparses every keystroke from scratch, and yields a parse tree you typically consume as an AST. **tree-sitter** is optimized for fast, incremental highlighting in editors, but its grammar and runtime are C-centric with a separate lexer, and its trees are read-only. **SyntaxEngine** aims at the combination: scannerless parsing over characters, editor-grade incremental parsing on a red-green tree (subtree reuse by identity like tree-sitter, plus memoized `(rule, offset)` results and single-element splicing), real error recovery, walkable and modifiable trees, a fast S-expression query engine like tree-sitter's, and a single grammar that emits native parsers for many languages.
 

@@ -12,6 +12,7 @@ type Block =
   | { type: 'code'; lang: string; code: string }
   | { type: 'heading'; level: number; text: string }
   | { type: 'list'; ordered: boolean; items: string[] }
+  | { type: 'table'; header: string[]; rows: string[][] }
   | { type: 'paragraph'; text: string };
 
 function parseBlocks(markdown: string): Block[] {
@@ -19,7 +20,12 @@ function parseBlocks(markdown: string): Block[] {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   let paragraph: string[] = [];
   let list: { ordered: boolean; items: string[] } | null = null;
+  let table: { header: string[]; rows: string[][] } | null = null;
   let fence: { lang: string; lines: string[] } | null = null;
+
+  const cells = (line: string) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  const isTableRow = (line: string) => /^\s*\|.*\|\s*$/.test(line);
+  const isTableSeparator = (line: string) => /^\s*\|[\s:|-]+\|\s*$/.test(line) && line.includes('-');
 
   const flushParagraph = () => {
     if (paragraph.length > 0) {
@@ -31,6 +37,12 @@ function parseBlocks(markdown: string): Block[] {
     if (list) {
       blocks.push({ type: 'list', ordered: list.ordered, items: list.items });
       list = null;
+    }
+  };
+  const flushTable = () => {
+    if (table) {
+      blocks.push({ type: 'table', header: table.header, rows: table.rows });
+      table = null;
     }
   };
 
@@ -48,9 +60,22 @@ function parseBlocks(markdown: string): Block[] {
     if (fenceStart) {
       flushParagraph();
       flushList();
+      flushTable();
       fence = { lang: fenceStart[1] ?? '', lines: [] };
       continue;
     }
+    if (isTableRow(line)) {
+      if (table && isTableSeparator(line)) continue;
+      flushParagraph();
+      flushList();
+      if (table) {
+        table.rows.push(cells(line));
+      } else {
+        table = { header: cells(line), rows: [] };
+      }
+      continue;
+    }
+    flushTable();
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       flushParagraph();
@@ -80,6 +105,7 @@ function parseBlocks(markdown: string): Block[] {
   }
   // Unclosed fence: render what was collected as code.
   if (fence) blocks.push({ type: 'code', lang: fence.lang, code: fence.lines.join('\n') });
+  flushTable();
   flushParagraph();
   flushList();
   return blocks;
@@ -137,6 +163,30 @@ export const MarkdownText: React.FC<{ text: string }> = ({ text }) => {
             <Tag key={i} className={cnList(block.ordered)}>
               {block.items.map((item, k) => <li key={k} className="ml-4 list-item">{renderInline(item)}</li>)}
             </Tag>
+          );
+        }
+        if (block.type === 'table') {
+          return (
+            <div key={i} className="my-2 overflow-x-auto rounded-xl border border-white/10">
+              <table className="w-full border-collapse text-[11px]">
+                <thead>
+                  <tr className="bg-white/[0.04]">
+                    {block.header.map((cell, k) => (
+                      <th key={k} className="text-left font-bold text-slate-200 px-3 py-1.5 border-b border-white/10 whitespace-nowrap">{renderInline(cell)}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, r) => (
+                    <tr key={r} className="odd:bg-white/[0.01]">
+                      {row.map((cell, k) => (
+                        <td key={k} className="align-top text-slate-300 px-3 py-1.5 border-b border-white/5">{renderInline(cell)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           );
         }
         return <p key={i} className="whitespace-pre-wrap">{renderInline(block.text)}</p>;

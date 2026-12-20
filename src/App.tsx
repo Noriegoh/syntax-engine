@@ -13,7 +13,8 @@ import {
   PanelLeftOpen,
   Save,
   SaveAll,
-  History
+  History,
+  BookOpen
 } from 'lucide-react';
 
 
@@ -43,6 +44,7 @@ import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
 import { AssistantPanel } from './components/AssistantPanel';
 import { GrammarCodeMirror } from './components/GrammarCodeMirror';
+import { SkillGuide } from './components/SkillGuide';
 
 
 const workbenchLogo = new URL('./assets/images/workbench_logo_1780160579859.png', import.meta.url).href;
@@ -234,7 +236,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'designer' | 'playground' | 'assistant'>('designer');
   const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'performance' | 'investigate'>('json');
   const [ruleViewMode, setRuleViewMode] = useState<'list' | 'graph'>('list');
-  const [designerEditorTab, setDesignerEditorTab] = useState<'grammar' | 'console'>('grammar');
+  const [designerEditorTab, setDesignerEditorTab] = useState<'grammar' | 'console' | 'guide'>('grammar');
 
   const [queryText, setQueryText] = useState<string>('(struct_decl (identifier) @struct_name)');
   const [copiedMap, setCopiedMap] = useState<Record<string, boolean>>({});
@@ -1088,9 +1090,23 @@ export default function App() {
                           </div>
                         )}
                       </button>
+                      <button
+                        onClick={() => setDesignerEditorTab('guide')}
+                        className={cn(
+                          "flex items-center gap-1.5 px-3 py-1.5 text-[9px] uppercase tracking-wider font-extrabold rounded-lg border transition-all cursor-pointer shadow-sm",
+                          designerEditorTab === 'guide'
+                            ? "bg-indigo-600/15 border-indigo-500/30 text-indigo-300"
+                            : "bg-transparent border-transparent text-slate-400 hover:text-slate-300 hover:bg-white/[0.02]"
+                        )}
+                      >
+                        <BookOpen className="w-3.5 h-3.5 text-indigo-400" /> Guide
+                      </button>
                     </div>
                   </div>
                   <div className="flex-1 overflow-hidden flex flex-col bg-[#1a1a1a]/55 relative">
+                    <KeepAlive active={designerEditorTab === 'guide'}>
+                      <SkillGuide />
+                    </KeepAlive>
                     <KeepAlive active={designerEditorTab === 'console'}>
                       <div className="p-4 flex flex-col gap-4 h-full w-full overflow-auto custom-scrollbar bg-[#1e1e24] text-slate-200">
                         <div className="flex items-center justify-between border-b border-white/5 pb-3">
@@ -1195,7 +1211,7 @@ export default function App() {
                         )}
                       </div>
                     </KeepAlive>
-                    <KeepAlive active={designerEditorTab !== 'console'}>
+                    <KeepAlive active={designerEditorTab === 'grammar'}>
                       <div className="flex-1 flex min-h-0 divide-x divide-white/5 relative items-stretch">
                         <div className="flex-1 overflow-auto custom-scrollbar relative grammar-editor-container">
                           <GrammarCodeMirror
