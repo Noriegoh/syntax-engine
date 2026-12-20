@@ -93,7 +93,8 @@ export class LrGrammar {
   private lowerElement(el: SyntaxElement): Nonterminal {
     const existing = this.elementNts.get(el.id);
     if (existing) return existing;
-    const nt = this.newNt(el.name, false);
+    // Hidden/inlined elements are flattened into their parent, like the PEG tree.
+    const nt = this.newNt(el.name, el.isHiddenElement);
     this.elementNts.set(el.id, nt);
     const rhs: SymbolRef[] = [];
     for (const rule of el.rules) {
