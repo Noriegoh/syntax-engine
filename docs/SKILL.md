@@ -130,7 +130,7 @@ The exact public contract of `SyntaxElement`, in the order you normally use it.
 ### 6. Separated lists
 | Method | Description | Example |
 | :--- | :--- | :--- |
-| **`.SeparatedBy(item(s), separator, optionsOrAllowTrailing?, allowLeading?)`** | Items separated by a delimiter, with optional leading/trailing separators and array-choice items. | `.SeparatedBy([arg1, arg2], Token(","), { allowTrailing: true })` |
+| **`.SeparatedBy(item(s), separator, optionsOrAllowTrailing?, allowLeading?)`** | Zero or more items separated by a delimiter, with optional leading/trailing separators, array-choice items and `Required(...)` items. | `.SeparatedBy([arg1, arg2], Token(","), { allowTrailing: true })` |
 | **`.SeparatedByToken(...)`** | Same, with items and separator wrapped in `Token(...)`. | `.SeparatedByToken([id, num], ",", { allowTrailing: true })` |
 
 ### 7. Lookahead
@@ -161,7 +161,7 @@ The exact public contract of `SyntaxElement`, in the order you normally use it.
 | **`.AsInteger / AsFloat / AsLiteral / AsText / AsByte / AsSByte / AsInt16 / AsUInt16 / AsInt32 / AsUInt32 / AsInt64 / AsUInt64 / AsSingle / AsDouble / AsBoolean(fieldName)`** | `.As()` plus a primitive type for strongly-typed accessors in the generated nodes. | `.Token(/[0-9]+/).AsInteger("value")` |
 | **`.WithError(message)`** | Custom error message for the last matched rule. | `.Expects(CurlyOpen).WithError("Missing '{'")` |
 | **`.MapToEnum(enumName)`** | Emits this element's alternatives as an enum. | `.MapToEnum("Kind")` |
-| **`.Required()`** | Marks an item as required inside an unordered/optional list (also `Required(pattern)`). | `.Unordered(Token("public"), staticKw.Required())` |
+| **`.Required()`** | Marks an item as required inside an unordered/optional list or a separated list (also `Required(pattern)`). | `.Unordered(Token("public"), staticKw.Required())` |
 
 ---
 
@@ -251,7 +251,14 @@ const requiredSet = Element("Modifiers")
 
 ## 🔗 Separated-By Lists (`SeparatedBy` / `SeparatedByToken`)
 
-`.SeparatedBy(item, separator, options?, allowLeading?)` parses delimiter-separated lists.
+`.SeparatedBy(item, separator, options?, allowLeading?)` parses delimiter-separated lists. A list may be **empty** (zero items), so `{}` or `[]` match inside a scope:
+
+```typescript
+const object = Element("Object")
+  .BeginScope(Token("{"))
+  .SeparatedByToken(pair, ",", { allowTrailing: true })
+  .EndScope(Token("}"));
+```
 
 ### 1. Leading and trailing separators
 * Options object: `{ allowLeading?: boolean; allowTrailing?: boolean }`
@@ -271,6 +278,15 @@ const paths = Element("Paths")
 ```typescript
 const config = Element("Config")
   .SeparatedByToken([stringLiteral, numericLiteral, identifier], ",");
+```
+
+### 3. Required items
+Wrap an alternative in `Required(...)` to demand it at least once. It is only enforced once the list has at least one item - an empty list always matches:
+
+```typescript
+const modifiers = Element("Modifiers")
+  .SeparatedByToken([Required("public"), "static"], " ");
+// "" and "static" match; "static static" does not (public is missing)
 ```
 
 ---

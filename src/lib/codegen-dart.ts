@@ -1614,75 +1614,149 @@ ${choiceChecks.join("\n")}
       }
       if (rule.type === 'separatedBy') {
         const { item, separator } = rule.value;
-        const sepExpected = Array.isArray(item)
-          ? item.map((p: any) => SyntaxElement.getPatternDescription(p)).join(" or ")
-          : SyntaxElement.getPatternDescription(item);
-        const sepRecoverMsg = `"${escapeDartString(`Expected first item (${sepExpected}) in separated list`)}"`;
-        const sIdItem1 = nextSpecId();
-        const sIdItem2 = nextSpecId();
-        const sIdSep = nextSpecId();
+        const alternatives: any[] = Array.isArray(item) ? item : [item];
+        const requiredIndices: number[] = rule.requiredIndices
+          ? Array.from(rule.requiredIndices as Set<number>).sort((a, b) => a - b)
+          : [];
+        const allowTrailing = !!rule.value.allowTrailing;
+        const allowLeading = !!rule.value.allowLeading;
         const escErrorsVar = `listErrors_${ruleId}`;
+        const altName = (p: any) => p instanceof SyntaxElement ? p.name : SyntaxElement.getPatternDescription(p);
 
-        let itemDfaName: string | undefined;
-        if (item instanceof RegExp) {
-          itemDfaName = getOrCreateDfaMethod(item, 'Spec', ruleId);
-        }
+        // One speculative attempt per alternative, emitted for each position
+        // (after a leading separator, first item, loop item).
+        const makeItemAttempt = (suffix: string) => {
+          const indexVar = `itemIndex_${ruleId}_${suffix}`;
+          const nodeVar = `itemNode_${ruleId}_${suffix}`;
+          const offsetVar = `itemOffset_${ruleId}_${suffix}`;
+          let code = `int ${indexVar} = -1;
+                    GreenNode? ${nodeVar} = null;
+                    int ${offsetVar} = currentOffset.value;`;
+          alternatives.forEach((alt, i) => {
+            const sId = nextSpecId();
+            let dfaName: string | undefined;
+            if (alt instanceof RegExp) {
+              dfaName = getOrCreateDfaMethod(alt, 'Spec', ruleId);
+            }
+            const spec = compileSpeculativeMatch(alt, ruleId, sId, childElements, dfaName, getOrCreateDfaMethod, getDfaId);
+            code += `
+                    ${i === 0 ? '' : `if (${indexVar} < 0) {`}
+                    {
+                        final altErrors_${sId} = ctx.RecoveredErrors.length;
+                        ${spec.code.trim()}
+                        if (${spec.matchedName}) {
+                            ${indexVar} = ${i};
+                            ${nodeVar} = ${spec.parsedNodeName};
+                            ${offsetVar} = ${spec.newOffsetName};
+                        } else {
+                            ${getRemoveErrorsExpr(`altErrors_${sId}`)}
+                        }
+                    }
+                    ${i === 0 ? '' : '}'}`;
+          });
+          return { code, indexVar, nodeVar, offsetVar };
+        };
+
+        const addValidNode = (nodeVar: string) => getAddNodeIfValidCode(nodeVar, 'listResults');
+
+        const commitItem = (attempt: { indexVar: string; nodeVar: string; offsetVar: string }) => `
+                        listCount_${ruleId}++;
+                        listSeen_${ruleId}[${attempt.indexVar}] = true;
+                        ${addValidNode(attempt.nodeVar)}
+                        currentOffset.value = ${attempt.offsetVar};`;
+
+        const sIdSep = nextSpecId();
         let sepDfaName: string | undefined;
         if (separator instanceof RegExp) {
           sepDfaName = getOrCreateDfaMethod(separator, 'Spec', ruleId);
         }
-
-        const specItem1 = compileSpeculativeMatch(item, ruleId, sIdItem1, childElements, itemDfaName, getOrCreateDfaMethod, getDfaId);
-        const specItem2 = compileSpeculativeMatch(item, ruleId, sIdItem2, childElements, itemDfaName, getOrCreateDfaMethod, getDfaId);
         const specSep = compileSpeculativeMatch(separator, ruleId, sIdSep, childElements, sepDfaName, getOrCreateDfaMethod, getDfaId);
+
+        const leadAttempt = makeItemAttempt('lead');
+        const firstAttempt = makeItemAttempt('first');
+        const loopAttempt = makeItemAttempt('loop');
+
+        const requiredCheck = requiredIndices.length === 0 ? '' : `
+                String missingLabel_${ruleId} = "";
+                ${requiredIndices.map(idx => `if (missingLabel_${ruleId} == "" && !listSeen_${ruleId}[${idx}]) missingLabel_${ruleId} = "${escapeDartString(altName(alternatives[idx]))}";`).join('\n                ')}
+                if (listCount_${ruleId} > 0 && missingLabel_${ruleId} != "") {
+                    listOk_${ruleId} = false;
+                    currentOffset.value = startOffset_${ruleId};
+                    ${getRemoveErrorsExpr(escErrorsVar)}
+                    ${getTryRecoverExpr(rule, `"Missing required element in separated list: " + missingLabel_${ruleId}`, `startOffset_${ruleId}`)}
+                }`;
 
         return `
       ${getRuleComment(rule)}
       if (!panicked.value) {
         final startOffset_${ruleId} = currentOffset.value;
         final listResults = <GreenNode?>[];
-
-        final ${escErrorsVar}_first = ctx.RecoveredErrors.length;
-        ${specItem1.code.trim()}
-        if (${specItem1.matchedName}) {
-          ${getAddNodeIfValidCode(specItem1.parsedNodeName, 'listResults')}
-          currentOffset.value = ${specItem1.newOffsetName};
-          ${structUpdate}
-
-          while (currentOffset.value < text.Length) {
-            final beforeSepOffset = currentOffset.value;
-            final ${escErrorsVar}_sep = ctx.RecoveredErrors.length;
-
-            ${specSep.code.trim()}
-            if (${specSep.matchedName}) {
-              final postSepOffset = ${specSep.newOffsetName};
-              final ${escErrorsVar}_item = ctx.RecoveredErrors.length;
-
-              final orig_currentOffset = currentOffset.value;
-              currentOffset.value = postSepOffset;
-              ${specItem2.code.trim()}
-              currentOffset.value = orig_currentOffset;
-
-              if (${specItem2.matchedName}) {
-                ${getAddNodeIfValidCode(specSep.parsedNodeName, 'listResults')}
-                ${getAddNodeIfValidCode(specItem2.parsedNodeName, 'listResults')}
-                currentOffset.value = ${specItem2.newOffsetName};
-              } else {
-                ${getRemoveErrorsExpr(`${escErrorsVar}_sep`)}
-                break;
-              }
+        final ${escErrorsVar} = ctx.RecoveredErrors.length;
+        int listCount_${ruleId} = 0;
+        final listSeen_${ruleId} = List<bool>.filled(${alternatives.length}, false);
+        bool firstItemDone_${ruleId} = false;
+        ${allowLeading ? `
+        {
+          final leadErrors_${ruleId} = ctx.RecoveredErrors.length;
+          ${specSep.code.trim()}
+          if (${specSep.matchedName}) {
+            final leadSepOffset_${ruleId} = ${specSep.newOffsetName};
+            final GreenNode? leadSepNode_${ruleId} = ${specSep.parsedNodeName};
+            currentOffset.value = leadSepOffset_${ruleId};
+            ${leadAttempt.code}
+            currentOffset.value = startOffset_${ruleId};
+            if (${leadAttempt.indexVar} >= 0) {
+              ${addValidNode(`leadSepNode_${ruleId}`)}
+              ${commitItem(leadAttempt)}
+              firstItemDone_${ruleId} = true;
             } else {
-              ${getRemoveErrorsExpr(`${escErrorsVar}_sep`)}
-              break;
+              ${getRemoveErrorsExpr(`leadErrors_${ruleId}`)}
             }
           }
+        }` : ''}
 
-          if (listResults.isNotEmpty)
-            results.add(SyntaxGreenNode.Create(NodeType.None, NodeStructure.ZeroOrMore, listResults, ${ruleId}, currentOffset.value - startOffset_${ruleId}));
-        } else {
-          ${getRemoveErrorsExpr(`${escErrorsVar}_first`)}
-          ${getTryRecoverExpr(rule, sepRecoverMsg)}
+        if (!firstItemDone_${ruleId}) {
+          final firstErrors_${ruleId} = ctx.RecoveredErrors.length;
+          ${firstAttempt.code}
+          if (${firstAttempt.indexVar} >= 0) {
+            ${commitItem(firstAttempt)}
+          } else {
+            // Zero-or-more: an empty list is valid (e.g. {} or []).
+            ${getRemoveErrorsExpr(`firstErrors_${ruleId}`)}
+          }
         }
+
+        while (currentOffset.value < text.Length) {
+          final beforeSepOffset_${ruleId} = currentOffset.value;
+          final sepErrors_${ruleId} = ctx.RecoveredErrors.length;
+          ${specSep.code.trim()}
+          if (!${specSep.matchedName}) {
+            ${getRemoveErrorsExpr(`sepErrors_${ruleId}`)}
+            break;
+          }
+          final sepNodeOffset_${ruleId} = ${specSep.newOffsetName};
+          final GreenNode? sepNode_${ruleId} = ${specSep.parsedNodeName};
+          currentOffset.value = sepNodeOffset_${ruleId};
+          final itemErrors_${ruleId} = ctx.RecoveredErrors.length;
+          ${loopAttempt.code}
+          currentOffset.value = beforeSepOffset_${ruleId};
+          if (${loopAttempt.indexVar} >= 0) {
+            ${addValidNode(`sepNode_${ruleId}`)}
+            ${commitItem(loopAttempt)}
+            if (currentOffset.value <= beforeSepOffset_${ruleId}) break;
+          } else {
+            ${getRemoveErrorsExpr(`itemErrors_${ruleId}`)}
+            ${allowTrailing ? `${addValidNode(`sepNode_${ruleId}`)}
+            currentOffset.value = sepNodeOffset_${ruleId};` : getRemoveErrorsExpr(`sepErrors_${ruleId}`)}
+            break;
+          }
+        }
+
+        bool listOk_${ruleId} = true;
+        ${requiredCheck}
+
+        if (listOk_${ruleId} && listResults.isNotEmpty)
+          results.add(SyntaxGreenNode.Create(NodeType.None, NodeStructure.ZeroOrMore, listResults, ${ruleId}, currentOffset.value - startOffset_${ruleId}));
       }`;
       }
       if (rule.type === 'eof') {

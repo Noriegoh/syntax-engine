@@ -1675,7 +1675,13 @@ export class SyntaxElement {
     const isArrayInput = Array.isArray(item);
     const allItems = isArrayInput ? flatten(item) : [item];
     const unwrappedItems: any[] = [];
-    for (const p of allItems) {
+    const requiredIndices = new Set<number>();
+    for (let i = 0; i < allItems.length; i++) {
+      let p = allItems[i];
+      if (p && typeof p === 'object' && '__isRequiredRule' in p) {
+        requiredIndices.add(i);
+        p = p.pattern;
+      }
       this.checkInliningRecursion(p);
       unwrappedItems.push(p);
     }
@@ -1683,10 +1689,13 @@ export class SyntaxElement {
 
     this.checkInliningRecursion(separator);
 
-    const rule = {
+    const rule: any = {
       type: 'separatedBy' as RuleType,
       value: { item: itemToWrite, separator, allowTrailing, allowLeading: computedAllowLeading }
     };
+    if (requiredIndices.size > 0) {
+      rule.requiredIndices = requiredIndices;
+    }
     const id = nextRuleId(rule);
     this.rules.push({
       id,
@@ -1701,8 +1710,11 @@ export class SyntaxElement {
     optionsOrAllowTrailing?: boolean | { allowLeading?: boolean; allowTrailing?: boolean },
     allowLeading?: boolean
   ): this {
+    // Keep a Required(...) marker outermost: SeparatedBy looks for it.
+    const wrap = (p: any) =>
+      p && typeof p === 'object' && '__isRequiredRule' in p ? Required(Token(p.pattern)) : Token(p);
     const isArrayInput = Array.isArray(item);
-    const processedItem = isArrayInput ? item.map(p => Token(p)) : Token(item);
+    const processedItem = isArrayInput ? item.map(wrap) : wrap(item);
     return this.SeparatedBy(processedItem, Token(separator), optionsOrAllowTrailing, allowLeading);
   }
 
@@ -3479,28 +3491,33 @@ export class SyntaxElement {
     if (ctx) ctx.forceRecover = false;
     try {
       const { item, separator, allowTrailing, allowLeading } = rule.value;
+    const requiredIndices: Set<number> | undefined = rule.requiredIndices;
     const matches = [];
+    const matchedIndices = new Set<number>();
+    let itemCount = 0;
     const loopStartOffset = currentOffset;
+    const initialErrors = ctx ? ctx.recoveredErrors.length : 0;
     let localMaxOffset = currentOffset;
 
+    // Returns the index of the matched alternative, for Required().
     const parsePatternOrArray = (pat: any, offset: number) => {
       const isPatArray = Array.isArray(pat);
-      const beforeErrLength = ctx.recoveredErrors.length;
 
       if (isPatArray) {
-        for (const subPat of pat) {
-          const res = this.parsePattern(subPat, text, offset, memo, rule.id, ctx);
+        for (let i = 0; i < pat.length; i++) {
+          const beforeErrLength = ctx.recoveredErrors.length;
+          const res = this.parsePattern(pat[i], text, offset, memo, rule.id, ctx);
           localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
           if (res.success) {
-            return { success: true, res };
+            return { success: true, res, index: i };
           }
           ctx.recoveredErrors.length = beforeErrLength;
         }
-        return { success: false, res: null };
+        return { success: false, res: null, index: -1 };
       } else {
         const res = this.parsePattern(pat, text, offset, memo, rule.id, ctx);
         localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
-        return { success: res.success, res };
+        return { success: res.success, res, index: 0 };
       }
     };
 
@@ -3524,6 +3541,8 @@ export class SyntaxElement {
             matches.push(resItem.res.value);
           }
           currentOffset = resItem.res.newOffset;
+          matchedIndices.add(resItem.index);
+          itemCount++;
           firstItemMatched = true;
         } else {
           // If the item failed after the leading separator, backtrack completely and try parsing item directly
@@ -3536,11 +3555,12 @@ export class SyntaxElement {
       // Parse first item directly
       const resItem = parsePatternOrArray(item, currentOffset);
       if (!resItem.success || !resItem.res) {
-        const expectedItem = Array.isArray(item) 
-          ? item.map(p => SyntaxElement.getPatternDescription(p)).join(" or ") 
-          : SyntaxElement.getPatternDescription(item);
-        return { success: false, newOffset: currentOffset, dependencyLimit: localMaxOffset, error: `Expected first item (${expectedItem}) in separated list` };
+        // Zero-or-more: an empty list is valid (e.g. {} or []).
+        ctx.recoveredErrors.length = initialErrors;
+        return { success: true, newOffset: currentOffset, dependencyLimit: localMaxOffset };
       }
+      matchedIndices.add(resItem.index);
+      itemCount++;
       if (resItem.res.value && (resItem.res.value.width > 0 || resItem.res.value.type === 'eof')) {
         matches.push(resItem.res.value);
       }
@@ -3558,6 +3578,7 @@ export class SyntaxElement {
         ctx.recoveredErrors.length = beforeSepErrorsLength;
         break;
       }
+      const beforeItemErrorsLength = ctx.recoveredErrors.length;
 
       // Parse subsequent item
       const resItem = parsePatternOrArray(item, resSep.res.newOffset);
@@ -3570,7 +3591,12 @@ export class SyntaxElement {
           matches.push(resItem.res.value);
         }
         currentOffset = resItem.res.newOffset;
+        matchedIndices.add(resItem.index);
+        itemCount++;
+        // Zero-width items or separators must not loop forever.
+        if (currentOffset <= beforeSepOffset) break;
       } else {
+        ctx.recoveredErrors.length = beforeItemErrorsLength;
         // Separator matched but subsequent item failed
         if (allowTrailing) {
           // Consume the trailing separator, update offset, and stop
@@ -3583,6 +3609,24 @@ export class SyntaxElement {
           ctx.recoveredErrors.length = beforeSepErrorsLength;
         }
         break;
+      }
+    }
+
+    // Required() is only enforced once the list has at least one item.
+    if (itemCount > 0 && requiredIndices) {
+      for (const reqIdx of requiredIndices) {
+        if (!matchedIndices.has(reqIdx)) {
+          const alternatives = Array.isArray(item) ? item : [item];
+          const reqPattern = alternatives[reqIdx];
+          const name = reqPattern instanceof SyntaxElement ? reqPattern.name : String(reqPattern);
+          ctx.recoveredErrors.length = initialErrors;
+          return {
+            success: false,
+            newOffset: loopStartOffset,
+            dependencyLimit: localMaxOffset,
+            error: `Missing required element: ${name}`
+          };
+        }
       }
     }
 
