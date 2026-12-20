@@ -24,6 +24,8 @@ export interface ToolCall {
 export interface AssistantMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
+  /** Streamed reasoning text. Kept for display only, never sent back to the API. */
+  reasoning?: string;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
 }
@@ -46,6 +48,11 @@ export interface AssistantTurnResult {
 export interface StreamHandlers {
   /** The assistant's text so far (cumulative, re-sent on every chunk). */
   onText?: (textSoFar: string) => void;
+  /**
+   * The model's reasoning so far (cumulative across the whole turn), when the
+   * endpoint streams it (`reasoning_content` or `reasoning` deltas).
+   */
+  onReasoning?: (reasoningSoFar: string) => void;
   /** A tool call finished executing. */
   onToolResult?: (execution: ToolExecution) => void;
 }
@@ -146,6 +153,8 @@ export async function runAssistantTurn(
   const produced: AssistantMessage[] = [];
   const toolExecutions: ToolExecution[] = [];
   const toolsByName = new Map(tools.map(t => [t.name, t]));
+  // Cumulative reasoning across the whole turn, for the live callback.
+  let turnReasoning = '';
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     const response = await fetch(url, {
@@ -170,10 +179,22 @@ export async function runAssistantTurn(
 
     // Accumulate the streamed deltas of this round.
     let text = '';
+    let reasoning = '';
     const partialCalls = new Map<number, PartialToolCall>();
     for await (const chunk of readSse(response.body)) {
       const delta = chunk?.choices?.[0]?.delta;
       if (!delta) continue;
+      // Reasoning models stream it as `reasoning_content` (DeepSeek-style) or
+      // `reasoning` (OpenRouter-style); other endpoints simply omit it.
+      const reasoningDelta =
+        typeof delta.reasoning_content === 'string' ? delta.reasoning_content
+          : typeof delta.reasoning === 'string' ? delta.reasoning
+            : '';
+      if (reasoningDelta) {
+        reasoning += reasoningDelta;
+        turnReasoning += reasoningDelta;
+        handlers.onReasoning?.(turnReasoning);
+      }
       if (typeof delta.content === 'string' && delta.content) {
         text += delta.content;
         handlers.onText?.(text);
@@ -202,6 +223,7 @@ export async function runAssistantTurn(
     const assistantMessage: AssistantMessage = {
       role: 'assistant',
       content: text || null,
+      ...(reasoning ? { reasoning } : {}),
       ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
     };
     produced.push(assistantMessage);

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown, ChevronRight,
-  Save, Plus, Trash2, MessageSquare,
+  Save, Plus, Trash2, MessageSquare, Brain,
 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { SyntaxElement } from "../lib/syntax-element";
@@ -25,7 +25,7 @@ interface AssistantPanelProps {
 /** One rendered chat entry; tool calls are flattened for display. */
 type DisplayItem =
   | { id: number; kind: 'user'; text: string }
-  | { id: number; kind: 'assistant'; text: string; streaming?: boolean }
+  | { id: number; kind: 'assistant'; text: string; reasoning?: string; streaming?: boolean }
   | { id: number; kind: 'tool'; name: string; args: string; result: string; ok: boolean }
   | { id: number; kind: 'error'; text: string };
 
@@ -47,7 +47,7 @@ function deriveDisplay(messages: AssistantMessage[]): DisplayItem[] {
     if (m.role === 'user') {
       items.push({ id: id++, kind: 'user', text: m.content ?? '' });
     } else if (m.role === 'assistant') {
-      if (m.content) items.push({ id: id++, kind: 'assistant', text: m.content });
+      if (m.content || m.reasoning) items.push({ id: id++, kind: 'assistant', text: m.content ?? '', reasoning: m.reasoning });
       for (const call of m.tool_calls ?? []) {
         const toolMessage = messages.slice(i + 1).find(t => t.role === 'tool' && t.tool_call_id === call.id);
         const result = toolMessage?.content ?? '';
@@ -86,6 +86,32 @@ const ToolCallCard: React.FC<{ name: string; args: string; result: string; ok: b
       </button>
       {open && (
         <pre className="px-3 py-2 text-[10px] leading-relaxed text-slate-400 max-h-60 overflow-y-auto custom-scrollbar whitespace-pre-wrap font-mono border-t border-white/5">{result}</pre>
+      )}
+    </div>
+  );
+};
+
+/** The model's reasoning: streams open, collapses once the answer starts. */
+const ReasoningBlock: React.FC<{ text: string; live: boolean }> = ({ text, live }) => {
+  const [open, setOpen] = useState(live);
+  const wasLive = useRef(live);
+  useEffect(() => {
+    if (wasLive.current !== live) setOpen(live);
+    wasLive.current = live;
+  }, [live]);
+  return (
+    <div className="mb-2 rounded-xl border border-white/10 bg-white/[0.02] overflow-hidden">
+      <button
+        onClick={() => setOpen(v => !v)}
+        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/[0.04] transition-colors text-left"
+      >
+        {open ? <ChevronDown className="w-3 h-3 text-slate-500 shrink-0" /> : <ChevronRight className="w-3 h-3 text-slate-500 shrink-0" />}
+        <Brain className="w-3 h-3 text-slate-500 shrink-0" />
+        <span className="text-[10px] font-mono text-slate-400">{live ? 'Thinking...' : 'Thought process'}</span>
+        {live && <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />}
+      </button>
+      {open && (
+        <div className="px-3 py-2 text-[11px] leading-relaxed text-slate-500 whitespace-pre-wrap max-h-60 overflow-y-auto custom-scrollbar border-t border-white/5">{text}</div>
       )}
     </div>
   );
@@ -225,10 +251,22 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
 
     try {
       const result = await runAssistantTurn(profile, history, tools, controller.signal, {
+        onReasoning: (reasoningSoFar) => {
+          setDisplay(prev => {
+            const idx = prev.findIndex(item => item.id === streamId);
+            const existing = idx === -1 ? undefined : prev[idx] as Extract<DisplayItem, { kind: 'assistant' }>;
+            const item: DisplayItem = { id: streamId, kind: 'assistant', text: existing?.text ?? '', reasoning: reasoningSoFar, streaming: true };
+            if (idx === -1) return [...prev, item];
+            const next = prev.slice();
+            next[idx] = item;
+            return next;
+          });
+        },
         onText: (textSoFar) => {
           setDisplay(prev => {
             const idx = prev.findIndex(item => item.id === streamId);
-            const item: DisplayItem = { id: streamId, kind: 'assistant', text: textSoFar, streaming: true };
+            const existing = idx === -1 ? undefined : prev[idx] as Extract<DisplayItem, { kind: 'assistant' }>;
+            const item: DisplayItem = { id: streamId, kind: 'assistant', text: textSoFar, reasoning: existing?.reasoning, streaming: true };
             if (idx === -1) return [...prev, item];
             const next = prev.slice();
             next[idx] = item;
@@ -388,7 +426,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
                 <div key={item.id} className="flex items-start gap-2">
                   <div className="w-6 h-6 rounded-full bg-white/5 border border-white/10 flex items-center justify-center shrink-0 mt-0.5"><Bot className="w-3.5 h-3.5 text-emerald-400" /></div>
                   <div className="text-xs text-slate-200 leading-relaxed max-w-[85%] min-w-0">
-                    <MarkdownText text={item.text} />
+                    {item.reasoning && <ReasoningBlock text={item.reasoning} live={!!item.streaming && !item.text} />}
+                    {item.text && <MarkdownText text={item.text} />}
                     {item.streaming && <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-emerald-400/80 animate-pulse" />}
                   </div>
                 </div>
