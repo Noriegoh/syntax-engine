@@ -1133,6 +1133,12 @@ namespace SyntaxEngine::Core
         /// <summary>Points at the shared defaults unless the owning
         /// IncrementalParser (or a direct caller) assigns its own.</summary>
         ParserOptions Options = ParserOptions::Default;
+        /// <summary>
+        /// Speculative results shared by every recovery attempt of one parse
+        /// (null until the first attempt). A result depends only on rule,
+        /// offset and text, so attempts reuse each other's exploration.
+        /// </summary>
+        std::shared_ptr<SpatialCSTIndex> RecoveryMemo;
         // __PROFILER_START__
         /// <summary>Collect per-element timing into ProfileRoot (see ProfilerNode).</summary>
         bool Profile = false;
@@ -1834,7 +1840,18 @@ namespace SyntaxEngine::Core
 
             if (shouldRecover && !candidateRuleIds.empty())
             {
-                SpatialCSTIndex recoveryMemo;
+                // Shared across attempts: each one used to rebuild what earlier
+                // scans had already explored.
+                std::shared_ptr<SpatialCSTIndex> recoveryMemo;
+                if (ctx != nullptr)
+                {
+                    if (!ctx->RecoveryMemo) ctx->RecoveryMemo = std::make_shared<SpatialCSTIndex>();
+                    recoveryMemo = ctx->RecoveryMemo;
+                }
+                else
+                {
+                    recoveryMemo = std::make_shared<SpatialCSTIndex>();
+                }
                 ParserContext candidateCtx;
                 candidateCtx.Options = ctx != nullptr ? ctx->Options : ParserOptions::Default;
                 candidateCtx.CancellationToken = ctx != nullptr ? ctx->CancellationToken : CancellationToken::None;
@@ -1849,7 +1866,7 @@ namespace SyntaxEngine::Core
                 {
                     for (int candId : candidateRuleIds)
                     {
-                        ParseResultPtr res = parser->ParseRule(candId, text, i, &recoveryMemo, &candidateCtx);
+                        ParseResultPtr res = parser->ParseRule(candId, text, i, recoveryMemo.get(), &candidateCtx);
                         if (res != nullptr && res->DependencyLimit > maxScanDep) maxScanDep = res->DependencyLimit;
                         if (res != nullptr && res->Success && !res->Error.has_value() && (res->NewOffset > i || i == text->getLength()))
                         {

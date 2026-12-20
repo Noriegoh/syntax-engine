@@ -30,6 +30,7 @@
 //   - Nested types move to module scope (e.g. CSTQuery.QueryToken becomes
 //     QueryToken) and attributes such as MethodImpl are dropped.
 
+use std::any::Any;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -656,7 +657,7 @@ impl ParserExtensions {
         mask
     }
 
-    pub fn MatchAndAddCharacter<T: Copy>(
+    pub fn MatchAndAddCharacter<T: Copy + 'static>(
         text: &dyn ITextDocument,
         parser: &dyn IParserRunner<T>,
         createTerminal: CreateTerminalFunc<T>,
@@ -693,7 +694,7 @@ impl ParserExtensions {
         )
     }
 
-    pub fn MatchAndAddLiteral<T: Copy>(
+    pub fn MatchAndAddLiteral<T: Copy + 'static>(
         text: &dyn ITextDocument,
         parser: &dyn IParserRunner<T>,
         createTerminal: CreateTerminalFunc<T>,
@@ -730,7 +731,7 @@ impl ParserExtensions {
         )
     }
 
-    pub fn MatchAndAddDfa<T: Copy>(
+    pub fn MatchAndAddDfa<T: Copy + 'static>(
         text: &dyn ITextDocument,
         parser: &dyn IParserRunner<T>,
         createTerminal: CreateTerminalFunc<T>,
@@ -782,7 +783,7 @@ impl ParserExtensions {
         )
     }
 
-    pub fn MatchAndAddDfaStrict<T: Copy>(
+    pub fn MatchAndAddDfaStrict<T: Copy + 'static>(
         text: &dyn ITextDocument,
         parser: &dyn IParserRunner<T>,
         createTerminal: CreateTerminalFunc<T>,
@@ -839,7 +840,7 @@ impl ParserExtensions {
         )
     }
 
-    pub fn ParseAndAddElement<T: Copy, F>(
+    pub fn ParseAndAddElement<T: Copy + 'static, F>(
         text: &dyn ITextDocument,
         parser: &dyn IParserRunner<T>,
         createTerminal: CreateTerminalFunc<T>,
@@ -1028,7 +1029,7 @@ impl ParserExtensions {
         (false, None, currentOffset)
     }
 
-    pub fn TryRecover<T: Copy>(
+    pub fn TryRecover<T: Copy + 'static>(
         text: &dyn ITextDocument,
         parser: &dyn IParserRunner<T>,
         createTerminal: CreateTerminalFunc<T>,
@@ -1095,18 +1096,28 @@ impl ParserExtensions {
         }
 
         if shouldRecover && !candidateRuleIds.is_empty() {
-            let mut recoveryMemo = SpatialCSTIndex::new();
             let mut candidateCtx = ParserContext::new();
             candidateCtx.Options = ctx.Options.clone();
             candidateCtx.CancellationToken = ctx.CancellationToken.clone();
             candidateCtx.ActiveRuleStack = ctx.ActiveRuleStack.clone();
             candidateCtx.IsRecoveringSkip = true;
 
+            // Shared across attempts: each one used to rebuild what earlier
+            // scans had already explored.
+            if ctx.RecoveryMemo.is_none() {
+                ctx.RecoveryMemo = Some(Box::new(SpatialCSTIndex::<T>::new()));
+            }
+            let recoveryMemo: &mut SpatialCSTIndex<T> = ctx
+                .RecoveryMemo
+                .as_mut()
+                .and_then(|memo| (**memo).downcast_mut::<SpatialCSTIndex<T>>())
+                .expect("recovery memo holds a SpatialCSTIndex for the parse node type");
+
             let mut maxScanDep = failStartOffset;
             let mut i = failStartOffset;
             while i <= text.Length() {
                 for candId in &candidateRuleIds {
-                    let res = parser.ParseRule(*candId, text, i, &mut recoveryMemo, &mut candidateCtx);
+                    let res = parser.ParseRule(*candId, text, i, recoveryMemo, &mut candidateCtx);
                     if let Some(r) = &res {
                         if r.DependencyLimit > maxScanDep {
                             maxScanDep = r.DependencyLimit;
@@ -1718,6 +1729,12 @@ pub struct ParserContext {
     /// Points at the shared defaults unless the owning IncrementalParser (or
     /// a direct caller) assigns its own.
     pub Options: ParserOptions,
+    /// Speculative results shared by every recovery attempt of one parse
+    /// (none until the first attempt). A result depends only on rule,
+    /// offset and text, so attempts reuse each other's exploration.
+    /// The memo is generic over the node type while this context is not,
+    /// so the field erases it to Any and TryRecover downcasts back.
+    pub RecoveryMemo: Option<Box<dyn Any>>,
     // __PROFILER_START__
     /// Collect per-element timing into ProfileRoot (see ProfilerNode).
     pub Profile: bool,
@@ -1744,6 +1761,7 @@ impl ParserContext {
     pub fn new() -> Self {
         ParserContext {
             Options: ParserOptions::default(),
+            RecoveryMemo: None,
             // __PROFILER_START__
             Profile: false,
             ProfileRoot: None,

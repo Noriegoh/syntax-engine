@@ -8,11 +8,12 @@ export default defineConfig(({mode}) => {
   return {
     plugins: [react(), tailwindcss()],
 
-    // The Tauri shell has its own build system: watching its Rust build
-    // artifacts crashes the dev server on locked files.
+    // The Tauri shell and the scratch folder have their own build systems:
+    // watching their build artifacts crashes the dev server on locked files.
+    // The conformance projects are not part of the app either.
     server: {
       watch: {
-        ignored: ['**/src-tauri/**'],
+        ignored: ['**/src-tauri/**', '**/.tmp/**', '**/target/**', '**/bin/**', '**/obj/**', '**/tests/conformance/**'],
       },
     },
 

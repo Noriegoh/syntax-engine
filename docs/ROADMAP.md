@@ -123,6 +123,13 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
       cache yields identical trees.
 - [x] Pre-size loop result lists (DFA cache pre-sizing showed no measurable
       gain and was reverted).
+- [x] Sync the recovery-speed fixes from the TS engine to every target
+      (`syntax-element.ts` commit `55655a0`): every runtime template now shares
+      one recovery memo per parse instead of rebuilding it per attempt
+      (C# `55000c2`, then Java, C++, Go, TS/JS, Python, Dart, Rust, Swift).
+      Verified: all 10 targets compile and their dumps match C#.
+      The first-set pruning part is still open - it needs first-set data
+      emitted into the generated runtimes.
 
 ## Phase 3 - CLI tooling
 
@@ -252,3 +259,21 @@ Idea backlog (not committed):
       info. Regex-only overlaps are skipped as expected PEG noise, and
       repeated pattern pairs are reported once. Real findings on the default
       grammar: `/Int/i` after `/Integer/i`, `/2D/i` after `/2DArray/i`, etc.
+
+## Phase 5 - GLR parser engine (experiment: `experiment/parser-algorithm`)
+
+The GLR prototype (LALR(1) tables generated from the fluent DSL, generalized
+parsing with error recovery) is being evaluated against the PEG engine. The
+current state is a workbench option in the playground (Parser: PEG | GLR).
+The remaining work is to make it a first-class engine everywhere:
+
+- [ ] Fully incorporate the GLR engine into the TS engine
+      (`src/lib/lr-parser.ts` becomes part of the engine surface: public
+      entry point, incremental parsing, tree parity with the PEG red tree,
+      trivia and `Required` in separated lists, `Not`/`Assert` lowering).
+- [ ] Port the GLR engine to the 10 codegen targets (C#, Java, C++, Go,
+      TypeScript, JavaScript, Python, Dart, Rust, Swift): emit the LALR
+      tables from `codegen-core` and a small table-driven runtime per target,
+      with the same cross-target dump parity gate as the PEG runtimes.
+- [ ] Decide the default engine per surface (workbench, CLI, generated
+      parsers) once both are at parity, or keep both selectable.

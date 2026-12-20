@@ -704,7 +704,17 @@ func TryRecover(
 	}
 
 	if shouldRecover && len(candidateRuleIds) > 0 {
-		recoveryMemo := NewSpatialCSTIndex()
+		// Shared across attempts: each one used to rebuild what earlier
+		// scans had already explored.
+		var recoveryMemo *SpatialCSTIndex
+		if ctx != nil {
+			if ctx.RecoveryMemo == nil {
+				ctx.RecoveryMemo = NewSpatialCSTIndex()
+			}
+			recoveryMemo = ctx.RecoveryMemo
+		} else {
+			recoveryMemo = NewSpatialCSTIndex()
+		}
 		candidateCtx := NewParserContext()
 		if ctx != nil {
 			candidateCtx.Options = ctx.Options
@@ -1752,6 +1762,10 @@ type ParserContext struct {
 	// Options points at the shared defaults unless the owning
 	// IncrementalParser (or a direct caller) assigns its own.
 	Options ParserOptions
+	// RecoveryMemo holds speculative results shared by every recovery attempt
+	// of one parse (nil until the first attempt). A result depends only on
+	// rule, offset and text, so attempts reuse each other's exploration.
+	RecoveryMemo *SpatialCSTIndex
 	// __PROFILER_START__
 	// Profile collects per-element timing into ProfileRoot (see ProfilerNode).
 	Profile      bool

@@ -624,7 +624,14 @@ class ParserExtensions:
             candidateRuleIds.append(parser.RuleIdMapping.get(uid, uid))
 
         if shouldRecover and len(candidateRuleIds) > 0:
-            recoveryMemo = SpatialCSTIndex()
+            # Shared across attempts: each one used to rebuild what earlier
+            # scans had already explored.
+            if ctx is None:
+                recoveryMemo = SpatialCSTIndex()
+            else:
+                if ctx.RecoveryMemo is None:
+                    ctx.RecoveryMemo = SpatialCSTIndex()
+                recoveryMemo = ctx.RecoveryMemo
             candidateCtx = ParserContext()
             if ctx is not None:
                 candidateCtx.Options = ctx.Options
@@ -1390,6 +1397,10 @@ class ParserContext:
         # Points at the shared defaults unless the owning
         # IncrementalParser (or a direct caller) assigns its own.
         self.Options = ParserOptions.Default
+        # Speculative results shared by every recovery attempt of one parse
+        # (None until the first attempt). A result depends only on rule,
+        # offset and text, so attempts reuse each other's exploration.
+        self.RecoveryMemo = None
         # __PROFILER_START__
         # Collect per-element timing into ProfileRoot (see ProfilerNode).
         self.Profile = False

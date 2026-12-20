@@ -580,7 +580,9 @@ export class ParserExtensions {
         }
 
         if (shouldRecover && candidateRuleIds.length > 0) {
-            const recoveryMemo = new SpatialCSTIndex();
+            // Shared across attempts: each one used to rebuild what earlier
+            // scans had already explored.
+            const recoveryMemo = ctx != null ? (ctx.RecoveryMemo ??= new SpatialCSTIndex()) : new SpatialCSTIndex();
             const candidateCtx = new ParserContext();
             candidateCtx.Options = ctx?.Options ?? ParserOptions.Default;
             candidateCtx.CancellationToken = ctx?.CancellationToken ?? CancellationTokenNone;
@@ -1333,6 +1335,12 @@ export class ParserContext {
      * direct caller) assigns its own.
      */
     public Options: ParserOptions = ParserOptions.Default;
+    /**
+     * Speculative results shared by every recovery attempt of one parse
+     * (null until the first attempt). A result depends only on rule,
+     * offset and text, so attempts reuse each other's exploration.
+     */
+    public RecoveryMemo: SpatialCSTIndex | null = null;
     // __PROFILER_START__
     /** Collect per-element timing into ProfileRoot (see ProfilerNode). */
     public Profile: boolean = false;

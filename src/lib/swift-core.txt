@@ -624,7 +624,10 @@ enum ParserExtensions {
         }
 
         if shouldRecover && !candidateRuleIds.isEmpty {
-            let recoveryMemo = SpatialCSTIndex()
+            // Shared across attempts: each one used to rebuild what earlier
+            // scans had already explored.
+            if let ctx = ctx, ctx.RecoveryMemo == nil { ctx.RecoveryMemo = SpatialCSTIndex() }
+            let recoveryMemo = ctx?.RecoveryMemo ?? SpatialCSTIndex()
             let candidateCtx = ParserContext()
             candidateCtx.Options = ctx?.Options ?? ParserOptions.Default
             candidateCtx.CancellationToken = ctx?.CancellationToken ?? CancellationToken.None
@@ -1394,6 +1397,10 @@ final class ParserContext {
     /// Points at the shared defaults unless the owning
     /// IncrementalParser (or a direct caller) assigns its own.
     var Options: ParserOptions = ParserOptions.Default
+    /// Speculative results shared by every recovery attempt of one parse
+    /// (nil until the first attempt). A result depends only on rule,
+    /// offset and text, so attempts reuse each other's exploration.
+    var RecoveryMemo: SpatialCSTIndex?
     // __PROFILER_START__
     /// Collect per-element timing into ProfileRoot (see ProfilerNode).
     var Profile = false
