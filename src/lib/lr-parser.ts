@@ -700,22 +700,24 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   const MAX_INSERTION_CANDIDATES = 6;
   const MAX_INSERTION_DEPTHS = 4;
   const MAX_RECOVERY_FORKS = 1;
+  /** Failures this close to the previous one are one broken region. */
+  const STICKY_ERROR_GAP = 8;
   const EMPTY_VISITED: Set<string> = new Set();
 
   const expectedNames = (row: Map<number, LrAction>): string =>
     [...row.keys()].map(id => (id === 0 ? '$' : grammar.terminalById(id)?.name ?? String(id))).join(', ');
 
   /**
-   * Adds an error, merging it into the previous one when the regions touch or
-   * overlap: adjacent failures are one broken region, as in tree-sitter's
-   * single ERROR node.
+   * Adds an error, merging it into the previous one when the regions are
+   * close (STICKY_ERROR_GAP): nearby failures are one broken region, as in
+   * tree-sitter's single ERROR node.
    */
   const appendError = (
     errors: { offset: number; recoveredOffset: number; message: string }[],
     next: { offset: number; recoveredOffset: number; message: string },
   ): { offset: number; recoveredOffset: number; message: string }[] => {
     const last = errors[errors.length - 1];
-    if (last && next.offset <= last.recoveredOffset) {
+    if (last && next.offset <= last.recoveredOffset + STICKY_ERROR_GAP) {
       return [...errors.slice(0, -1), {
         offset: last.offset,
         recoveredOffset: Math.max(last.recoveredOffset, next.recoveredOffset),
@@ -988,6 +990,19 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       for (const { c: best } of scored) {
         const skippedWidth = best.resumeOffset - furthestHere;
         const row = table.actions.get(branch.states[best.depth])!;
+        // Nodes above the resync point are not thrown away: like tree-sitter's
+        // ERROR node, they become children of the error region, so the tree
+        // still covers the whole document.
+        const discarded = branch.nodes.slice(best.depth).flat();
+        const skippedNode = skippedWidth > 0
+          ? { type: 'skipped', children: [], value: text.slice(furthestHere, best.resumeOffset), width: skippedWidth }
+          : null;
+        const extra = [...discarded, ...(skippedNode ? [skippedNode] : [])];
+        let pending = branch.pending;
+        if (extra.length > 0) {
+          const children = pending && pending.type === 'error_node' ? [...pending.children, ...extra] : extra;
+          pending = { type: 'error_node', children, width: children.reduce((w, c) => w + c.width, 0) };
+        }
         const recoveredBranch: Branch = {
           ...cloneBranch(branch),
           states: branch.states.slice(0, best.depth + 1),
@@ -995,9 +1010,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
           // node stack in sync with the truncated states.
           nodes: branch.nodes.slice(0, best.depth),
           offset: best.resumeOffset,
-          pending: skippedWidth > 0
-            ? { type: 'error_node', children: [], value: text.slice(furthestHere, best.resumeOffset), width: skippedWidth }
-            : branch.pending,
+          pending,
           errors: appendError(branch.errors, {
             offset: furthestHere,
             recoveredOffset: best.resumeOffset,
