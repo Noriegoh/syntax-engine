@@ -765,9 +765,17 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     if (action.type === 'shift') {
       // An inserted token is zero-width and marked, so the editor can point at
       // exactly where text is missing.
-      b.nodes.push(inserted
-        ? [{ type: `missing ${term.name}`, children: [], value: '', width: 0 }]
-        : [{ type: term.name, children: [], value: text.slice(lexOffset, end), width: end - lexOffset }]);
+      if (inserted) {
+        b.nodes.push([{ type: `missing ${term.name}`, children: [], value: '', width: 0 }]);
+      } else {
+        // Trivia skipped before this token is kept in the tree as its own node,
+        // so node widths add up to the document length.
+        const triviaWidth = lexOffset - b.offset;
+        const terminal: ProtoNode = { type: term.name, children: [], value: text.slice(lexOffset, end), width: end - lexOffset };
+        b.nodes.push(triviaWidth > 0
+          ? [{ type: 'LeadingTrivia', children: [], value: text.slice(b.offset, lexOffset), width: triviaWidth }, terminal]
+          : [terminal]);
+      }
       b.states.push(action.state);
       b.offset = end;
       b.visited = EMPTY_VISITED;
