@@ -696,6 +696,8 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   const MAX_STEPS = 100_000;
   const MAX_RECOVERY_BRANCHES = 8;
   const MAX_RECOVERED_ERRORS = 16;
+  const MAX_INSERTIONS = 8;
+  const MAX_INSERTION_CANDIDATES = 6;
   const EMPTY_VISITED: Set<string> = new Set();
 
   const expectedNames = (row: Map<number, LrAction>): string =>
@@ -731,24 +733,34 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
    * Applies one action to the branch in place. Returns false when the action is
    * impossible (a cycle). Sets `accepted` for the accept action.
    */
-  const applyAction = (b: Branch, action: LrAction, term: Terminal, end: number, lexOffset: number, accepted: { value: boolean }): boolean => {
+  const applyAction = (b: Branch, action: LrAction, term: Terminal, end: number, lexOffset: number, accepted: { value: boolean }, inserted = false): boolean => {
     if (action.type === 'accept') {
       accepted.value = true;
       return true;
     }
     if (action.type === 'shift') {
-      b.nodes.push([{ type: term.name, children: [], value: text.slice(lexOffset, end), width: end - lexOffset }]);
+      // An inserted token is zero-width and marked, so the editor can point at
+      // exactly where text is missing.
+      b.nodes.push(inserted
+        ? [{ type: `missing ${term.name}`, children: [], value: '', width: 0 }]
+        : [{ type: term.name, children: [], value: text.slice(lexOffset, end), width: end - lexOffset }]);
       b.states.push(action.state);
       b.offset = end;
       b.visited = EMPTY_VISITED;
       return true;
     }
 
-    // Reduce.
+    // Reduce. Everything that can fail is checked before mutating, so a
+    // failed action leaves the branch untouched (the caller may still use it).
     const prod = action.prod;
     const count = prod.rhs.length;
-    const raw = count > 0 ? b.nodes.splice(b.nodes.length - count, count) : [];
-    if (count > 0) b.states.splice(b.states.length - count, count);
+    const gotoState = table.gotos.get(b.states[b.states.length - 1 - count])?.get(prod.lhs.id);
+    if (gotoState === undefined) return false;
+    const configKey = `${b.states.length - count + 1}:${gotoState}:${b.states[b.states.length - count] ?? -1}@${b.offset}`;
+    if (b.visited.has(configKey)) return false;
+
+    const raw = count > 0 ? b.nodes.slice(b.nodes.length - count) : [];
+    if (count > 0) { b.nodes.length -= count; b.states.length -= count; }
     let children = raw.flat();
     let width = children.reduce((w, c) => w + c.width, 0);
     // The skipped text belongs inside the next reduced node.
@@ -774,13 +786,9 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       outNodes = [{ type: prod.lhs.name, children, width }];
     }
 
-    const gotoState = table.gotos.get(b.states[b.states.length - 1])?.get(prod.lhs.id);
-    if (gotoState === undefined) return false;
     b.states.push(gotoState);
     b.nodes.push(outNodes);
     b.pending = null;
-    const configKey = `${b.states.length}:${b.states[b.states.length - 1]}:${b.states[b.states.length - 2] ?? -1}@${b.offset}`;
-    if (b.visited.has(configKey)) return false;
     if (b.visited === EMPTY_VISITED) b.visited = new Set();
     b.visited.add(configKey);
     return true;
@@ -850,19 +858,78 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
 
     let recovered: Branch[] = [];
     for (const branch of survivors) {
-      // Best resync: the smallest skip distance; deeper states win ties.
-      let best: { depth: number; resumeOffset: number; term: Terminal; end: number } | null = null;
-      for (let depth = branch.states.length - 1; depth >= 0; depth--) {
+      // Candidate resync points: the earliest match for each stack depth,
+      // from the top down, within a bounded window, plus token insertions
+      // (a missing closer can never be found by skipping text).
+      interface Candidate { depth: number; resumeOffset: number; term: Terminal; end: number; insert?: boolean }
+      const candidates: Candidate[] = [];
+      const WINDOW = 400;
+      const MAX_CANDIDATES = 12;
+      for (let depth = branch.states.length - 1; depth >= 0 && candidates.length < MAX_CANDIDATES; depth--) {
         const row = table.actions.get(branch.states[depth]);
         if (!row) continue;
-        for (let d = furthestHere; d <= text.length; d++) {
+        for (let d = furthestHere; d <= Math.min(text.length, furthestHere + WINDOW); d++) {
           const lexOffset = skipTrivia(d);
           const term = bestTerminal(row, lexOffset);
           if (!term) continue;
-          if (!best || lexOffset < best.resumeOffset) best = { depth, resumeOffset: lexOffset, term: term.term, end: term.end };
-          break; // this state's earliest resync
+          candidates.push({ depth, resumeOffset: lexOffset, term: term.term, end: term.end });
+          break;
         }
-        if (best && best.resumeOffset === furthestHere) break;
+      }
+
+      const insertions = branch.errors.filter(e => e.offset === e.recoveredOffset).length;
+      const topDepth = branch.states.length - 1;
+      const topRow = table.actions.get(branch.states[topDepth]);
+      if (topRow && insertions < MAX_INSERTIONS) {
+        let added = 0;
+        for (const termId of topRow.keys()) {
+          if (added >= MAX_INSERTION_CANDIDATES) break;
+          if (termId === 0) continue;
+          if (topRow.get(termId)?.type !== 'shift') continue;
+          const term = grammar.terminalById(termId);
+          if (!term) continue;
+          candidates.push({ depth: topDepth, resumeOffset: furthestHere, term, end: furthestHere, insert: true });
+          added++;
+        }
+      }
+
+      // Score a candidate by how far the parse continues after resuming there.
+      const PROBE_STEPS = 80;
+      const score = (c: Candidate): number => {
+        const probe: Branch = {
+          states: branch.states.slice(0, c.depth + 1),
+          nodes: branch.nodes.slice(0, c.depth),
+          offset: c.resumeOffset,
+          visited: new Set(),
+          pending: null,
+          errors: [],
+        };
+        const acc = { value: false };
+        const startAction = table.actions.get(probe.states[probe.states.length - 1])?.get(c.term.id);
+        if (!startAction) return -1;
+        if (!applyAction(probe, startAction, c.term, c.end, c.resumeOffset, acc, c.insert)) return -1;
+        for (let step = 0; step < PROBE_STEPS; step++) {
+          if (acc.value) return 1e9;
+          const row = table.actions.get(probe.states[probe.states.length - 1]);
+          if (!row) break;
+          const lex = skipTrivia(probe.offset);
+          const term = bestTerminal(row, lex);
+          if (!term) break;
+          const action = row.get(term.term.id);
+          if (!action) break;
+          if (!applyAction(probe, action, term.term, term.end, lex, acc)) break;
+        }
+        return acc.value ? 1e9 : probe.offset;
+      };
+
+      let best: Candidate | null = null;
+      let bestScore = -Infinity;
+      for (const c of candidates) {
+        const s = score(c);
+        if (s > bestScore || (s === bestScore && best && c.resumeOffset < best.resumeOffset)) {
+          best = c;
+          bestScore = s;
+        }
       }
       if (!best) continue;
 
@@ -883,7 +950,9 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         errors: [...branch.errors, {
           offset: furthestHere,
           recoveredOffset: best.resumeOffset,
-          message: `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
+          message: best.insert
+            ? `Syntax error: missing ${best.term.name}`
+            : `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
         }],
       };
       const recoveredMerged = new Map<string, number>();
@@ -891,7 +960,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       for (const action of actionList) {
         const b = recovered.length === 0 ? recoveredBranch : cloneBranch(recoveredBranch);
         const acc = { value: false };
-        if (!applyAction(b, action, best.term, best.end, best.resumeOffset, acc)) continue;
+        if (!applyAction(b, action, best.term, best.end, best.resumeOffset, acc, best.insert)) continue;
         if (acc.value) return finish(b);
         const key = b.states.join(',');
         if (!recoveredMerged.has(key)) {
@@ -948,4 +1017,8 @@ export function dumpProtoTree(node: ProtoNode | null, indent = 0): string {
   for (const child of node.children) lines.push(dumpProtoTree(child, indent + 1));
   return lines.join('\n');
 }
+
+
+
+
 
