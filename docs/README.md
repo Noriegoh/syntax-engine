@@ -205,6 +205,19 @@ npm run tauri build
 npm run build:cli
 ```
 
+### Releasing a desktop version
+
+Desktop releases are built by GitHub Actions ([release.yml](../.github/workflows/release.yml)). Pushing a version tag builds the Windows, macOS (Apple Silicon and Intel) and Linux installers, then publishes them as a GitHub release:
+
+```bash
+# 1. Bump the version in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml
+# 2. Commit the bump, then tag and push it
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+You can also start the workflow manually from the Actions tab. The installers are also built locally by `npm run tauri build` (output in `src-tauri/target/release/bundle/`).
+
 ---
 
 ## 🎯 What it is for
