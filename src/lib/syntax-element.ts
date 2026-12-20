@@ -3784,12 +3784,26 @@ export class SyntaxElement {
       forceRecover: false
     };
 
-    const recoveryMemo = new Map<string, ParseResult>();
+    // Shared across all recovery attempts of one parse: a speculative result
+    // depends only on (rule, offset, text) under the skip context, so a later
+    // attempt reuses what earlier scans already explored instead of redoing it.
+    const recoveryMemo: Map<string, ParseResult> =
+      ctx.recoveryMemo ?? (ctx.recoveryMemo = new Map<string, ParseResult>());
 
     let maxScanDep = offset;
     let i = offset;
     while (i < text.length) {
+      const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, i);
       for (const fRule of filteredCandidates) {
+        // Skip candidates that provably cannot start here (first-set pruning):
+        // a zero-width match is useless to recovery anyway, so even a nullable
+        // candidate is skipped when no alternative can consume a character.
+        const cachedFirst = (fRule as any).cachedRecoveryFirst;
+        const first: FirstInfo = cachedFirst && cachedFirst.version === SyntaxElement.grammarVersion
+          ? cachedFirst.info
+          : ((fRule as any).cachedRecoveryFirst = { version: SyntaxElement.grammarVersion, info: SyntaxElement.computeFirstInfo(fRule) }).info;
+        if (!first.unknown && SyntaxElement.firstMatches(first, text, i) === false && !triviaMayMatch) continue;
+
         const res = this.evaluateRuleSpeculative(fRule, text, i, recoveryMemo, speculativeCtx);
         if (res.dependencyLimit > maxScanDep) maxScanDep = res.dependencyLimit;
         if (res.success && (res.newOffset > i || (fRule.type === 'eof' && i === text.length))) {
