@@ -2,7 +2,7 @@
 
 A developer environment and debugger for designing **scannerless, error-resilient grammar/language parsers**, using a code-first, fluent TypeScript API.
 
-You write a grammar in TypeScript. The workbench then shows you what your parser does with real input: the tree it builds, the errors it finds, and how long it takes.
+The **SyntaxEngine Workbench** empowers language and tool creators to rapidly prototype, visualize, and debug complex context-free grammars — You write a grammar in TypeScript, The workbench shows you what your parser does with real input: the tree it builds, the errors it finds, and how long it takes.
 
 You can also export one grammar as an optimized parser for **ten languages**: C#, Java, C++, Go, TypeScript, JavaScript, Python 3, Dart, Rust and Swift. Each generated runtime is a verified 1:1 port of the C# reference runtime.
 
@@ -27,15 +27,15 @@ The syntax tree has two layers, a design popularized by Roslyn (the C# compiler)
 - **Green nodes** are immutable and store structure only (`GreenNode`): type, value, width, children. Identical subtrees are stored once in a shared cache (**hash-consing**), so they share memory. An edit never mutates a green node: only the changed path gets new nodes.
 - **Red nodes** (`RedNode`) are lightweight wrappers around a green node. They add a parent pointer and an absolute offset. They are created lazily, only for the parts of the tree you actually visit, and children are resolved on demand. Grammar labels become typed fields (`As("key")`).
 
-Why this matters: positions live only on red nodes, so after an edit no offsets need shifting in the green tree. Untouched subtrees are reused by identity (pointer equality), and comparing two trees means comparing green references. This is the same reason Roslyn's IDE can reparse a keystroke in a million-line document.
+Why this matters: positions of the source text buffer lives only on red nodes, so after an edit, no offsets need shifting in the green tree. Untouched subtrees are reused by identity (pointer equality), and comparing two trees means comparing green references. This is the same reason Roslyn's IDE can reparse a keystroke in a million-line document.
 
 ### Regex terminals compiled to DFAs
 
-Each regex rule is compiled **at code generation time**: first into an NFA, then into a **minimized DFA (Deterministic Finite Automaton)**. The DFA is emitted as a state-machine `switch` (one method per distinct pattern, shared across rules). At runtime there is no regex engine on the hot path - just table-driven character comparisons. Matching is longest-match, with first-accept handling for lazy quantifiers; very large transitions are emitted guarded by the complement of their ranges.
+Each regex rule is compiled **at code generation time**: first into an NFA (Non-Deterministic Finite Automaton), then into a **minimized DFA (Deterministic Finite Automaton)**. The DFA is emitted as a state-machine `switch` (one method per distinct pattern, shared across rules). At runtime there is no regex engine on the hot path - just table-driven character comparisons. Matching is longest-match, with first-accept handling for lazy quantifiers; very large transitions are emitted guarded by the complement of their ranges.
 
 ### The DFA cache
 
-Backtracking and speculative parsing try the same regex terminal at the same offset again and again. To avoid repeated work, every match result is cached during a parse in `ParserContext.DfaCache`, keyed by `(offset, dfa id)` packed into a single `long`. A retry becomes a dictionary hit instead of re-running the state machine. The cache lives for one parse only (so it never goes stale across edits), and you can disable it with `ParserOptions.EnableDfaCache`.
+Backtracking and speculative parsing try the same regex terminal at the same offset over and over. To avoid repeated work, every match result is cached during a parse in `ParserContext.DfaCache`, keyed by `(offset, dfa id)` packed into a single `long`. A retry becomes a dictionary hit instead of re-running the state machine. The cache lives for one parse only (so it never goes stale across edits), and you can disable it with `ParserOptions.EnableDfaCache`.
 
 ### Keyword trie and first-set dispatch
 
@@ -77,11 +77,11 @@ Incremental mode is chosen per parser (`None`, `PackratMemo`, `Convergence`, `Bo
 
 The generated runtime (and the TS engine) includes a query engine over the red tree, using a tree-sitter-style S-expression language: node patterns `(TagEntry)`, captures `@name`, descendant `..`, alternation `[(PassBlock) (TagsBlock)]`, quantifiers `* + ?`, field patterns `key: (Identifier)`, wildcards `_`, literals `"Tags"`, and predicates `(#eq? @x "text")`, `(#not-eq? ...)`, `(#match? @x "regex")`.
 
-It is built for speed. Results are cached per green node, keyed by query text plus grammar version (so a fresh `CSTQuery` per render is cheap, and untouched subtrees are never walked again). Matches are stored relative to the node, so any red-tree instance with the same green tree reuses them. Candidate traversal is lazy, and backtracking truncates one capture stack instead of copying arrays.
+It is built for speed. Results are cached per green node, keyed by query text plus grammar version (so a fresh `CSTQuery` per render is cheap, subsequent query execution are even more cheap and untouched subtrees are never walked again). Matches are stored relative to the node, so any red-tree instance with the same green tree reuses them. Candidate traversal is lazy, and backtracking truncates one capture stack instead of copying arrays.
 
 ### Multi-target code generation
 
-The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.ts`), then each target emitter formats the result into its own language. The C# runtime/emitter pair is the reference; every other target is a 1:1 port of it. `tests/gen_all_targets.ts --compile` generates all targets, compiles them, and requires every `--dump` output to match C#.
+The grammar is analyzed once (`GrammarAnalysis`, `DfaRegistry` in `codegen-core.ts`), then each target emitter formats the result into its own language (one of C#, Java, C++, Go, TS, JS, Python, Dart, Rust and Swift). The C# runtime/emitter pair is the reference; every other target is a 1:1 port of it. `tests/gen_all_targets.ts --compile` generates all targets, compiles them, and requires every `--dump` output to match C#.
 
 ---
 
