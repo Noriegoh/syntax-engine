@@ -457,14 +457,10 @@ button.cm-button:hover,
 
 
 
-/* Tab panels: hidden ones stay mounted (state is preserved), the active one
-animates in. A CSS animation restarts from 0% on every activation, unlike a
-spring interpolating from stale values (that caused a subtle flicker). */
-.panel-switch {
-  visibility: hidden;
-}
+/* Tab panels: the active one animates in. A CSS animation restarts from 0%
+on every activation, unlike a spring interpolating from stale values.
+Inactive panels are display:none (see KeepAlive in App.tsx). */
 .panel-switch.is-active {
-  visibility: visible;
   animation: panel-in 0.2s ease-out;
 }
 @keyframes panel-in {

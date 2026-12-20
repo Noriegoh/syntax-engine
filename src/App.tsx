@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import * as acorn from 'acorn';
 import { 
   FolderOpen,
@@ -81,21 +81,54 @@ function fileLabel(path: string): string {
 }
 
 /**
- * Keeps a tab's content mounted while it is inactive: hiding with
- * `visibility` (not `display: none`) preserves layout, so the editor keeps its
- * scroll position, selection and undo history across tab switches. The active
- * panel animates in through a CSS animation (see index.css) that restarts from
- * 0% on every activation.
+ * Keeps a tab's content mounted while it is inactive, so editor state
+ * (selection, undo history, component state) survives tab switches.
+ *
+ * Inactive panels are `display: none` - `visibility: hidden` is not enough
+ * because any descendant that sets `visibility: visible` would still paint.
+ * What `display: none` loses is layout-dependent state like scroll positions,
+ * so those are saved when a panel hides and restored when it shows again.
  */
-const KeepAlive: React.FC<{ active: boolean; children: React.ReactNode }> = ({ active, children }) => (
-  <div
-    className={`absolute inset-0 flex overflow-hidden panel-switch${active ? ' is-active' : ''}`}
-    aria-hidden={!active}
-    inert={!active ? true : undefined}
-  >
-    {children}
-  </div>
-);
+const KeepAlive: React.FC<{ active: boolean; children: React.ReactNode }> = ({ active, children }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const savedScrolls = useRef(new Map<Element, { top: number; left: number }>());
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    if (!active) {
+      // Save every scrolled descendant (the CodeMirror scroller included).
+      savedScrolls.current.clear();
+      const nodes: Element[] = [container, ...Array.from(container.querySelectorAll('*'))];
+      for (const node of nodes) {
+        if (node.scrollTop !== 0 || node.scrollLeft !== 0) {
+          savedScrolls.current.set(node, { top: node.scrollTop, left: node.scrollLeft });
+        }
+      }
+    } else {
+      // Restore after the browser has laid the panel out again.
+      requestAnimationFrame(() => {
+        for (const [node, position] of savedScrolls.current) {
+          if (!node.isConnected) continue;
+          node.scrollTop = position.top;
+          node.scrollLeft = position.left;
+        }
+      });
+    }
+  }, [active]);
+
+  return (
+    <div
+      ref={containerRef}
+      className={`absolute inset-0 overflow-hidden panel-switch${active ? ' is-active' : ''}`}
+      style={{ display: active ? 'flex' : 'none' }}
+      aria-hidden={!active}
+      inert={!active ? true : undefined}
+    >
+      {children}
+    </div>
+  );
+};
 
 export default function App() {
   const [grammarCode, setGrammarCode] = useState(DEFAULT_CODE);
