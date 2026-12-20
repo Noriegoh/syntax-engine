@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown, ChevronRight, Save, Plus, Trash2 } from "lucide-react";
+import {
+  Bot, User, Send, Square, Settings, Wrench, CheckCircle2, AlertCircle, ChevronDown, ChevronRight,
+  Save, Plus, Trash2, MessageSquare,
+} from "lucide-react";
 import { cn } from "../lib/utils";
 import { SyntaxElement } from "../lib/syntax-element";
 import { createAssistantTools } from "../lib/assistantTools";
 import { AssistantMessage, runAssistantTurn } from "../lib/assistant";
 import {
-  AssistantProfile, AssistantSettings, activeProfile, defaultSettings,
-  loadAssistantChat, loadAssistantSettings, newProfile, saveAssistantChat, saveAssistantSettings,
+  AssistantChats, AssistantProfile, AssistantSettings, activeChat, activeProfile, chatTitle,
+  defaultChats, defaultSettings, loadAssistantChats, loadAssistantSettings, newChat, newProfile,
+  saveAssistantChats, saveAssistantSettings,
 } from "../lib/assistantSettings";
 import { MarkdownText } from "./MarkdownText";
 
@@ -14,6 +18,8 @@ interface AssistantPanelProps {
   grammarCode: string;
   testInput: string;
   rootElement: SyntaxElement | null;
+  /** Writes new grammar code into the editor (the caller snapshots a checkpoint). */
+  onApplyGrammar: (source: string) => void;
 }
 
 /** One rendered chat entry; tool calls are flattened for display. */
@@ -27,9 +33,10 @@ const SYSTEM_PROMPT = `You are the grammar-authoring assistant inside the Syntax
 You help the user design parsers with the fluent DSL of src/lib/syntax-element.ts.
 Use your tools to ground every answer: get_grammar_source and get_test_input show what the user has,
 get_grammar_diagnostics reports static problems, parse_test_input and get_error_diagnostics try the
-grammar on the input, and read_skill returns the API guide (call it before explaining or using an API
-you are not sure about). Cite concrete diagnostics and offsets. Keep answers short and actionable.
-Format code in fenced blocks with a language tag.`;
+grammar on the input, set_grammar_source edits the grammar for the user, and read_skill returns the
+API guide (call it before explaining or using an API you are not sure about). Cite concrete
+diagnostics and offsets. Keep answers short and actionable. Format code in fenced blocks with a
+language tag.`;
 
 /** Rebuilds the visible conversation from saved messages. */
 function deriveDisplay(messages: AssistantMessage[]): DisplayItem[] {
@@ -84,9 +91,10 @@ const ToolCallCard: React.FC<{ name: string; args: string; result: string; ok: b
   );
 };
 
-export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, testInput, rootElement }) => {
+export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, testInput, rootElement, onApplyGrammar }) => {
   const [settings, setSettings] = useState<AssistantSettings>(defaultSettings);
-  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [chats, setChats] = useState<AssistantChats>(defaultChats);
+  const [stateLoaded, setStateLoaded] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [showSettings, setShowSettings] = useState(true);
   const [input, setInput] = useState('');
@@ -98,39 +106,85 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
   const nextId = useRef(1);
 
   const profile: AssistantProfile = activeProfile(settings);
+  const chat = activeChat(chats);
 
   const tools = useMemo(() => createAssistantTools({
     getRoot: () => rootElement,
     getGrammarCode: () => grammarCode,
     getTestInput: () => testInput,
-  }), [rootElement, grammarCode, testInput]);
+    applyGrammar: onApplyGrammar,
+  }), [rootElement, grammarCode, testInput, onApplyGrammar]);
 
-  // Restore the saved profiles and the saved conversation once.
+  /** Loads a saved conversation into the editor state. */
+  const showChat = (messages: AssistantMessage[]) => {
+    historyRef.current = [{ role: 'system', content: SYSTEM_PROMPT }, ...messages];
+    const items = deriveDisplay(messages);
+    nextId.current = items.length + 2;
+    setDisplay(items);
+  };
+
+  // Restore profiles and chats once.
   useEffect(() => {
     loadAssistantSettings().then(saved => {
       setSettings(saved);
-      setSettingsLoaded(true);
       if (!activeProfile(saved).model) setShowSettings(true);
     });
-    loadAssistantChat().then(messages => {
-      if (messages.length === 0) return;
-      historyRef.current = [{ role: 'system', content: SYSTEM_PROMPT }, ...messages];
-      const items = deriveDisplay(messages);
-      nextId.current = items.length + 2;
-      setDisplay(items);
+    loadAssistantChats().then(saved => {
+      setChats(saved);
+      showChat(activeChat(saved).messages);
+      setStateLoaded(true);
     });
   }, []);
+
+  // Persist both (debounced).
   useEffect(() => {
-    if (!settingsLoaded) return;
+    if (!stateLoaded) return;
     const handler = setTimeout(() => {
       saveAssistantSettings(settings).then(() => setSavedAt(Date.now()));
     }, 400);
     return () => clearTimeout(handler);
-  }, [settings, settingsLoaded]);
+  }, [settings, stateLoaded]);
+  useEffect(() => {
+    if (!stateLoaded) return;
+    const handler = setTimeout(() => saveAssistantChats(chats), 300);
+    return () => clearTimeout(handler);
+  }, [chats, stateLoaded]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [display, busy]);
+
+  /** Stores the in-memory history in the active chat. */
+  const commitChat = () => {
+    const messages = historyRef.current.filter(m => m.role !== 'system');
+    setChats(prev => ({
+      ...prev,
+      chats: prev.chats.map(c => c.id === prev.activeId
+        ? { ...c, messages, name: c.messages.length === 0 && messages.length > 0 ? chatTitle(messages) : c.name, updatedAt: Date.now() }
+        : c),
+    }));
+  };
+
+  const selectChat = (id: string) => {
+    const target = chats.chats.find(c => c.id === id);
+    if (!target) return;
+    setChats(prev => ({ ...prev, activeId: id }));
+    showChat(target.messages);
+  };
+
+  const addChat = () => {
+    const chat = newChat();
+    setChats(prev => ({ activeId: chat.id, chats: [chat, ...prev.chats] }));
+    showChat([]);
+  };
+
+  const removeChat = () => {
+    if (chats.chats.length <= 1) return;
+    const remaining = chats.chats.filter(c => c.id !== chats.activeId);
+    const next = { activeId: remaining[0].id, chats: remaining };
+    setChats(next);
+    showChat(remaining[0].messages);
+  };
 
   const updateProfile = (patch: Partial<AssistantProfile>) => {
     setSettings(s => ({
@@ -205,8 +259,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
     } finally {
       setBusy(false);
       abortRef.current = null;
-      // Persist the conversation (a failed turn dropped its dangling user message).
-      saveAssistantChat(historyRef.current);
+      commitChat();
     }
   };
 
@@ -215,7 +268,10 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
   const clear = () => {
     historyRef.current = [{ role: 'system', content: SYSTEM_PROMPT }];
     setDisplay([]);
-    saveAssistantChat([]);
+    setChats(prev => ({
+      ...prev,
+      chats: prev.chats.map(c => c.id === prev.activeId ? { ...c, messages: [], name: 'New chat', updatedAt: Date.now() } : c),
+    }));
   };
 
   const configField = (label: string, value: string, onChange: (v: string) => void, placeholder: string, secret = false) => (
@@ -235,6 +291,24 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
     <div className="flex-1 flex flex-col overflow-hidden">
       {/* Settings */}
       <div className="border-b border-white/5 bg-black/10 px-6 py-3 shrink-0">
+        {/* Chats */}
+        <div className="flex items-center gap-2 mb-2">
+          <MessageSquare className="w-3.5 h-3.5 text-slate-500" />
+          <select
+            value={chats.activeId}
+            onChange={(e) => selectChat(e.target.value)}
+            className="bg-slate-950 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono max-w-xs focus:outline-none focus:border-indigo-500/50"
+          >
+            {chats.chats.map(c => <option key={c.id} value={c.id}>{c.name}{c.messages.length === 0 ? '' : ` (${c.messages.length})`}</option>)}
+          </select>
+          <button onClick={addChat} title="New chat" className="p-1.5 rounded-lg border border-white/10 text-slate-400 hover:text-white hover:bg-white/5 transition-colors">
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={removeChat} disabled={chats.chats.length <= 1} title="Delete this chat" className="p-1.5 rounded-lg border border-white/10 text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
         <div className="flex items-center gap-3">
           <button
             onClick={() => setShowSettings(v => !v)}
@@ -275,7 +349,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
             </div>
             <p className="text-[10px] text-slate-500 leading-relaxed">
               Any OpenAI-compatible <code className="text-indigo-300">/chat/completions</code> endpoint works (Ollama, LM Studio, vLLM, OpenAI...).
-              The endpoint must allow browser requests (CORS). Profiles are saved in the app data folder (desktop) or localStorage (browser);
+              The endpoint must allow browser requests (CORS). Profiles and chats are saved in the app data folder (desktop) or localStorage (browser);
               API keys are stored in plain text.
             </p>
           </div>
@@ -288,9 +362,9 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
           {display.length === 0 && (
             <div className="flex flex-col items-center justify-center py-24 text-slate-600 gap-4 opacity-60">
               <Bot className="w-12 h-12" />
-              <p className="text-sm font-medium">Ask about your grammar - the assistant can read it, run diagnostics and try your input.</p>
+              <p className="text-sm font-medium">Ask about your grammar - the assistant can read it, run diagnostics, try your input and edit the grammar.</p>
               <div className="flex flex-wrap justify-center gap-2 text-[11px]">
-                {['Why does my grammar report errors?', 'Parse my input and explain the error', 'How do I write a separated list?'].map(s => (
+                {['Why does my grammar report errors?', 'Parse my input and explain the error', 'Fix the grammar for me'].map(s => (
                   <button key={s} onClick={() => setInput(s)} className="px-3 py-1 rounded-full border border-white/10 bg-white/5 hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors">
                     {s}
                   </button>
@@ -369,7 +443,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ grammarCode, tes
           )}
           <button
             onClick={clear}
-            title="Clear the conversation"
+            title="Clear this chat"
             className="px-3 py-2.5 rounded-xl border border-white/10 text-slate-400 hover:text-white hover:bg-white/5 transition-colors text-xs"
           >
             Clear

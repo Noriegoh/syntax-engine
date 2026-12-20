@@ -15,6 +15,8 @@ export interface AssistantToolContext {
   getRoot: () => SyntaxElement | null;
   getGrammarCode: () => string;
   getTestInput: () => string;
+  /** Replaces the grammar editor contents (the caller snapshots a checkpoint first). */
+  applyGrammar: (source: string) => void;
 }
 
 export interface AssistantTool {
@@ -122,6 +124,25 @@ export function createAssistantTools(context: AssistantToolContext): AssistantTo
       run: () => {
         const root = requireRoot();
         return formatParseErrors(parseTestInput(root, context.getTestInput()));
+      },
+    },
+    {
+      name: 'set_grammar_source',
+      description: 'Replaces the grammar code in the editor with the given complete source (the previous version is kept as a restore checkpoint). Always pass the FULL grammar, not a fragment, and explain the change afterwards.',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', description: 'The complete new grammar DSL code (it must define `root`).' },
+        },
+        required: ['source'],
+      },
+      run: (args) => {
+        const source = args.source;
+        if (typeof source !== 'string' || !source.trim()) throw new Error('set_grammar_source needs a non-empty `source` string.');
+        if (!/\broot\b/.test(source)) throw new Error('The grammar must define `root`; write the complete grammar, not a fragment.');
+        if (source === context.getGrammarCode()) return 'The grammar is unchanged (the source is identical to the editor contents).';
+        context.applyGrammar(source);
+        return `Grammar updated (${source.split('\n').length} lines). The editor recompiles it; a checkpoint of the previous version was saved.`;
       },
     },
     {

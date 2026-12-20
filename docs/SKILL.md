@@ -22,8 +22,8 @@ Unlike traditional parsers that separate lexical tokenization from syntactic par
 ### 2. Symmetrical trivia integration
 Trivia is woven between elements without cluttering the grammar:
 * **Builder call (`.Token(pattern)`):** matches default leading trivia, the pattern, then trailing trivia.
-* **Global wrapper (`Token(pattern, tokenName?)`):** creates a token marker that, inside `.Expects()` or `.Token()`, wraps the pattern with trivia handling and tags it with a token name.
-* **Field labels (`.As(name)`):** maps the last matched (non-trivia) rule's result into a typed field of the parent node. There is no separate token-name setter: token names come from `Token(pattern, "Name")` / `Regex(pattern, "Name")`.
+* **Global wrapper (`Token(pattern)`):** creates a token marker that, inside `.Expects()` or `.Token()`, wraps the pattern with trivia handling.
+* **Field labels (`.As(name)`):** maps the last matched (non-trivia) rule's result into a typed field of the parent node.
 
 ### 3. Trivia assignment (Roslyn's line rule)
 The engine never assigns trivia by itself - it matches whatever your trivia patterns match. But the convention that makes the resulting tree pleasant to consume is Roslyn's **line rule**:
@@ -63,7 +63,7 @@ This is a convention, not a requirement. A grammar may use a single broad patter
 
 Getting boundary checks and trivia skipping right is the most important part of scannerless parsing.
 
-### 1. `Token` (builder `.Token(...)` or wrapper `Token(pattern, name?)`)
+### 1. `Token` (builder `.Token(...)` or wrapper `Token(pattern)`)
 * **Core job:** injects leading/trailing trivia handling around the match, so whitespace and comments are skipped automatically.
 * **When to use:** almost always - identifiers, operators, keywords and symbols that stand as distinct tokens.
 * **Note:** a bare `.LiteralMatch(...)` or `.Literal(...)` does *not* skip trivia. Use `.Token(LiteralMatch(/Properties/i, id_exp))` or `.Token(/Properties/i)` when it should.

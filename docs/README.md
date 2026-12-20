@@ -104,9 +104,9 @@ Short version: **ANTLR** is the mature general-purpose parser generator with exc
 
 ---
 
-## 🧠 Built with long-context model analysis
+## 🧠 Built with SubQ Savant's long-context model analysis
 
-The whole project - the reference engine, the workbench, the CLI, the docs, the conformance harnesses and the ten-language runtime matrix - was built with **SubQ Savant's long-context analysis**
+The project - the reference engine, the workbench, the CLI, the docs, the conformance harnesses and the ten-language runtime matrix - was built with **SubQ Savant's long-context analysis**
 
 The scale is what matters: porting a single target requires reading the complete reference pair - [csharp-core.txt](src/lib/csharp-core.txt) (~3,100 lines, 130 KB) and [codegen-cs.ts](src/lib/codegen-cs.ts) (~2,300 lines, 105 KB) - plus the generated output (the shader parser alone is ~30,000 lines, over 1.5 MB per target), while staying consistent with every target ported before it. That is almost two megabytes of code that must be held at once to produce one faithful port. A long-context model can read all of it in a single pass instead of relying on a lossy summary of the reference, which is what keeps every target behaviorally identical rather than approximately similar.
 
@@ -118,8 +118,8 @@ The workbench is divided into two highly tailored workflows, optimized for devel
 
 ### 1. Grammar Designer View
 The primary environment for writing and mapping syntax element logic:
-*   **Live Fluent Rule Editor**: An embedded code editor featuring Prism syntax highlighting, matching helper brackets, and reactive compiling. As you change your fluent chains, the engine rebuilds.
-*   **Visual Grammar Flow**: Stagger-animated rule detail panels, visual dependency lists, and custom cross-rule references (`referencedBy` and `references`).
+*   **Live Fluent Rule Editor**: An embedded code editor featuring syntax highlighting, matching helper brackets, and reactive compiling. As you change your fluent chains, the engine rebuilds.
+*   **Visual Rule Inspector**: Stagger-animated rule detail panels, visual dependency lists, and custom cross-rule references (`referencedBy` and `references`).
 
 ### 2. Interactive Parser Playground
 A live feedback loop for pasting and checking actual source scripts:

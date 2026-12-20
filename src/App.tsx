@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as acorn from 'acorn';
-import { motion } from 'motion/react';
 import { 
   FolderOpen,
   Plus,
@@ -13,7 +12,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Save,
-  SaveAll
+  SaveAll,
+  History
 } from 'lucide-react';
 
 
@@ -29,6 +29,10 @@ import { cn } from './lib/utils';
 import { runGrammarDiagnostics, Diagnostic } from './lib/diagnostics';
 import { EXAMPLE_GRAMMARS, ExampleGrammar } from './lib/exampleGrammars';
 import { FileTarget, loadRecentFiles, openProjectFile, pushRecentFile, readProjectFile, saveProjectFile } from './lib/fileSystem';
+import { CheckpointsModal } from './components/CheckpointsModal';
+import {
+  Checkpoint, loadCheckpoints, saveCheckpoints, withCheckpoint,
+} from './lib/checkpoints';
 
 // The codegen modal pulls in every emitter and runtime template (~1.5 MB of
 // raw text), so it is loaded on demand instead of with the workbench.
@@ -78,19 +82,17 @@ function fileLabel(path: string): string {
  * Keeps a tab's content mounted while it is inactive: hiding with
  * `visibility` (not `display: none`) preserves layout, so the editor keeps its
  * scroll position, selection and undo history across tab switches. The active
- * panel still animates in with motion.
+ * panel animates in through a CSS animation (see index.css) that restarts from
+ * 0% on every activation.
  */
 const KeepAlive: React.FC<{ active: boolean; children: React.ReactNode }> = ({ active, children }) => (
-  <motion.div
-    className="absolute inset-0 flex overflow-hidden"
-    style={{ visibility: active ? 'visible' : 'hidden' }}
-    animate={active ? { opacity: 1, x: 0 } : { opacity: 0, x: -20 }}
-    transition={{ duration: 0.2, ease: 'easeOut' }}
+  <div
+    className={`absolute inset-0 flex overflow-hidden panel-switch${active ? ' is-active' : ''}`}
     aria-hidden={!active}
     inert={!active ? true : undefined}
   >
     {children}
-  </motion.div>
+  </div>
 );
 
 export default function App() {
@@ -190,6 +192,45 @@ export default function App() {
 
   // Code generation modal (all targets).
   const [showCodegenModal, setShowCodegenModal] = useState(false);
+
+  // Grammar checkpoints (diff + restore), persisted like the rest.
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  const [showCheckpoints, setShowCheckpoints] = useState(false);
+
+  useEffect(() => {
+    loadCheckpoints().then(setCheckpoints);
+  }, []);
+
+  /** Prepends a checkpoint of the current grammar and persists the list. */
+  const pushCheckpoint = (label: string) => {
+    setCheckpoints(prev => {
+      const next = withCheckpoint(prev, label, grammarCode, testInput);
+      if (next !== prev) saveCheckpoints(next);
+      return next;
+    });
+  };
+
+  const restoreCheckpoint = (checkpoint: Checkpoint) => {
+    // Keep the current state so a restore can itself be undone.
+    pushCheckpoint('Before restore');
+    setGrammarCode(checkpoint.grammar);
+    setTestInput(checkpoint.input);
+    setShowCheckpoints(false);
+  };
+
+  const deleteCheckpoint = (id: string) => {
+    setCheckpoints(prev => {
+      const next = prev.filter(c => c.id !== id);
+      saveCheckpoints(next);
+      return next;
+    });
+  };
+
+  // The assistant may edit the grammar; every edit is preceded by a checkpoint.
+  const applyGrammarFromAssistant = (source: string) => {
+    pushCheckpoint('Before assistant edit');
+    setGrammarCode(source);
+  };
   const [activeTab, setActiveTab] = useState<'designer' | 'playground' | 'assistant'>('designer');
   const [cstViewMode, setCstViewMode] = useState<'json' | 'visual' | 'query' | 'performance' | 'investigate'>('json');
   const [ruleViewMode, setRuleViewMode] = useState<'list' | 'graph'>('list');
@@ -944,6 +985,13 @@ export default function App() {
             >
               <SaveAll className="w-3.5 h-3.5" />
             </button>
+            <button 
+              onClick={() => setShowCheckpoints(true)}
+              className="px-2 py-1 text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 border-l border-white/10"
+              title="Checkpoints (diff and restore)"
+            >
+              <History className="w-3.5 h-3.5" />
+            </button>
           </div>
 
           <button 
@@ -1266,6 +1314,7 @@ export default function App() {
                 grammarCode={grammarCode}
                 testInput={testInput}
                 rootElement={rootElement}
+                onApplyGrammar={applyGrammarFromAssistant}
               />
         </KeepAlive>
       </main>
@@ -1282,6 +1331,18 @@ export default function App() {
           />
         </React.Suspense>
       )}
+
+      {/* Grammar checkpoints: diff and restore */}
+      <CheckpointsModal
+        open={showCheckpoints}
+        onClose={() => setShowCheckpoints(false)}
+        checkpoints={checkpoints}
+        currentGrammar={grammarCode}
+        currentInput={testInput}
+        onCreate={() => pushCheckpoint('Manual checkpoint')}
+        onRestore={restoreCheckpoint}
+        onDelete={deleteCheckpoint}
+      />
     </div>
   );
 }
