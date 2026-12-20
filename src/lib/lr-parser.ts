@@ -681,15 +681,21 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   }
 
   const triviaMemo = new Map<string, any>();
+  // The same offset is trivia-scanned by many branches and steps.
+  const triviaEndCache = new Map<number, number>();
   const skipTrivia = (o: number): number => {
+    const cached = triviaEndCache.get(o);
+    if (cached !== undefined) return cached;
     const trivia = SyntaxElement.defaultLeadingTrivia;
     if (trivia === undefined) return o;
     let at = o;
     for (;;) {
       const m = matchTrivia(trivia, text, at, triviaMemo);
-      if (m === null || m === at) return at;
+      if (m === null || m === at) break;
       at = m;
     }
+    triviaEndCache.set(o, at);
+    return at;
   };
 
   const MAX_BRANCHES = 256;
@@ -858,6 +864,8 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         const b = ai === 0 ? branch : cloneBranch(branch);
         if (!applyAction(b, actionList[ai], best.term, best.end, lexOffset, accepted)) continue;
         if (accepted.value) { acceptedBranch = b; break; }
+        // A single branch with a single action has nothing to merge with.
+        if (branches.length === 1 && actionList.length === 1) { next.push(b); continue; }
         const key = b.states.join(',');
         const existing = merged.get(key);
         if (existing === undefined) {
