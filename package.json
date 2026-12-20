@@ -20,6 +20,7 @@
     "lint": "tsc --noEmit",
     "test:fuzz": "tsx tests/fuzz_incremental.ts",
     "test:query": "tsx tests/query_tests.ts",
+    "test:lr": "tsx tests/lr_tests.ts",
     "test:separated": "tsx tests/separated_tests.ts",
     "test:conformance": "tsx tests/conformance_csharp.ts",
     "test:gen": "tsx tests/gen_all_targets.ts",

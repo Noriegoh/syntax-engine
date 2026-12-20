@@ -1,0 +1,637 @@
+/**
+ * Experimental LR(1) parser generated from the fluent grammar DSL.
+ *
+ * Prototype for the `experiment/parser-algorithm` branch. It lowers the
+ * element graph into productions, builds canonical LR(1) tables, and parses
+ * with a scannerless, on-demand lexer (the terminals are the grammar's own
+ * literals/regexes). Not wired into the workbench or the code generators yet.
+ *
+ * The lowering maps every PEG-flavoured construct to plain productions:
+ * - sequence / choice      -> one production / one production per alternative
+ * - optional              -> `O -> p | ??` (arrays become a permutation FSM)
+ * - zeroOrMore/oneOrMore   -> left-recursive list productions
+ * - separatedBy           -> left-recursive list with separators
+ * `Not`/`Assert` have no CFG equivalent and are rejected for now.
+ */
+import { SyntaxElement, Rule } from './syntax-element';
+
+export interface ProtoNode {
+  type: string;
+  children: ProtoNode[];
+  value?: string;
+  width: number;
+}
+
+export interface Terminal {
+  id: number;
+  key: string;
+  pattern: any;
+  name: string;
+}
+
+export interface Nonterminal {
+  id: number;
+  name: string;
+  transparent: boolean;
+  productions: Production[];
+}
+
+export type SymbolRef = { kind: 'nt'; nt: Nonterminal } | { kind: 'term'; term: Terminal };
+
+export interface Production {
+  id: number;
+  lhs: Nonterminal;
+  rhs: SymbolRef[];
+  /**
+   * 'list': gather the children into one flat node of `nodeType`, merging with
+   * a leading node of that type (separated lists and repetition loops).
+   */
+  kind?: 'list';
+  nodeType?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Grammar lowering
+// ---------------------------------------------------------------------------
+
+export class LrGrammar {
+  readonly nonterminals: Nonterminal[] = [];
+  readonly terminals = new Map<string, Terminal>();
+  readonly start: Nonterminal;
+
+  private readonly elementNts = new Map<number, Nonterminal>();
+  private readonly terminalIndex = new Map<number, Terminal>();
+  private nextNtId = 0;
+  private nextTermId = 1;
+
+  constructor(readonly root: SyntaxElement) {
+    this.start = this.lowerElement(root);
+  }
+
+  get productionCount(): number {
+    return this.nonterminals.reduce((n, nt) => n + nt.productions.length, 0);
+  }
+
+  terminalById(id: number): Terminal | undefined {
+    return this.terminalIndex.get(id);
+  }
+
+  private newNt(name: string, transparent: boolean): Nonterminal {
+    const nt: Nonterminal = { id: this.nextNtId++, name, transparent, productions: [] };
+    this.nonterminals.push(nt);
+    return nt;
+  }
+
+  private prod(lhs: Nonterminal, rhs: SymbolRef[], kind?: 'list', nodeType?: string): Production {
+    const p: Production = { id: lhs.productions.length * 1000 + lhs.id, lhs, rhs };
+    if (kind) p.kind = kind;
+    if (nodeType) p.nodeType = nodeType;
+    lhs.productions.push(p);
+    return p;
+  }
+
+  private lowerElement(el: SyntaxElement): Nonterminal {
+    const existing = this.elementNts.get(el.id);
+    if (existing) return existing;
+    const nt = this.newNt(el.name, false);
+    this.elementNts.set(el.id, nt);
+    const rhs: SymbolRef[] = [];
+    for (const rule of el.rules) {
+      if (rule.ignored) continue;
+      try {
+        rhs.push(...this.lowerRule(rule));
+      } catch (e: any) {
+        throw new Error(`${e.message} (in element '${el.name}')`);
+      }
+    }
+    this.prod(nt, rhs);
+    return nt;
+  }
+
+  private lowerRule(rule: Rule): SymbolRef[] {
+    switch (rule.type) {
+      case 'literal':
+      case 'caseInsensitiveLiteral':
+      case 'regex':
+      case 'literalMatch':
+      case 'caseInsensitiveLiteralMatch':
+      case 'eof':
+        return [{ kind: 'term', term: this.terminalFor(rule) }];
+      case 'element':
+        return [{ kind: 'nt', nt: this.lowerElement(rule.value) }];
+      case 'leadingTrivia':
+      case 'trailingTrivia':
+        // Trivia is consumed by the lexer around every terminal.
+        return [];
+      case 'choice':
+        return [{ kind: 'nt', nt: this.lowerChoice(rule.value) }];
+      case 'optional':
+        return [{ kind: 'nt', nt: this.lowerOptional(rule) }];
+      case 'zeroOrMore':
+      case 'oneOrMore':
+        return [{ kind: 'nt', nt: this.lowerLoop(rule) }];
+      case 'separatedBy':
+        return [{ kind: 'nt', nt: this.lowerSeparated(rule) }];
+      default:
+        throw new Error(`LR prototype: rule type '${rule.type}' has no CFG lowering yet`);
+    }
+  }
+
+  private lowerPattern(pattern: any): SymbolRef[] {
+    if (pattern === undefined || pattern === null) return [];
+    if (pattern.__isRequiredRule) return this.lowerPattern(pattern.pattern);
+    if (pattern.__isTokenMarker) return this.lowerPattern(pattern.pattern);
+    if (pattern instanceof SyntaxElement) return [{ kind: 'nt', nt: this.lowerElement(pattern) }];
+    if (Array.isArray(pattern)) return [{ kind: 'nt', nt: this.lowerChoice(pattern) }];
+    if (pattern.__isLiteralExp || typeof pattern === 'string' || pattern instanceof RegExp) {
+      return [{ kind: 'term', term: this.terminalFor(pattern) }];
+    }
+    throw new Error(`LR prototype: unsupported pattern ${String(pattern)}`);
+  }
+
+  private lowerChoice(alts: any): Nonterminal {
+    const list = Array.isArray(alts) ? alts : [alts];
+    const nt = this.newNt('choice', true);
+    for (const alt of list) this.prod(nt, this.lowerPattern(alt));
+    return nt;
+  }
+
+  private lowerOptional(rule: Rule): Nonterminal {
+    if (!Array.isArray(rule.value)) {
+      const nt = this.newNt('optional', true);
+      this.prod(nt, this.lowerPattern(rule.value));
+      this.prod(nt, []);
+      return nt;
+    }
+
+    // Unordered/optional list: a permutation FSM over subsets, so each
+    // alternative matches at most once, in any order. The empty production is
+    // only reachable from states that contain every Required() alternative.
+    const alts = rule.value as any[];
+    const required = rule.requiredIndices ? Array.from(rule.requiredIndices as Set<number>) : [];
+    const states: Nonterminal[] = [];
+    const count = 1 << alts.length;
+    for (let m = 0; m < count; m++) states.push(this.newNt('unordered', true));
+    for (let m = 0; m < count; m++) {
+      for (let i = 0; i < alts.length; i++) {
+        if (m & (1 << i)) continue;
+        this.prod(states[m], [...this.lowerPattern(alts[i]), { kind: 'nt', nt: states[m | (1 << i)] }]);
+      }
+      if (required.every(r => m & (1 << r))) this.prod(states[m], []);
+    }
+    return states[0];
+  }
+
+  private lowerLoop(rule: Rule): Nonterminal {
+    const nodeType = rule.type === 'zeroOrMore' ? 'zeroOrMore' : 'oneOrMore';
+    const nt = this.newNt(nodeType, false);
+    const body = this.lowerPattern(rule.value);
+    this.prod(nt, body, 'list', nodeType);
+    this.prod(nt, [{ kind: 'nt', nt }, ...body], 'list', nodeType);
+    if (rule.type === 'zeroOrMore') this.prod(nt, [], 'list', nodeType);
+    return nt;
+  }
+
+  private lowerSeparated(rule: Rule): Nonterminal {
+    const { item, separator, allowTrailing, allowLeading } = rule.value;
+    const nt = this.newNt('separatedList', true);
+    const itemSyms = this.lowerPattern(item);
+    const sepSyms = this.lowerPattern(separator);
+    this.prod(nt, itemSyms, 'list', 'zeroOrMore');
+    this.prod(nt, [{ kind: 'nt', nt }, ...sepSyms, ...itemSyms], 'list', 'zeroOrMore');
+    if (allowLeading) this.prod(nt, [...sepSyms, ...itemSyms], 'list', 'zeroOrMore');
+    if (allowTrailing) this.prod(nt, [{ kind: 'nt', nt }, ...sepSyms], 'list', 'zeroOrMore');
+    this.prod(nt, [], 'list', 'zeroOrMore');
+    return nt;
+  }
+
+  private terminalFor(pattern: any): Terminal {
+    const key = terminalKey(pattern);
+    const existing = this.terminals.get(key);
+    if (existing) return existing;
+    const term: Terminal = {
+      id: this.nextTermId++,
+      key,
+      pattern,
+      name: terminalName(pattern),
+    };
+    this.terminals.set(key, term);
+    this.terminalIndex.set(term.id, term);
+    return term;
+  }
+}
+
+function terminalKey(pattern: any): string {
+  if (pattern && pattern.__isTokenMarker) return terminalKey(pattern.pattern);
+  if (typeof pattern === 'string') return `lit:${pattern}`;
+  if (pattern instanceof RegExp) return `re:${pattern.source}/${pattern.flags}`;
+  if (pattern && pattern.__isLiteralExp) return `lm:${String(pattern.literal)}:${String(pattern.pattern)}`;
+  if (pattern && pattern.type === 'eof') return 'eof';
+  if (pattern && pattern.type !== undefined) {
+    // A Rule used directly as a terminal.
+    if (pattern.type === 'literal' || pattern.type === 'regex' || pattern.type === 'literalMatch' || pattern.type === 'caseInsensitiveLiteral' || pattern.type === 'caseInsensitiveLiteralMatch') {
+      return terminalKey(pattern.value);
+    }
+    if (pattern.type === 'eof') return 'eof';
+  }
+  return `other:${String(pattern)}`;
+}
+
+function terminalName(pattern: any): string {
+  if (pattern && pattern.__isTokenMarker) return terminalName(pattern.pattern);
+  if (typeof pattern === 'string') return `"${pattern}"`;
+  if (pattern instanceof RegExp) return pattern.source;
+  if (pattern && pattern.__isLiteralExp) return `${pattern.literal}`;
+  if (pattern && pattern.tokenName) return pattern.tokenName;
+  if (pattern && pattern.type === 'eof') return 'EOF';
+  if (pattern && pattern.type !== undefined && pattern.value !== undefined) return terminalName(pattern.value);
+  return String(pattern);
+}
+
+// ---------------------------------------------------------------------------
+// Terminal matching (the scannerless lexer)
+// ---------------------------------------------------------------------------
+
+const stickyCache = new Map<string, RegExp>();
+
+function sticky(re: RegExp): RegExp {
+  const key = `${re.source}/${re.flags}`;
+  let out = stickyCache.get(key);
+  if (!out) {
+    out = new RegExp(re.source, re.flags.replace(/[gy]/g, '') + 'y');
+    stickyCache.set(key, out);
+  }
+  return out;
+}
+
+/** Matches one terminal at the offset; returns the end offset or null. */
+export function matchTerminal(term: Terminal, text: string, offset: number): number | null {
+  const p = term.pattern;
+  if (term.key === 'eof') return offset === text.length ? offset : null;
+  if (typeof p === 'string') return text.startsWith(p, offset) ? offset + p.length : null;
+  if (p instanceof RegExp) {
+    const re = sticky(p);
+    re.lastIndex = offset;
+    const m = re.exec(text);
+    return m ? offset + m[0].length : null;
+  }
+  if (p && p.__isLiteralExp) {
+    const re = sticky(p.pattern instanceof RegExp ? p.pattern : new RegExp(p.pattern, 'y'));
+    re.lastIndex = offset;
+    const m = re.exec(text);
+    return m && m[0] === String(p.literal) ? offset + m[0].length : null;
+  }
+  if (p && p.type === 'literal') return text.startsWith(p.value, offset) ? offset + p.value.length : null;
+  if (p && p.type === 'regex' && p.value instanceof RegExp) {
+    const re = sticky(p.value);
+    re.lastIndex = offset;
+    const m = re.exec(text);
+    return m ? offset + m[0].length : null;
+  }
+  if (p && p.type === 'eof') return offset === text.length ? offset : null;
+  if (p && p.type === 'literalMatch' && p.value) {
+    const re = sticky(p.value.pattern instanceof RegExp ? p.value.pattern : new RegExp(p.value.pattern, 'y'));
+    re.lastIndex = offset;
+    const m = re.exec(text);
+    return m && m[0] === String(p.value.literal) ? offset + m[0].length : null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// LR(1) table construction
+// ---------------------------------------------------------------------------
+
+export type LrAction =
+  | { type: 'shift'; state: number }
+  | { type: 'reduce'; prod: Production }
+  | { type: 'accept' };
+
+export interface LrConflict {
+  state: number;
+  terminal: string;
+  existing: string;
+  incoming: string;
+  resolved: string;
+}
+
+export interface LrTable {
+  actions: Map<number, Map<number, LrAction>>;
+  gotos: Map<number, Map<number, number>>;
+  stateCount: number;
+  conflicts: LrConflict[];
+}
+
+interface LrItem {
+  prod: Production;
+  dot: number;
+  lookahead: Terminal;
+}
+
+/** Virtual end-of-input terminal used as the accept lookahead. */
+const EOF_TERMINAL: Terminal = { id: 0, key: '$', pattern: null, name: '$' };
+
+const itemKey = (i: LrItem) => `${i.prod.id}:${i.dot}:${i.lookahead.id}`;
+const symbolKey = (s: SymbolRef) => (s.kind === 'nt' ? `n${s.nt.id}` : `t${s.term.id}`);
+const actionLabel = (a: LrAction) =>
+  a.type === 'shift' ? `shift(${a.state})` : a.type === 'reduce' ? `reduce(p${a.prod.id})` : 'accept';
+
+export function buildLrTable(grammar: LrGrammar): LrTable {
+  // FIRST and nullable sets over nonterminals.
+  const first = new Map<number, Set<number>>();
+  const nullable = new Map<number, boolean>();
+  for (const nt of grammar.nonterminals) {
+    first.set(nt.id, new Set());
+    nullable.set(nt.id, false);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const nt of grammar.nonterminals) {
+      const set = first.get(nt.id)!;
+      for (const prod of nt.productions) {
+        let allNullable = true;
+        for (const s of prod.rhs) {
+          if (s.kind === 'term') {
+            if (!set.has(s.term.id)) { set.add(s.term.id); changed = true; }
+            allNullable = false;
+            break;
+          }
+          for (const t of first.get(s.nt.id)!) {
+            if (!set.has(t)) { set.add(t); changed = true; }
+          }
+          if (!nullable.get(s.nt.id)) { allNullable = false; break; }
+        }
+        if (allNullable && !nullable.get(nt.id)) { nullable.set(nt.id, true); changed = true; }
+      }
+    }
+  }
+
+  // A loop or list production whose body can match empty would reduce forever.
+  for (const nt of grammar.nonterminals) {
+    for (const prod of nt.productions) {
+      if (!prod.kind) continue;
+      const body = prod.rhs.filter(s => !(s.kind === 'nt' && s.nt === nt));
+      const allNullable = body.every(s => (s.kind === 'term' ? false : nullable.get(s.nt.id)));
+      if (body.length > 0 && allNullable) {
+        throw new Error(`LR prototype: '${nt.name}' has a repetition body that can match empty input (infinite reduce loop)`);
+      }
+    }
+  }
+
+  const firstOfSequence = (seq: SymbolRef[], lookahead: Terminal): Set<number> => {
+    const out = new Set<number>();
+    for (const s of seq) {
+      if (s.kind === 'term') { out.add(s.term.id); return out; }
+      for (const t of first.get(s.nt.id)!) out.add(t);
+      if (!nullable.get(s.nt.id)) return out;
+    }
+    out.add(lookahead.id);
+    return out;
+  };
+
+  const startPrime: Nonterminal = { id: -1, name: "$accept", transparent: false, productions: [] };
+  const startProd: Production = { id: -1, lhs: startPrime, rhs: [{ kind: 'nt', nt: grammar.start }] };
+
+  const closure = (items: LrItem[]): LrItem[] => {
+    const seen = new Map<string, LrItem>();
+    for (const item of items) seen.set(itemKey(item), item);
+    const queue = [...seen.values()];
+    while (queue.length) {
+      const item = queue.pop()!;
+      const sym = item.prod.rhs[item.dot];
+      if (!sym || sym.kind !== 'nt') continue;
+      const rest = item.prod.rhs.slice(item.dot + 1);
+      const lookaheads = firstOfSequence(rest, item.lookahead);
+      for (const prod of sym.nt.productions) {
+        for (const la of lookaheads) {
+          const laTerm = la === 0 ? EOF_TERMINAL : grammar.terminalById(la)!;
+          const next: LrItem = { prod, dot: 0, lookahead: laTerm };
+          const key = itemKey(next);
+          if (!seen.has(key)) { seen.set(key, next); queue.push(next); }
+        }
+      }
+    }
+    return [...seen.values()];
+  };
+
+  const states: LrItem[][] = [];
+  const stateIndex = new Map<string, number>();
+  const stateKey = (items: LrItem[]) => items.map(itemKey).sort().join('|');
+  const addState = (items: LrItem[]): number => {
+    const key = stateKey(items);
+    const existing = stateIndex.get(key);
+    if (existing !== undefined) return existing;
+    const id = states.length;
+    states.push(items);
+    stateIndex.set(key, id);
+    return id;
+  };
+
+  addState(closure([{ prod: startProd, dot: 0, lookahead: EOF_TERMINAL }]));
+
+  const transitions = new Map<number, Map<string, number>>(); // state -> symbolKey -> state
+  for (let i = 0; i < states.length; i++) {
+    const items = states[i];
+    const bySymbol = new Map<string, { sym: SymbolRef; items: LrItem[] }>();
+    for (const item of items) {
+      const sym = item.prod.rhs[item.dot];
+      if (!sym) continue;
+      const key = symbolKey(sym);
+      let entry = bySymbol.get(key);
+      if (!entry) { entry = { sym, items: [] }; bySymbol.set(key, entry); }
+      entry.items.push({ ...item, dot: item.dot + 1 });
+    }
+    const row = new Map<string, number>();
+    transitions.set(i, row);
+    for (const [key, entry] of bySymbol) {
+      row.set(key, addState(closure(entry.items)));
+    }
+  }
+
+  const actions = new Map<number, Map<number, LrAction>>();
+  const gotos = new Map<number, Map<number, number>>();
+  const conflicts: LrConflict[] = [];
+
+  for (let i = 0; i < states.length; i++) {
+    const row = new Map<number, LrAction>();
+    actions.set(i, row);
+    const trans = transitions.get(i)!;
+    for (const item of states[i]) {
+      const sym = item.prod.rhs[item.dot];
+      let incoming: LrAction | null = null;
+      if (sym) {
+        if (sym.kind === 'term') incoming = { type: 'shift', state: trans.get(symbolKey(sym))! };
+      } else if (item.prod === startProd) {
+        incoming = { type: 'accept' };
+      } else {
+        incoming = { type: 'reduce', prod: item.prod };
+      }
+      if (!incoming) continue;
+      const termId = sym && sym.kind === 'term' ? sym.term.id : item.lookahead.id;
+      const existing = row.get(termId);
+      if (!existing) { row.set(termId, incoming); continue; }
+      if (actionLabel(existing) === actionLabel(incoming)) continue;
+
+      // Resolve: accept > shift > the earlier production (PEG alternative order).
+      let resolved: LrAction;
+      if (existing.type === 'accept') resolved = existing;
+      else if (incoming.type === 'accept') resolved = incoming;
+      else if (existing.type === 'shift') resolved = existing;
+      else if (incoming.type === 'shift') resolved = incoming;
+      else resolved = existing.prod.id <= incoming.prod.id ? existing : incoming;
+      row.set(termId, resolved);
+      conflicts.push({
+        state: i,
+        terminal: termId === 0 ? '$' : (grammar.terminalById(termId)?.name ?? String(termId)),
+        existing: actionLabel(existing),
+        incoming: actionLabel(incoming),
+        resolved: actionLabel(resolved),
+      });
+    }
+    // GOTO entries.
+    const gotoRow = new Map<number, number>();
+    gotos.set(i, gotoRow);
+    for (const nt of grammar.nonterminals) {
+      const target = trans.get(`n${nt.id}`);
+      if (target !== undefined) gotoRow.set(nt.id, target);
+    }
+  }
+
+  return { actions, gotos, stateCount: states.length, conflicts };
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+export interface LrParseResult {
+  ok: boolean;
+  node: ProtoNode | null;
+  offset: number;
+  error?: string;
+}
+
+export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrParseResult {
+  const stateStack = [0];
+  const nodeStack: ProtoNode[][] = [];
+  let offset = 0;
+  const maxSteps = 2_000_000;
+
+  const skipTrivia = (o: number): number => {
+    const trivia = SyntaxElement.defaultLeadingTrivia;
+    if (trivia === undefined) return o;
+    // Reuse the grammar's own terminal matching for the trivia pattern.
+    let at = o;
+    for (;;) {
+      const m = matchTrivia(trivia, text, at);
+      if (m === null || m === at) return at;
+      at = m;
+    }
+  };
+
+  for (let step = 0; step < maxSteps; step++) {
+    const state = stateStack[stateStack.length - 1];
+    const row = table.actions.get(state)!;
+    const lexOffset = skipTrivia(offset);
+
+    // On-demand lexing: choose the best terminal among those the state expects.
+    let best: { term: Terminal; end: number } | null = null;
+    for (const termId of row.keys()) {
+      const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId)!;
+      if (!term) continue;
+      if (termId === 0) {
+        if (lexOffset === text.length && (!best || best.end === lexOffset)) best = { term, end: lexOffset };
+        continue;
+      }
+      const end = matchTerminal(term, text, lexOffset);
+      if (end === null) continue;
+      if (!best || end > best.end || (end === best.end && term.key === 'eof')) best = { term, end };
+    }
+
+    if (!best) {
+      const expected = [...row.keys()]
+        .map(id => (id === 0 ? '$' : grammar.terminalById(id)?.name ?? String(id)))
+        .join(', ');
+      return { ok: false, node: null, offset: lexOffset, error: `unexpected input at ${lexOffset}: ${JSON.stringify(text.slice(lexOffset, lexOffset + 20))} (expected ${expected})` };
+    }
+
+    const action = row.get(best.term.id)!;
+    if (action.type === 'shift') {
+      const width = best.end - lexOffset;
+      const value = text.slice(lexOffset, best.end);
+      nodeStack.push([{ type: best.term.name, children: [], value, width }]);
+      stateStack.push(action.state);
+      offset = best.end;
+    } else if (action.type === 'reduce') {
+      const prod = action.prod;
+      const count = prod.rhs.length;
+      const raw = count > 0 ? nodeStack.splice(nodeStack.length - count, count) : [];
+      if (count > 0) stateStack.splice(stateStack.length - count, count);
+      const children = raw.flat();
+      const width = children.reduce((w, c) => w + c.width, 0);
+
+      let out: ProtoNode[];
+      if (prod.kind === 'list') {
+        const nodeType = prod.nodeType ?? 'list';
+        const lead = children[0];
+        if (lead && lead.type === nodeType) {
+          out = [{ type: nodeType, children: [...lead.children, ...children.slice(1)], width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0) }];
+        } else if (children.length > 0) {
+          out = [{ type: nodeType, children, width }];
+        } else {
+          out = [];
+        }
+      } else if (prod.lhs.transparent) {
+        out = children;
+      } else {
+        out = [{ type: prod.lhs.name, children, width }];
+      }
+      nodeStack.push(out);
+      const gotoState = table.gotos.get(stateStack[stateStack.length - 1])!.get(prod.lhs.id);
+      if (gotoState === undefined) {
+        return { ok: false, node: null, offset, error: `internal: no goto for ${prod.lhs.name}` };
+      }
+      stateStack.push(gotoState);
+    } else {
+      const top = nodeStack[nodeStack.length - 1] ?? [];
+      return { ok: true, node: top[0] ?? null, offset };
+    }
+  }
+  return { ok: false, node: null, offset, error: 'step limit exceeded (possible empty-match loop)' };
+}
+
+/** Matches the trivia pattern with the same terminal rules as the grammar. */
+function matchTrivia(trivia: any, text: string, offset: number): number | null {
+  if (typeof trivia === 'string') return text.startsWith(trivia, offset) ? offset + trivia.length : null;
+  if (trivia instanceof RegExp) {
+    const re = sticky(trivia);
+    re.lastIndex = offset;
+    const m = re.exec(text);
+    return m && m[0].length > 0 ? offset + m[0].length : null;
+  }
+  if (trivia instanceof SyntaxElement) {
+    // Element trivia: approximate with its literal/regex leaves.
+    for (const rule of trivia.rules) {
+      if (rule.type === 'literal') {
+        const v = String(rule.value);
+        if (text.startsWith(v, offset)) return offset + v.length;
+      } else if (rule.type === 'regex' && rule.value instanceof RegExp) {
+        const re = sticky(rule.value);
+        re.lastIndex = offset;
+        const m = re.exec(text);
+        if (m && m[0].length > 0) return offset + m[0].length;
+      }
+    }
+  }
+  return null;
+}
+
+/** Indented text dump of a prototype tree, for debugging. */
+export function dumpProtoTree(node: ProtoNode | null, indent = 0): string {
+  if (!node) return '<null>';
+  const lines = [`${'  '.repeat(indent)}${node.type} [${node.width}]${node.value !== undefined && node.children.length === 0 ? ` ${JSON.stringify(node.value)}` : ''}`];
+  for (const child of node.children) lines.push(dumpProtoTree(child, indent + 1));
+  return lines.join('\n');
+}
+
