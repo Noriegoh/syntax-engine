@@ -123,11 +123,13 @@ invariants, bug log, perf history) is captured in `CODEGEN-GUIDE.md`.
       cache yields identical trees.
 - [x] Pre-size loop result lists (DFA cache pre-sizing showed no measurable
       gain and was reverted).
-- [ ] Sync the recovery-speed fixes from the TS engine to every target
-      (`syntax-element.ts` commit `55655a0`; the C# reference is done in
-      `55000c2`, the other 8 templates still need the shared recovery memo).
-      The first-set pruning part needs first-set data emitted into the
-      generated runtimes first.
+- [x] Sync the recovery-speed fixes from the TS engine to every target
+      (`syntax-element.ts` commit `55655a0`): every runtime template now shares
+      one recovery memo per parse instead of rebuilding it per attempt
+      (C# `55000c2`, then Java, C++, Go, TS/JS, Python, Dart, Rust, Swift).
+      Verified: all 10 targets compile and their dumps match C#.
+      The first-set pruning part is still open - it needs first-set data
+      emitted into the generated runtimes.
 
 ## Phase 3 - CLI tooling
 
