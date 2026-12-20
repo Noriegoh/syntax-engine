@@ -698,11 +698,32 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   const MAX_RECOVERED_ERRORS = 16;
   const MAX_INSERTIONS = 8;
   const MAX_INSERTION_CANDIDATES = 6;
+  const MAX_INSERTION_DEPTHS = 4;
   const MAX_RECOVERY_FORKS = 1;
   const EMPTY_VISITED: Set<string> = new Set();
 
   const expectedNames = (row: Map<number, LrAction>): string =>
     [...row.keys()].map(id => (id === 0 ? '$' : grammar.terminalById(id)?.name ?? String(id))).join(', ');
+
+  /**
+   * Adds an error, merging it into the previous one when the regions touch or
+   * overlap: adjacent failures are one broken region, as in tree-sitter's
+   * single ERROR node.
+   */
+  const appendError = (
+    errors: { offset: number; recoveredOffset: number; message: string }[],
+    next: { offset: number; recoveredOffset: number; message: string },
+  ): { offset: number; recoveredOffset: number; message: string }[] => {
+    const last = errors[errors.length - 1];
+    if (last && next.offset <= last.recoveredOffset) {
+      return [...errors.slice(0, -1), {
+        offset: last.offset,
+        recoveredOffset: Math.max(last.recoveredOffset, next.recoveredOffset),
+        message: last.message,
+      }];
+    }
+    return [...errors, next];
+  };
 
   /** The longest terminal match among the terminals this state expects. */
   const bestTerminal = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number } | null => {
@@ -865,7 +886,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         : children.length > 0 ? { type: 'incomplete', children, width } : null;
       const errors = best.errors.length > 0 && best.errors[best.errors.length - 1].offset === best.offset
         ? best.errors
-        : [...best.errors, { offset: best.offset, recoveredOffset: best.offset, message: 'Unexpected end of input' }];
+        : appendError(best.errors, { offset: best.offset, recoveredOffset: best.offset, message: 'Unexpected end of input' });
       return { ok: true, node, offset: best.offset, forks, merges, errors };
     }
 
@@ -902,18 +923,24 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       }
 
       const insertions = branch.errors.filter(e => e.offset === e.recoveredOffset).length;
-      const topDepth = branch.states.length - 1;
-      const topRow = table.actions.get(branch.states[topDepth]);
-      if (topRow && insertions < MAX_INSERTIONS) {
+      if (insertions < MAX_INSERTIONS) {
         let added = 0;
-        for (const termId of topRow.keys()) {
-          if (added >= MAX_INSERTION_CANDIDATES) break;
-          if (termId === 0) continue;
-          if (topRow.get(termId)?.type !== 'shift') continue;
-          const term = grammar.terminalById(termId);
-          if (!term) continue;
-          candidates.push({ depth: topDepth, resumeOffset: furthestHere, term, end: furthestHere, insert: true });
-          added++;
+        // Insertions at several depths: a missing opener (e.g. `SubShader {`)
+        // belongs to an enclosing construct, not to the top of the stack.
+        for (let depth = branch.states.length - 1; depth >= Math.max(0, branch.states.length - MAX_INSERTION_DEPTHS) && added < MAX_INSERTION_CANDIDATES; depth--) {
+          const row = table.actions.get(branch.states[depth]);
+          if (!row) continue;
+          let perDepth = 0;
+          for (const termId of row.keys()) {
+            if (perDepth >= 2 || added >= MAX_INSERTION_CANDIDATES) break;
+            if (termId === 0) continue;
+            if (row.get(termId)?.type !== 'shift') continue;
+            const term = grammar.terminalById(termId);
+            if (!term) continue;
+            candidates.push({ depth, resumeOffset: furthestHere, term, end: furthestHere, insert: true });
+            perDepth++;
+            added++;
+          }
         }
       }
 
@@ -971,13 +998,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
           pending: skippedWidth > 0
             ? { type: 'error_node', children: [], value: text.slice(furthestHere, best.resumeOffset), width: skippedWidth }
             : branch.pending,
-          errors: [...branch.errors, {
+          errors: appendError(branch.errors, {
             offset: furthestHere,
             recoveredOffset: best.resumeOffset,
             message: best.insert
               ? `Syntax error: missing ${best.term.name}`
               : `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
-          }],
+          }),
         };
         const actionList = table.actionLists.get(recoveredBranch.states[recoveredBranch.states.length - 1])?.get(best.term.id) ?? [];
         for (let ai = 0; ai < actionList.length; ai++) {
@@ -1041,6 +1068,9 @@ export function dumpProtoTree(node: ProtoNode | null, indent = 0): string {
   for (const child of node.children) lines.push(dumpProtoTree(child, indent + 1));
   return lines.join('\n');
 }
+
+
+
 
 
 
