@@ -43,6 +43,7 @@ import { DEFAULT_CODE } from './lib/defaultTemplates';
 import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
 import { AssistantPanel } from './components/AssistantPanel';
+import { LrGrammar, buildLrTable, parseLr } from './lib/lr-parser';
 import { GrammarCodeMirror } from './components/GrammarCodeMirror';
 import { SkillGuide } from './components/SkillGuide';
 
@@ -375,6 +376,11 @@ export default function App() {
   };
 
   const [incrementalMode, setIncrementalMode] = useState<IncrementalMode>(IncrementalMode.Both);
+  // Which parsing engine the playground uses. PEG is the shipped engine; GLR
+  // is the experiment on this branch (LALR tables + error recovery).
+  const [parserEngine, setParserEngine] = useState<'peg' | 'glr'>('peg');
+  // LALR tables are expensive to build, so they are cached per compiled grammar.
+  const glrCacheRef = useRef<{ root: SyntaxElement; grammar: LrGrammar; table: any } | null>(null);
   const [lastConverged, setLastConverged] = useState<boolean>(false);
   const [cacheStats, setCacheStats] = useState<{ hits: number; misses: number; size: number } | null>(null);
   const [parseDuration, setParseDuration] = useState<number>(0);
@@ -808,6 +814,35 @@ export default function App() {
     // activeTab stays in the deps, so entering the playground parses then.
     if (activeTab !== 'playground') return;
 
+    if (rootElement && parserEngine === 'glr') {
+      // GLR experiment: build (once per grammar) the LALR table, then parse.
+      const startTime = performance.now();
+      let entry = glrCacheRef.current;
+      if (!entry || entry.root !== rootElement) {
+        const grammar = new LrGrammar(rootElement);
+        entry = { root: rootElement, grammar, table: buildLrTable(grammar) };
+        glrCacheRef.current = entry;
+      }
+      const res = parseLr(entry.grammar, entry.table, debouncedTestInput);
+      setParseDuration(performance.now() - startTime);
+      setLastConverged(false);
+      setRecoveredErrors((res.errors ?? []).map(e => ({
+        offset: e.offset, recoveredOffset: e.recoveredOffset, message: e.message, ruleId: 0,
+      })) as any);
+      setCacheStats(null);
+      setExpectedRulesByOffset({});
+      setExpectedRules([]);
+      if (res.ok) {
+        setParseError(null);
+        setParseResult(res.node);
+        latestCSTRef.current = res.node as any;
+      } else {
+        setParseError({ message: res.error ?? 'Parsing failed', offset: res.offset });
+        setParseResult(null);
+      }
+      return;
+    }
+
     if (rootElement) {
       const startTime = performance.now();
       const isPerformanceActive = cstViewMode === 'performance';
@@ -876,7 +911,7 @@ export default function App() {
       setRecoveredErrors([]);
       setCacheStats(null);
     }
-  }, [debouncedTestInput, rootElement, incrementalMode, activeTab, cstViewMode]);
+  }, [debouncedTestInput, rootElement, incrementalMode, activeTab, cstViewMode, parserEngine]);
 
   const getLineAndCol = (text: string, offset: number) => {
     const lines = text.slice(0, Math.min(text.length, offset)).split("\n");
@@ -1328,6 +1363,8 @@ export default function App() {
               lastConverged={lastConverged}
               incrementalMode={incrementalMode}
               setIncrementalMode={setIncrementalMode}
+              parserEngine={parserEngine}
+              setParserEngine={setParserEngine}
               parseDuration={parseDuration}
               cacheStats={cacheStats}
               parseError={parseError}

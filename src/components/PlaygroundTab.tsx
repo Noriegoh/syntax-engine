@@ -24,6 +24,8 @@ interface PlaygroundTabProps {
   lastConverged: boolean;
   incrementalMode: IncrementalMode;
   setIncrementalMode: (mode: IncrementalMode) => void;
+  parserEngine: 'peg' | 'glr';
+  setParserEngine: (engine: 'peg' | 'glr') => void;
   parseDuration: number;
   cacheStats: any;
   parseError: any;
@@ -72,6 +74,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   lastConverged,
   incrementalMode,
   setIncrementalMode,
+  parserEngine,
+  setParserEngine,
   parseDuration,
   cacheStats,
   parseError,
@@ -195,6 +199,35 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               </button>
               <h3 className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Test Input</h3>
               
+              {/* Parser engine: PEG (default) or the GLR experiment */}
+              <div className="flex items-center gap-1 bg-white/5 border border-white/10 p-0.5 rounded-md">
+                  <span className="px-1.5 text-[7px] font-bold text-slate-500 uppercase tracking-wider select-none">Parser:</span>
+                  <button
+                    onClick={() => setParserEngine('peg')}
+                    className={cn(
+                      "px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded transition-all duration-150 border",
+                      parserEngine === 'peg'
+                        ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400"
+                        : "border-transparent text-slate-500 hover:text-slate-300"
+                    )}
+                    title="PEG: the shipped engine (recursive descent, packrat, convergence)"
+                  >
+                    PEG
+                  </button>
+                  <button
+                    onClick={() => { setParserEngine('glr'); setCstViewMode('json'); }}
+                    className={cn(
+                      "px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded transition-all duration-150 border",
+                      parserEngine === 'glr'
+                        ? "bg-violet-500/10 border-violet-500/20 text-violet-400"
+                        : "border-transparent text-slate-500 hover:text-slate-300"
+                    )}
+                    title="GLR: LALR(1) tables with generalized parsing and error recovery (experiment)"
+                  >
+                    GLR
+                  </button>
+                </div>
+
               {/* Incremental Parser Options Mode Selector (None = full parse) */}
               <div className="flex items-center gap-1 bg-white/5 border border-white/10 p-0.5 rounded-md">
                   <span className="px-1.5 text-[7px] font-bold text-slate-500 uppercase tracking-wider select-none">Mode:</span>
