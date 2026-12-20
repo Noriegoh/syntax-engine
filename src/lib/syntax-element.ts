@@ -1799,14 +1799,16 @@ export class SyntaxElement {
   }
 
   getHierarchy(visited = new Set<number>()): any {
+    // One shared set for the whole walk: a grammar is a graph, so expanding
+    // each element once keeps the hierarchy linear. Expanding per path is
+    // exponential on interconnected grammars and freezes the workbench.
     if (visited.has(this.id)) return { name: this.name, id: this.id, isLoop: true };
-    const nextVisited = new Set(visited);
-    nextVisited.add(this.id);
-    
+    visited.add(this.id);
+
     const mapVal = (item: any): any => {
       if (!item) return item;
       if (item instanceof SyntaxElement) {
-        return item.getHierarchy(nextVisited);
+        return item.getHierarchy(visited);
       }
       if (Array.isArray(item)) {
         return item.map(mapVal);
