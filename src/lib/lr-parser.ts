@@ -572,13 +572,21 @@ export interface LrParseResult {
   /** GLR statistics: branches forked and branches merged. */
   forks?: number;
   merges?: number;
+  /** Recovered errors: where the parser skipped text and where it resumed. */
+  errors?: { offset: number; recoveredOffset: number; message: string }[];
 }
 
+/**
 /**
  * GLR driver: keeps a set of parse branches. Branches fork on table conflicts
  * and merge when they reach the same state stack (ambiguity packing keeps the
  * first). A no-progress guard drops reductions that repeat the same production
  * at the same offset, which is what makes nullable loop bodies terminate.
+ *
+ * On a dead end, panic-mode recovery resumes the furthest branches: it skips
+ * text until the parser state expects a terminal that matches, records a
+ * recovered error, and continues. Unlike PEG recovery, this never re-parses
+ * candidates speculatively - it only tests the expected terminal set.
  */
 export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrParseResult {
   interface Branch {
@@ -591,8 +599,12 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
      * nothing), so that successor is dropped.
      */
     visited: Set<string>;
+    /** Skipped text not yet attached to the tree. */
+    pending: ProtoNode | null;
+    errors: { offset: number; recoveredOffset: number; message: string }[];
   }
 
+  const triviaMemo = new Map<string, any>();
   const skipTrivia = (o: number): number => {
     const trivia = SyntaxElement.defaultLeadingTrivia;
     if (trivia === undefined) return o;
@@ -603,137 +615,193 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       at = m;
     }
   };
-  const triviaMemo = new Map<string, any>();
 
   const MAX_BRANCHES = 256;
   const MAX_STEPS = 100_000;
+  const MAX_RECOVERY_BRANCHES = 8;
 
-  let branches: Branch[] = [{ states: [0], nodes: [], offset: 0, visited: new Set(['0@0']) }];
+  const expectedNames = (row: Map<number, LrAction>): string =>
+    [...row.keys()].map(id => (id === 0 ? '$' : grammar.terminalById(id)?.name ?? String(id))).join(', ');
+
+  /** The longest terminal match among the terminals this state expects. */
+  const bestTerminal = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number } | null => {
+    let best: { term: Terminal; end: number } | null = null;
+    for (const termId of row.keys()) {
+      const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId);
+      if (!term) continue;
+      if (termId === 0) {
+        if (lexOffset === text.length && !best) best = { term, end: lexOffset };
+        continue;
+      }
+      const end = matchTerminal(term, text, lexOffset);
+      if (end === null) continue;
+      if (!best || end > best.end || (end === best.end && term.key === 'eof')) best = { term, end };
+    }
+    return best;
+  };
+
+  /** Applies every action the table lists for one terminal in one branch. */
+  const applyActions = (branch: Branch, term: Terminal, end: number, lexOffset: number, merged: Map<string, number>, out: Branch[]): boolean => {
+    const state = branch.states[branch.states.length - 1];
+    const actionList = table.actionLists.get(state)?.get(term.id) ?? [];
+    let accepted = false;
+    for (const action of actionList) {
+      let successor: Branch | null = null;
+
+      if (action.type === 'shift') {
+        const value = text.slice(lexOffset, end);
+        successor = {
+          states: [...branch.states, action.state],
+          nodes: [...branch.nodes, [{ type: term.name, children: [], value, width: end - lexOffset }]],
+          offset: end,
+          visited: branch.visited,
+          pending: branch.pending,
+          errors: branch.errors,
+        };
+      } else if (action.type === 'reduce') {
+        const prod = action.prod;
+        const count = prod.rhs.length;
+        const states = count > 0 ? branch.states.slice(0, branch.states.length - count) : [...branch.states];
+        const raw = count > 0 ? branch.nodes.slice(branch.nodes.length - count) : [];
+        let children = raw.flat();
+        let width = children.reduce((w, c) => w + c.width, 0);
+        // The skipped text belongs inside the next reduced node.
+        if (branch.pending) {
+          children = [branch.pending, ...children];
+          width += branch.pending.width;
+        }
+
+        let outNodes: ProtoNode[];
+        if (prod.kind === 'list') {
+          const nodeType = prod.nodeType ?? 'list';
+          const lead = children[0];
+          if (lead && lead.type === nodeType) {
+            outNodes = [{ type: nodeType, children: [...lead.children, ...children.slice(1)], width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0) }];
+          } else if (children.length > 0) {
+            outNodes = [{ type: nodeType, children, width }];
+          } else {
+            outNodes = [];
+          }
+        } else if (prod.lhs.transparent) {
+          outNodes = children;
+        } else {
+          outNodes = [{ type: prod.lhs.name, children, width }];
+        }
+
+        const gotoState = table.gotos.get(states[states.length - 1])?.get(prod.lhs.id);
+        if (gotoState === undefined) continue;
+        const nextStates = [...states, gotoState];
+        const configKey = `${nextStates.join(',')}@${branch.offset}`;
+        if (branch.visited.has(configKey)) continue; // cycle: no progress
+        successor = {
+          states: nextStates,
+          nodes: [...branch.nodes.slice(0, branch.nodes.length - count), outNodes],
+          offset: branch.offset,
+          visited: new Set([...branch.visited, configKey]),
+          pending: null,
+          errors: branch.errors,
+        };
+      } else {
+        accepted = true;
+        continue;
+      }
+
+      if (!successor) continue;
+      const key = successor.states.join(',');
+      const existing = merged.get(key);
+      if (existing === undefined) {
+        merged.set(key, out.length);
+        out.push(successor);
+      } else if (successor.offset > out[existing].offset) {
+        out[existing] = successor;
+      } else {
+        merges++;
+      }
+    }
+    return accepted;
+  };
+
+  let branches: Branch[] = [{ states: [0], nodes: [], offset: 0, visited: new Set(['0@0']), pending: null, errors: [] }];
   let furthest = 0;
-  let expectedAtFurthest = new Set<string>();
   let forks = 0;
   let merges = 0;
 
+  const finish = (b: Branch): LrParseResult => {
+    let node = b.nodes[b.nodes.length - 1]?.[0] ?? null;
+    if (node && b.pending) {
+      node = { ...node, children: [b.pending, ...node.children], width: node.width + b.pending.width };
+    }
+    return { ok: true, node, offset: b.offset, forks, merges, errors: b.errors };
+  };
+
   for (let step = 0; step < MAX_STEPS; step++) {
     const next: Branch[] = [];
-    const seen = new Map<string, number>(); // state-stack key -> index in next
-    let progressed = false;
+    const merged = new Map<string, number>();
     let accepted: Branch | null = null;
-    const expectedHere = new Set<string>();
 
     for (const branch of branches) {
       const state = branch.states[branch.states.length - 1];
       const row = table.actions.get(state);
       if (!row) continue;
       const lexOffset = skipTrivia(branch.offset);
-      if (lexOffset > furthest) { furthest = lexOffset; expectedAtFurthest = new Set(); }
+      furthest = Math.max(furthest, lexOffset);
+      const best = bestTerminal(row, lexOffset);
+      if (!best) continue;
+      if (applyActions(branch, best.term, best.end, lexOffset, merged, next)) accepted = branch;
+    }
 
-      // On-demand lexing: the best terminal among those this state expects.
-      let best: { term: Terminal; end: number } | null = null;
-      for (const termId of row.keys()) {
-        const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId);
-        if (!term) continue;
-        if (termId === 0) {
-          if (lexOffset === text.length && (!best || best.end === lexOffset)) best = { term, end: lexOffset };
-          continue;
-        }
-        const end = matchTerminal(term, text, lexOffset);
-        if (end === null) continue;
-        if (!best || end > best.end || (end === best.end && term.key === 'eof')) best = { term, end };
-      }
-      if (!best) {
-        for (const termId of row.keys()) expectedHere.add(termId === 0 ? '$' : grammar.terminalById(termId)?.name ?? String(termId));
-        if (lexOffset >= furthest) { furthest = Math.max(furthest, lexOffset); expectedAtFurthest = new Set(expectedHere); }
-        continue;
-      }
+    if (accepted) return finish(accepted);
 
-      const actionList = table.actionLists.get(state)?.get(best.term.id) ?? [];
-      for (const action of actionList) {
-        let successor: Branch | null = null;
+    if (next.length > 0) {
+      forks += Math.max(0, next.length - branches.length);
+      branches = next.length > MAX_BRANCHES ? next.slice(0, MAX_BRANCHES) : next;
+      continue;
+    }
 
-        if (action.type === 'shift') {
-          progressed = true;
-          const value = text.slice(lexOffset, best.end);
-          successor = {
-            states: [...branch.states, action.state],
-            nodes: [...branch.nodes, [{ type: best.term.name, children: [], value, width: best.end - lexOffset }]],
-            offset: best.end,
-            visited: branch.visited,
-          };
-        } else if (action.type === 'reduce') {
-          const prod = action.prod;
-          progressed = true;
+    // ---- Panic-mode recovery ----
+    // Resume the furthest branches by skipping text until the state expects a
+    // terminal that matches there.
+    const lexOffsets = branches.map(b => skipTrivia(b.offset));
+    const furthestHere = Math.max(...lexOffsets, furthest);
+    const survivors = branches
+      .filter(b => skipTrivia(b.offset) === furthestHere)
+      .sort((a, b) => b.states.length - a.states.length)
+      .slice(0, MAX_RECOVERY_BRANCHES);
 
-          const count = prod.rhs.length;
-          const states = count > 0 ? branch.states.slice(0, branch.states.length - count) : [...branch.states];
-          const raw = count > 0 ? branch.nodes.slice(branch.nodes.length - count) : [];
-          const children = raw.flat();
-          const width = children.reduce((w, c) => w + c.width, 0);
-
-          let out: ProtoNode[];
-          if (prod.kind === 'list') {
-            const nodeType = prod.nodeType ?? 'list';
-            const lead = children[0];
-            if (lead && lead.type === nodeType) {
-              out = [{ type: nodeType, children: [...lead.children, ...children.slice(1)], width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0) }];
-            } else if (children.length > 0) {
-              out = [{ type: nodeType, children, width }];
-            } else {
-              out = [];
-            }
-          } else if (prod.lhs.transparent) {
-            out = children;
-          } else {
-            out = [{ type: prod.lhs.name, children, width }];
-          }
-
-          const gotoState = table.gotos.get(states[states.length - 1])?.get(prod.lhs.id);
-          if (gotoState === undefined) continue;
-          const nextStates = [...states, gotoState];
-          const configKey = `${nextStates.join(',')}@${branch.offset}`;
-          if (branch.visited.has(configKey)) continue; // cycle: no progress
-          successor = {
-            states: nextStates,
-            nodes: [...branch.nodes.slice(0, branch.nodes.length - count), out],
-            offset: branch.offset,
-            visited: new Set([...branch.visited, configKey]),
-          };
-        } else {
-          accepted = branch;
-          progressed = true;
-        }
-
-        if (!successor) continue;
-        const key = successor.states.join(',');
-        const existing = seen.get(key);
-        if (existing === undefined) {
-          seen.set(key, next.length);
-          next.push(successor);
-        } else {
-          merges++;
-          // Ambiguity packing: keep the branch that has consumed more input.
-          if (successor.offset > next[existing].offset) next[existing] = successor;
-        }
+    let recovered: Branch[] = [];
+    for (let d = furthestHere; d <= text.length && recovered.length === 0; d++) {
+      const lexOffset = skipTrivia(d);
+      for (const branch of survivors) {
+        const row = table.actions.get(branch.states[branch.states.length - 1]);
+        if (!row) continue;
+        const best = bestTerminal(row, lexOffset);
+        if (!best) continue;
+        const skippedWidth = lexOffset - furthestHere;
+        const message = `Syntax error: unexpected ${JSON.stringify(text.slice(lexOffset, lexOffset + 12))} (expected ${expectedNames(row)})`;
+        const recoveredBranch: Branch = {
+          ...branch,
+          offset: lexOffset,
+          pending: skippedWidth > 0
+            ? { type: 'error_node', children: [], value: text.slice(furthestHere, lexOffset), width: skippedWidth }
+            : branch.pending,
+          errors: [...branch.errors, { offset: furthestHere, recoveredOffset: lexOffset, message }],
+        };
+        const mergedRecovery = new Map<string, number>();
+        applyActions(recoveredBranch, best.term, best.end, lexOffset, mergedRecovery, recovered);
+        if (recovered.length > 0) break;
       }
     }
 
-    if (accepted) {
-      const top = accepted.nodes[accepted.nodes.length - 1] ?? [];
-      return { ok: true, node: top[0] ?? null, offset: accepted.offset, forks, merges };
-    }
-    if (!progressed || next.length === 0) {
-      const expected = [...expectedAtFurthest].join(', ');
+    if (recovered.length === 0) {
+      const row = table.actions.get(survivors[0]?.states[survivors[0].states.length - 1] ?? 0);
+      const expected = row ? expectedNames(row) : '';
       return {
-        ok: false,
-        node: null,
-        offset: furthest,
-        error: `unexpected input at ${furthest}: ${JSON.stringify(text.slice(furthest, furthest + 20))}${expected ? ` (expected ${expected})` : ''}`,
-        forks,
-        merges,
+        ok: false, node: null, offset: furthestHere,
+        error: `unexpected input at ${furthestHere}: ${JSON.stringify(text.slice(furthestHere, furthestHere + 20))}${expected ? ` (expected ${expected})` : ''}`,
+        forks, merges, errors: survivors[0]?.errors ?? [],
       };
     }
-    forks += Math.max(0, next.length - branches.length);
-    branches = next.length > MAX_BRANCHES ? next.slice(0, MAX_BRANCHES) : next;
+    branches = recovered.slice(0, MAX_BRANCHES);
   }
 
   return { ok: false, node: null, offset: furthest, error: 'step limit exceeded', forks, merges };

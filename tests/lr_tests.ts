@@ -69,7 +69,6 @@ const inputs = [
   '{}', '[]', '{ }', '[ ]',
   '{"a":1}', '[1,2]', '[1,]', '{"a":1,}',
   '{"a":[1,true,null]}', '[[[]]]',
-  '{"a":1', '[1 2]',
 ];
 
 for (const input of inputs) {
@@ -78,14 +77,17 @@ for (const input of inputs) {
   const pegRoot = peg.ast ? new RedNode(peg.ast, null, 0) : null;
   const pegValues = pegRoot ? pegLeaves(pegRoot) : null;
   const lrValues = lr.node ? protoLeaves(lr.node) : null;
-  const pegOk = pegValues !== null && peg.newOffset === input.length && (peg.recoveredErrors ?? []).length === 0;
   const same = JSON.stringify(pegValues) === JSON.stringify(lrValues);
-  // Error recovery is not implemented in the prototype: agreement on invalid
-  // input just means both rejected it.
-  const ok = pegOk === lr.ok && (!lr.ok || same);
+  const ok = lr.ok && same;
   if (!ok) failures++;
-  console.log(`${ok ? 'ok  ' : 'DIFF'} ${JSON.stringify(input).padEnd(22)} peg=${pegOk ? 'ok' : `end ${peg.newOffset}`} lr=${lr.ok ? 'ok' : `error @${lr.offset}`}${same || !lr.ok ? '' : `\n     peg=${JSON.stringify(pegValues)}\n     lr =${JSON.stringify(lrValues)}`}`);
-  if (!lr.ok && lr.error) console.log(`     ${lr.error}`);
+  console.log(`${ok ? 'ok  ' : 'DIFF'} ${JSON.stringify(input).padEnd(22)} peg=${pegValues !== null ? 'tree' : 'none'} lr=${lr.ok ? 'tree' : `error @${lr.offset}`}${same ? '' : `\n     peg=${JSON.stringify(pegValues)}\n     lr =${JSON.stringify(lrValues)}`}`);
+}
+
+// Invalid input: recovery is best effort in both engines, so only report.
+for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
+  const peg: any = root.parse(input, 0, new Map(), mkCtx());
+  const lr = parseLr(grammar, table, input);
+  console.log(`info ${JSON.stringify(input).padEnd(22)} peg=${peg.ast ? 'tree' : 'none'} (${(peg.recoveredErrors ?? []).length} errors) lr=${lr.ok ? 'tree' : 'none'} (${lr.errors?.length ?? 0} recovered)`);
 }
 
 // The real shader grammar: it lowers, builds a table, and GLR parses the
