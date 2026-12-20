@@ -20,6 +20,8 @@ export interface ProtoNode {
   children: ProtoNode[];
   value?: string;
   width: number;
+  /** Fields from grammar labels (`As("key")`), resolved on the parent node. */
+  fields?: Record<string, ProtoNode>;
 }
 
 export interface Terminal {
@@ -48,6 +50,8 @@ export interface Production {
    */
   kind?: 'list';
   nodeType?: string;
+  /** RHS index -> label, from `As("label")` on the rule that produced it. */
+  labels?: Map<number, string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,15 +101,20 @@ export class LrGrammar {
     const nt = this.newNt(el.name, el.isHiddenElement);
     this.elementNts.set(el.id, nt);
     const rhs: SymbolRef[] = [];
+    const labels = new Map<number, string>();
     for (const rule of el.rules) {
       if (rule.ignored) continue;
       try {
+        const before = rhs.length;
         rhs.push(...this.lowerRule(rule));
+        // A label addresses the last symbol the rule produced.
+        if (rule.label && rhs.length > before) labels.set(rhs.length - 1, rule.label);
       } catch (e: any) {
         throw new Error(`${e.message} (in element '${el.name}')`);
       }
     }
-    this.prod(nt, rhs);
+    const p = this.prod(nt, rhs);
+    if (labels.size > 0) p.labels = labels;
     return nt;
   }
 
@@ -822,7 +831,18 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     } else if (prod.lhs.transparent) {
       outNodes = children;
     } else {
-      outNodes = [{ type: prod.lhs.name, children, width }];
+      const node: ProtoNode = { type: prod.lhs.name, children, width };
+      // Resolve `As("label")` fields, addressed by RHS symbol index.
+      if (prod.labels && raw.length > 0) {
+        const fields: Record<string, ProtoNode> = {};
+        for (const [idx, label] of prod.labels) {
+          const entry = raw[idx];
+          const child = entry?.[entry.length - 1];
+          if (child) fields[label] = child;
+        }
+        if (Object.keys(fields).length > 0) node.fields = fields;
+      }
+      outNodes = [node];
     }
 
     b.states.push(gotoState);
