@@ -223,18 +223,33 @@ export class LrGrammar {
 
 function terminalKey(pattern: any): string {
   if (pattern && pattern.__isTokenMarker) return terminalKey(pattern.pattern);
+  if (pattern && pattern.__isRequiredRule) return terminalKey(pattern.pattern);
   if (typeof pattern === 'string') return `lit:${pattern}`;
   if (pattern instanceof RegExp) return `re:${pattern.source}/${pattern.flags}`;
-  if (pattern && pattern.__isLiteralExp) return `lm:${String(pattern.literal)}:${String(pattern.pattern)}`;
-  if (pattern && pattern.type === 'eof') return 'eof';
+  if (pattern && pattern.__isLiteralExp) return `lm:${String(pattern.literal)}:${patternKey(pattern.pattern)}`;
+  if (pattern && typeof pattern === 'object' && 'literal' in pattern && 'pattern' in pattern) {
+    return `lm:${String(pattern.literal)}:${patternKey(pattern.pattern)}`;
+  }
   if (pattern && pattern.type !== undefined) {
-    // A Rule used directly as a terminal.
-    if (pattern.type === 'literal' || pattern.type === 'regex' || pattern.type === 'literalMatch' || pattern.type === 'caseInsensitiveLiteral' || pattern.type === 'caseInsensitiveLiteralMatch') {
-      return terminalKey(pattern.value);
+    switch (pattern.type) {
+      case 'literal':
+      case 'regex':
+      case 'caseInsensitiveLiteral':
+        return terminalKey(pattern.value);
+      case 'literalMatch':
+      case 'caseInsensitiveLiteralMatch':
+        return terminalKey(pattern.value);
+      case 'eof':
+        return 'eof';
+      default:
+        return `rule:${pattern.type}:${pattern.id}`;
     }
-    if (pattern.type === 'eof') return 'eof';
   }
   return `other:${String(pattern)}`;
+}
+
+function patternKey(p: any): string {
+  return p instanceof RegExp ? `re:${p.source}/${p.flags}` : `lit:${String(p)}`;
 }
 
 function terminalName(pattern: any): string {
@@ -243,6 +258,7 @@ function terminalName(pattern: any): string {
   if (pattern instanceof RegExp) return pattern.source;
   if (pattern && pattern.__isLiteralExp) return `${pattern.literal}`;
   if (pattern && pattern.tokenName) return pattern.tokenName;
+  if (pattern && typeof pattern === 'object' && 'literal' in pattern) return `${pattern.literal}`;
   if (pattern && pattern.type === 'eof') return 'EOF';
   if (pattern && pattern.type !== undefined && pattern.value !== undefined) return terminalName(pattern.value);
   return String(pattern);
@@ -266,8 +282,14 @@ function sticky(re: RegExp): RegExp {
 
 /** Matches one terminal at the offset; returns the end offset or null. */
 export function matchTerminal(term: Terminal, text: string, offset: number): number | null {
-  const p = term.pattern;
-  if (term.key === 'eof') return offset === text.length ? offset : null;
+  if (term.key === 'eof' || term.key === '$') return offset === text.length ? offset : null;
+  return matchPattern(term.pattern, text, offset);
+}
+
+/** Matches a grammar pattern (literal, regex, literal-match or a rule wrapping one). */
+function matchPattern(p: any, text: string, offset: number): number | null {
+  if (p === undefined || p === null) return null;
+  if (p.__isTokenMarker) return matchPattern(p.pattern, text, offset);
   if (typeof p === 'string') return text.startsWith(p, offset) ? offset + p.length : null;
   if (p instanceof RegExp) {
     const re = sticky(p);
@@ -275,27 +297,47 @@ export function matchTerminal(term: Terminal, text: string, offset: number): num
     const m = re.exec(text);
     return m ? offset + m[0].length : null;
   }
-  if (p && p.__isLiteralExp) {
-    const re = sticky(p.pattern instanceof RegExp ? p.pattern : new RegExp(p.pattern, 'y'));
-    re.lastIndex = offset;
-    const m = re.exec(text);
-    return m && m[0] === String(p.literal) ? offset + m[0].length : null;
+  if (p.__isLiteralExp) return matchLiteralExp(p.literal, p.pattern, text, offset, false);
+  if (typeof p === 'object' && 'literal' in p && 'pattern' in p) {
+    return matchLiteralExp(p.literal, p.pattern, text, offset, false);
   }
-  if (p && p.type === 'literal') return text.startsWith(p.value, offset) ? offset + p.value.length : null;
-  if (p && p.type === 'regex' && p.value instanceof RegExp) {
-    const re = sticky(p.value);
-    re.lastIndex = offset;
-    const m = re.exec(text);
-    return m ? offset + m[0].length : null;
-  }
-  if (p && p.type === 'eof') return offset === text.length ? offset : null;
-  if (p && p.type === 'literalMatch' && p.value) {
-    const re = sticky(p.value.pattern instanceof RegExp ? p.value.pattern : new RegExp(p.value.pattern, 'y'));
-    re.lastIndex = offset;
-    const m = re.exec(text);
-    return m && m[0] === String(p.value.literal) ? offset + m[0].length : null;
+  if (typeof p === 'object' && p.type) {
+    switch (p.type) {
+      case 'literal':
+      case 'regex':
+      case 'caseInsensitiveLiteral':
+        return matchPattern(p.value, text, offset);
+      case 'literalMatch':
+        return matchLiteralExp(p.value?.literal, p.value?.pattern, text, offset, false);
+      case 'caseInsensitiveLiteralMatch':
+        return matchLiteralExp(p.value?.literal, p.value?.pattern, text, offset, true);
+      case 'eof':
+        return offset === text.length ? offset : null;
+      default:
+        return null;
+    }
   }
   return null;
+}
+
+function matchLiteralExp(literal: any, pattern: any, text: string, offset: number, ignoreCase: boolean): number | null {
+  const re = sticky(pattern instanceof RegExp ? pattern : new RegExp(String(pattern), 'y'));
+  re.lastIndex = offset;
+  const m = re.exec(text);
+  if (!m) return null;
+  // A RegExp literal is matched case-insensitively against its source, like
+  // SyntaxElement.parsePattern does: LiteralMatch(/ZWrite/i, id) accepts "zwrite".
+  let expected: string;
+  let ci = ignoreCase;
+  if (literal instanceof RegExp) {
+    expected = literal.source;
+    ci = true;
+  } else {
+    expected = String(literal);
+  }
+  const got = m[0];
+  const same = ci ? got.toLowerCase() === expected.toLowerCase() : got === expected;
+  return same ? offset + got.length : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -316,10 +358,14 @@ export interface LrConflict {
 }
 
 export interface LrTable {
+  /** One resolved action per (state, terminal) - what a deterministic driver uses. */
   actions: Map<number, Map<number, LrAction>>;
+  /** Every action per (state, terminal), unresolved - what the GLR driver forks on. */
+  actionLists: Map<number, Map<number, LrAction[]>>;
   gotos: Map<number, Map<number, number>>;
   stateCount: number;
   conflicts: LrConflict[];
+  warnings: string[];
 }
 
 interface LrItem {
@@ -367,14 +413,17 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
     }
   }
 
-  // A loop or list production whose body can match empty would reduce forever.
+  // A loop or list production whose body can match empty cannot reduce forever
+  // under GLR (the driver's no-progress guard drops the cycle), but it is worth
+  // reporting: it usually means the grammar has a pointless empty iteration.
+  const warnings: string[] = [];
   for (const nt of grammar.nonterminals) {
     for (const prod of nt.productions) {
       if (!prod.kind) continue;
       const body = prod.rhs.filter(s => !(s.kind === 'nt' && s.nt === nt));
       const allNullable = body.every(s => (s.kind === 'term' ? false : nullable.get(s.nt.id)));
       if (body.length > 0 && allNullable) {
-        throw new Error(`LR prototype: '${nt.name}' has a repetition body that can match empty input (infinite reduce loop)`);
+        warnings.push(`'${nt.name}' has a repetition body that can match empty input; empty iterations are dropped`);
       }
     }
   }
@@ -450,8 +499,17 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
   }
 
   const actions = new Map<number, Map<number, LrAction>>();
+  const actionLists = new Map<number, Map<number, LrAction[]>>();
   const gotos = new Map<number, Map<number, number>>();
   const conflicts: LrConflict[] = [];
+
+  const recordAction = (state: number, termId: number, action: LrAction) => {
+    let listRow = actionLists.get(state);
+    if (!listRow) { listRow = new Map(); actionLists.set(state, listRow); }
+    const list = listRow.get(termId) ?? [];
+    if (!list.some(a => actionLabel(a) === actionLabel(action))) list.push(action);
+    listRow.set(termId, list);
+  };
 
   for (let i = 0; i < states.length; i++) {
     const row = new Map<number, LrAction>();
@@ -469,6 +527,7 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
       }
       if (!incoming) continue;
       const termId = sym && sym.kind === 'term' ? sym.term.id : item.lookahead.id;
+      recordAction(i, termId, incoming);
       const existing = row.get(termId);
       if (!existing) { row.set(termId, incoming); continue; }
       if (actionLabel(existing) === actionLabel(incoming)) continue;
@@ -498,7 +557,7 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
     }
   }
 
-  return { actions, gotos, stateCount: states.length, conflicts };
+  return { actions, actionLists, gotos, stateCount: states.length, conflicts, warnings };
 }
 
 // ---------------------------------------------------------------------------
@@ -510,99 +569,178 @@ export interface LrParseResult {
   node: ProtoNode | null;
   offset: number;
   error?: string;
+  /** GLR statistics: branches forked and branches merged. */
+  forks?: number;
+  merges?: number;
 }
 
+/**
+ * GLR driver: keeps a set of parse branches. Branches fork on table conflicts
+ * and merge when they reach the same state stack (ambiguity packing keeps the
+ * first). A no-progress guard drops reductions that repeat the same production
+ * at the same offset, which is what makes nullable loop bodies terminate.
+ */
 export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrParseResult {
-  const stateStack = [0];
-  const nodeStack: ProtoNode[][] = [];
-  let offset = 0;
-  const maxSteps = 2_000_000;
+  interface Branch {
+    states: number[];
+    nodes: ProtoNode[][];
+    offset: number;
+    /**
+     * Configurations (state stack + offset) already reached by this branch.
+     * Reaching one again means a cycle (e.g. a nullable loop body reducing to
+     * nothing), so that successor is dropped.
+     */
+    visited: Set<string>;
+  }
 
   const skipTrivia = (o: number): number => {
     const trivia = SyntaxElement.defaultLeadingTrivia;
     if (trivia === undefined) return o;
-    // Reuse the grammar's own terminal matching for the trivia pattern.
     let at = o;
     for (;;) {
-      const m = matchTrivia(trivia, text, at);
+      const m = matchTrivia(trivia, text, at, triviaMemo);
       if (m === null || m === at) return at;
       at = m;
     }
   };
+  const triviaMemo = new Map<string, any>();
 
-  for (let step = 0; step < maxSteps; step++) {
-    const state = stateStack[stateStack.length - 1];
-    const row = table.actions.get(state)!;
-    const lexOffset = skipTrivia(offset);
+  const MAX_BRANCHES = 256;
+  const MAX_STEPS = 100_000;
 
-    // On-demand lexing: choose the best terminal among those the state expects.
-    let best: { term: Terminal; end: number } | null = null;
-    for (const termId of row.keys()) {
-      const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId)!;
-      if (!term) continue;
-      if (termId === 0) {
-        if (lexOffset === text.length && (!best || best.end === lexOffset)) best = { term, end: lexOffset };
+  let branches: Branch[] = [{ states: [0], nodes: [], offset: 0, visited: new Set(['0@0']) }];
+  let furthest = 0;
+  let expectedAtFurthest = new Set<string>();
+  let forks = 0;
+  let merges = 0;
+
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const next: Branch[] = [];
+    const seen = new Map<string, number>(); // state-stack key -> index in next
+    let progressed = false;
+    let accepted: Branch | null = null;
+    const expectedHere = new Set<string>();
+
+    for (const branch of branches) {
+      const state = branch.states[branch.states.length - 1];
+      const row = table.actions.get(state);
+      if (!row) continue;
+      const lexOffset = skipTrivia(branch.offset);
+      if (lexOffset > furthest) { furthest = lexOffset; expectedAtFurthest = new Set(); }
+
+      // On-demand lexing: the best terminal among those this state expects.
+      let best: { term: Terminal; end: number } | null = null;
+      for (const termId of row.keys()) {
+        const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId);
+        if (!term) continue;
+        if (termId === 0) {
+          if (lexOffset === text.length && (!best || best.end === lexOffset)) best = { term, end: lexOffset };
+          continue;
+        }
+        const end = matchTerminal(term, text, lexOffset);
+        if (end === null) continue;
+        if (!best || end > best.end || (end === best.end && term.key === 'eof')) best = { term, end };
+      }
+      if (!best) {
+        for (const termId of row.keys()) expectedHere.add(termId === 0 ? '$' : grammar.terminalById(termId)?.name ?? String(termId));
+        if (lexOffset >= furthest) { furthest = Math.max(furthest, lexOffset); expectedAtFurthest = new Set(expectedHere); }
         continue;
       }
-      const end = matchTerminal(term, text, lexOffset);
-      if (end === null) continue;
-      if (!best || end > best.end || (end === best.end && term.key === 'eof')) best = { term, end };
-    }
 
-    if (!best) {
-      const expected = [...row.keys()]
-        .map(id => (id === 0 ? '$' : grammar.terminalById(id)?.name ?? String(id)))
-        .join(', ');
-      return { ok: false, node: null, offset: lexOffset, error: `unexpected input at ${lexOffset}: ${JSON.stringify(text.slice(lexOffset, lexOffset + 20))} (expected ${expected})` };
-    }
+      const actionList = table.actionLists.get(state)?.get(best.term.id) ?? [];
+      for (const action of actionList) {
+        let successor: Branch | null = null;
 
-    const action = row.get(best.term.id)!;
-    if (action.type === 'shift') {
-      const width = best.end - lexOffset;
-      const value = text.slice(lexOffset, best.end);
-      nodeStack.push([{ type: best.term.name, children: [], value, width }]);
-      stateStack.push(action.state);
-      offset = best.end;
-    } else if (action.type === 'reduce') {
-      const prod = action.prod;
-      const count = prod.rhs.length;
-      const raw = count > 0 ? nodeStack.splice(nodeStack.length - count, count) : [];
-      if (count > 0) stateStack.splice(stateStack.length - count, count);
-      const children = raw.flat();
-      const width = children.reduce((w, c) => w + c.width, 0);
+        if (action.type === 'shift') {
+          progressed = true;
+          const value = text.slice(lexOffset, best.end);
+          successor = {
+            states: [...branch.states, action.state],
+            nodes: [...branch.nodes, [{ type: best.term.name, children: [], value, width: best.end - lexOffset }]],
+            offset: best.end,
+            visited: branch.visited,
+          };
+        } else if (action.type === 'reduce') {
+          const prod = action.prod;
+          progressed = true;
 
-      let out: ProtoNode[];
-      if (prod.kind === 'list') {
-        const nodeType = prod.nodeType ?? 'list';
-        const lead = children[0];
-        if (lead && lead.type === nodeType) {
-          out = [{ type: nodeType, children: [...lead.children, ...children.slice(1)], width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0) }];
-        } else if (children.length > 0) {
-          out = [{ type: nodeType, children, width }];
+          const count = prod.rhs.length;
+          const states = count > 0 ? branch.states.slice(0, branch.states.length - count) : [...branch.states];
+          const raw = count > 0 ? branch.nodes.slice(branch.nodes.length - count) : [];
+          const children = raw.flat();
+          const width = children.reduce((w, c) => w + c.width, 0);
+
+          let out: ProtoNode[];
+          if (prod.kind === 'list') {
+            const nodeType = prod.nodeType ?? 'list';
+            const lead = children[0];
+            if (lead && lead.type === nodeType) {
+              out = [{ type: nodeType, children: [...lead.children, ...children.slice(1)], width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0) }];
+            } else if (children.length > 0) {
+              out = [{ type: nodeType, children, width }];
+            } else {
+              out = [];
+            }
+          } else if (prod.lhs.transparent) {
+            out = children;
+          } else {
+            out = [{ type: prod.lhs.name, children, width }];
+          }
+
+          const gotoState = table.gotos.get(states[states.length - 1])?.get(prod.lhs.id);
+          if (gotoState === undefined) continue;
+          const nextStates = [...states, gotoState];
+          const configKey = `${nextStates.join(',')}@${branch.offset}`;
+          if (branch.visited.has(configKey)) continue; // cycle: no progress
+          successor = {
+            states: nextStates,
+            nodes: [...branch.nodes.slice(0, branch.nodes.length - count), out],
+            offset: branch.offset,
+            visited: new Set([...branch.visited, configKey]),
+          };
         } else {
-          out = [];
+          accepted = branch;
+          progressed = true;
         }
-      } else if (prod.lhs.transparent) {
-        out = children;
-      } else {
-        out = [{ type: prod.lhs.name, children, width }];
+
+        if (!successor) continue;
+        const key = successor.states.join(',');
+        const existing = seen.get(key);
+        if (existing === undefined) {
+          seen.set(key, next.length);
+          next.push(successor);
+        } else {
+          merges++;
+          // Ambiguity packing: keep the branch that has consumed more input.
+          if (successor.offset > next[existing].offset) next[existing] = successor;
+        }
       }
-      nodeStack.push(out);
-      const gotoState = table.gotos.get(stateStack[stateStack.length - 1])!.get(prod.lhs.id);
-      if (gotoState === undefined) {
-        return { ok: false, node: null, offset, error: `internal: no goto for ${prod.lhs.name}` };
-      }
-      stateStack.push(gotoState);
-    } else {
-      const top = nodeStack[nodeStack.length - 1] ?? [];
-      return { ok: true, node: top[0] ?? null, offset };
     }
+
+    if (accepted) {
+      const top = accepted.nodes[accepted.nodes.length - 1] ?? [];
+      return { ok: true, node: top[0] ?? null, offset: accepted.offset, forks, merges };
+    }
+    if (!progressed || next.length === 0) {
+      const expected = [...expectedAtFurthest].join(', ');
+      return {
+        ok: false,
+        node: null,
+        offset: furthest,
+        error: `unexpected input at ${furthest}: ${JSON.stringify(text.slice(furthest, furthest + 20))}${expected ? ` (expected ${expected})` : ''}`,
+        forks,
+        merges,
+      };
+    }
+    forks += Math.max(0, next.length - branches.length);
+    branches = next.length > MAX_BRANCHES ? next.slice(0, MAX_BRANCHES) : next;
   }
-  return { ok: false, node: null, offset, error: 'step limit exceeded (possible empty-match loop)' };
+
+  return { ok: false, node: null, offset: furthest, error: 'step limit exceeded', forks, merges };
 }
 
 /** Matches the trivia pattern with the same terminal rules as the grammar. */
-function matchTrivia(trivia: any, text: string, offset: number): number | null {
+function matchTrivia(trivia: any, text: string, offset: number, memo: Map<string, any>): number | null {
   if (typeof trivia === 'string') return text.startsWith(trivia, offset) ? offset + trivia.length : null;
   if (trivia instanceof RegExp) {
     const re = sticky(trivia);
@@ -611,18 +749,15 @@ function matchTrivia(trivia: any, text: string, offset: number): number | null {
     return m && m[0].length > 0 ? offset + m[0].length : null;
   }
   if (trivia instanceof SyntaxElement) {
-    // Element trivia: approximate with its literal/regex leaves.
-    for (const rule of trivia.rules) {
-      if (rule.type === 'literal') {
-        const v = String(rule.value);
-        if (text.startsWith(v, offset)) return offset + v.length;
-      } else if (rule.type === 'regex' && rule.value instanceof RegExp) {
-        const re = sticky(rule.value);
-        re.lastIndex = offset;
-        const m = re.exec(text);
-        if (m && m[0].length > 0) return offset + m[0].length;
-      }
-    }
+    // Element trivia (e.g. ZeroOrMore(ws, comment)): run the grammar's own
+    // PEG parse for it, sharing one memo across the whole LR parse.
+    const ctx = {
+      maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [],
+      recoveredErrors: [], cacheHits: 0, cacheMisses: 0,
+    };
+    const res: any = trivia.parse(text, offset, memo, ctx);
+    const end = res?.newOffset;
+    return typeof end === 'number' && end > offset ? end : null;
   }
   return null;
 }

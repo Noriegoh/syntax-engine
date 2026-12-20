@@ -88,16 +88,31 @@ for (const input of inputs) {
   if (!lr.ok && lr.error) console.log(`     ${lr.error}`);
 }
 
-// How far does the real shader grammar get? (It uses PEG-only constructs.)
+// The real shader grammar: it lowers, builds a table, and GLR parses the
+// conformance inputs. This is the scale check for the prototype.
 {
   const fs = await import('fs');
   const shaderRoot = loadGrammar(fs.readFileSync('tests/default-grammar.txt', 'utf8'));
-  try {
-    const shaderGrammar = new LrGrammar(shaderRoot);
-    const shaderTable = buildLrTable(shaderGrammar);
-    console.log(`\nShader grammar: ${shaderGrammar.nonterminals.length} nonterminals, ${shaderGrammar.terminals.size} terminals, ${shaderTable.stateCount} states, ${shaderTable.conflicts.length} conflicts`);
-  } catch (e: any) {
-    console.log(`\nShader grammar: lowering stopped - ${e.message}`);
+  const shaderGrammar = new LrGrammar(shaderRoot);
+  const shaderTable = buildLrTable(shaderGrammar);
+  console.log(`\nShader grammar: ${shaderGrammar.nonterminals.length} nonterminals, ${shaderGrammar.terminals.size} terminals, ${shaderGrammar.productionCount} productions`);
+  console.log(`GLR table: ${shaderTable.stateCount} states, ${shaderTable.conflicts.length} conflicts, ${shaderTable.warnings.length} warnings`);
+
+  const cases: [string, boolean][] = [
+    ['valid_shader.txt', true],
+    ['invalid_token.txt', false],
+    ['missing_subshader_opener.txt', false],
+    ['broken_structure.txt', false],
+  ];
+  for (const [file, expectOk] of cases) {
+    const text = fs.readFileSync(`tests/conformance/inputs/${file}`, 'utf8').replace(/\r\n/g, '\n');
+    const t0 = performance.now();
+    const res = parseLr(shaderGrammar, shaderTable, text);
+    const dt = performance.now() - t0;
+    const ok = res.ok === expectOk;
+    if (!ok) failures++;
+    console.log(`${ok ? 'ok  ' : 'DIFF'} ${file.padEnd(28)} ${String(text.length).padStart(5)} chars  ok=${res.ok} (expected ${expectOk})  forks=${res.forks} merges=${res.merges}  ${dt.toFixed(0)} ms`);
+    if (!res.ok && res.error) console.log(`     ${res.error}`);
   }
 }
 
