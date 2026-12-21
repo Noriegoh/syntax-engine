@@ -8,7 +8,7 @@
  * Run with: npx tsx tests/lr_tests.ts
  */
 import {
-  SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode,
+  SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode, Required,
 } from '../src/lib/syntax-element';
 import { EXAMPLE_GRAMMARS } from '../src/lib/exampleGrammars';
 import { LrGrammar, buildLrTable, parseLr, dumpProtoTree, ProtoNode } from '../src/lib/lr-parser';
@@ -122,11 +122,36 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
   console.log(`${parity ? 'ok  ' : 'DIFF'} leaf parity with PEG: ${pegValues.length} vs ${glrValues.length} leaves${parity ? '' : '\n     ' + JSON.stringify(pegValues.slice(0, 20)) + '\n     ' + JSON.stringify(glrValues.slice(0, 20))}`);
 }
 
-// Show one tree for eyeballing.
+// Not / Assert / Required in separated lists: the prototype must agree with the
+// PEG engine on whether an input parses cleanly.
+{
+  const mkCtx = () => ({ maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [], recoveredErrors: [], cacheHits: 0, cacheMisses: 0, profile: false } as any);
+  const cases: { label: string; build: () => SyntaxElement; inputs: string[] }[] = [
+    { label: 'Not', build: () => Element('root').Not('-').Token(/[0-9]+/).ExpectsEOF(), inputs: ['123', '-12'] },
+    { label: 'Assert', build: () => Element('root').Assert(/[0-9]+/).Token(/[0-9]+/).Optional(';').ExpectsEOF(), inputs: ['12', '12;', 'ab'] },
+    { label: 'Required', build: () => Element('root').BeginScope(Token('[')).SeparatedByToken([Required('a'), 'b'], ',').EndScope(Token(']')).ExpectsEOF(), inputs: ['[]', '[a]', '[b]', '[a,b]', '[b,a]', '[b,b]', '[a,a]'] },
+  ];
+  for (const c of cases) {
+    SyntaxElement.Reset();
+    const cRoot = c.build();
+    const cGrammar = new LrGrammar(cRoot);
+    const cTable = buildLrTable(cGrammar);
+    for (const input of c.inputs) {
+      const peg: any = cRoot.parse(input, 0, new Map(), mkCtx());
+      const pegClean = peg?.ast != null && peg?.newOffset === input.length && (peg?.recoveredErrors ?? []).length === 0;
+      const lr = parseLr(cGrammar, cTable, input);
+      const lrClean = lr.ok && (lr.errors?.length ?? 0) === 0;
+      const ok = pegClean === lrClean;
+      if (!ok) failures++;
+      console.log(`${ok ? 'ok  ' : 'DIFF'} ${c.label.padEnd(9)} ${JSON.stringify(input).padEnd(8)} peg=${pegClean} glr=${lrClean}`);
+    }
+  }
+}
+
+console.log(failures === 0 ? '\nall LR checks passed' : `\n${failures} LR check(s) failed`);
 const sample = parseLr(grammar, table, '{"a":[1]}');
 console.log('\nLR tree for {"a":[1]}:');
 console.log(dumpProtoTree(sample.node));
 
-console.log(failures === 0 ? '\nall LR checks passed' : `\n${failures} LR check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
 

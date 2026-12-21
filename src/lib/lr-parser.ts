@@ -47,11 +47,17 @@ export interface Production {
   /**
    * 'list': gather the children into one flat node of `nodeType`, merging with
    * a leading node of that type (separated lists and repetition loops).
+   * 'predicate': zero-width check - 'not' fails if `guard` matches here,
+   * 'assert' fails unless it does. Lookahead is checked after leading trivia.
    */
-  kind?: 'list';
+  kind?: 'list' | 'predicate';
   nodeType?: string;
+  guard?: SymbolRef[];
+  predicate?: 'not' | 'assert';
   /** RHS index -> label, from `As("label")` on the rule that produced it. */
   labels?: Map<number, string>;
+  /** Required-list check: these marker types must appear once the list is non-empty. */
+  requiredMarkers?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -142,9 +148,31 @@ export class LrGrammar {
         return [{ kind: 'nt', nt: this.lowerLoop(rule) }];
       case 'separatedBy':
         return [{ kind: 'nt', nt: this.lowerSeparated(rule) }];
+      case 'not':
+      case 'assert':
+        return [{ kind: 'nt', nt: this.lowerPredicate(rule) }];
       default:
         throw new Error(`LR prototype: rule type '${rule.type}' has no CFG lowering yet`);
     }
+  }
+
+  /**
+   * Not/Assert are PEG lookahead, which a CFG cannot express. They become a
+   * zero-width nonterminal whose production is a 'predicate': the driver
+   * checks `guard` at the current offset (after leading trivia) and keeps or
+   * drops the branch. Not/Assert always succeed at consuming nothing, so the
+   * grammar stays sound - the check only filters paths.
+   */
+  private lowerPredicate(rule: Rule): Nonterminal {
+    const nt = this.newNt(rule.type, true);
+    const patterns = Array.isArray(rule.value) ? rule.value : [rule.value];
+    const guard: SymbolRef[] = [];
+    for (const p of patterns) guard.push(...this.lowerPattern(p));
+    const p = this.prod(nt, []);
+    p.kind = 'predicate';
+    p.predicate = rule.type === 'not' ? 'not' : 'assert';
+    p.guard = guard;
+    return nt;
   }
 
   private lowerPattern(pattern: any): SymbolRef[] {
@@ -205,13 +233,48 @@ export class LrGrammar {
   private lowerSeparated(rule: Rule): Nonterminal {
     const { item, separator, allowTrailing, allowLeading } = rule.value;
     const nt = this.newNt('separatedList', true);
-    const itemSyms = this.lowerPattern(item);
+    const alternatives: any[] = Array.isArray(item) ? item : [item];
+    const requiredIndices: number[] = rule.requiredIndices
+      ? Array.from(rule.requiredIndices as Set<number>).sort((a, b) => a - b)
+      : [];
+
+    // Each alternative is lowered on its own so the item nonterminal records
+    // which alternative matched (a marker nonterminal), which Required needs.
+    const itemNts = alternatives.map((alt, i) => {
+      const altNt = this.newNt(`listItem${i}`, true);
+      const marker = this.newNt(`#item${i}`, false);
+      this.prod(marker, []);
+      this.prod(altNt, [...this.lowerPattern(alt), { kind: 'nt', nt: marker }]);
+      return altNt;
+    });
+    // One item per iteration: the alternatives are a choice, not a sequence.
+    const itemChoice = this.newNt('listItem', true);
+    for (const nt of itemNts) this.prod(itemChoice, [{ kind: 'nt', nt }]);
+    const itemSyms: SymbolRef[] = [{ kind: 'nt', nt: itemChoice }];
     const sepSyms = this.lowerPattern(separator);
+
     this.prod(nt, itemSyms, 'list', 'zeroOrMore');
     this.prod(nt, [{ kind: 'nt', nt }, ...sepSyms, ...itemSyms], 'list', 'zeroOrMore');
     if (allowLeading) this.prod(nt, [...sepSyms, ...itemSyms], 'list', 'zeroOrMore');
     if (allowTrailing) this.prod(nt, [{ kind: 'nt', nt }, ...sepSyms], 'list', 'zeroOrMore');
     this.prod(nt, [], 'list', 'zeroOrMore');
+
+    if (requiredIndices.length > 0) {
+      // The list node keeps one marker child per matched alternative, so the
+      // driver can check Required after the list is complete. Required is only
+      // enforced when the list is non-empty, as in the TS engine.
+      const reqNt = this.newNt('separatedListRequired', true);
+      this.prod(reqNt, [{ kind: 'nt', nt: this.lowerRequiredCheck(nt, requiredIndices) }]);
+      return reqNt;
+    }
+    return nt;
+  }
+
+  /** Wraps a list so that, once it matched an item, every Required alternative appeared. */
+  private lowerRequiredCheck(list: Nonterminal, required: number[]): Nonterminal {
+    const nt = this.newNt('requiredCheck', true);
+    const p = this.prod(nt, [{ kind: 'nt', nt: list }]);
+    p.requiredMarkers = required.map(i => `#item${i}`);
     return nt;
   }
 
@@ -812,6 +875,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     // Reduce. Everything that can fail is checked before mutating, so a
     // failed action leaves the branch untouched (the caller may still use it).
     const prod = action.prod;
+    if (prod.kind === 'predicate') {
+      // Zero-width lookahead: keep the path only when the guard matches
+      // (assert) or fails (not) at the current offset, after leading trivia.
+      const guardOk = matchSequence(prod.guard ?? [], skipTrivia(b.offset)) !== null;
+      if (prod.predicate === 'not' ? guardOk : !guardOk) return false;
+      // Falls through: the empty production still pushes its goto state.
+    }
     const count = prod.rhs.length;
     const gotoState = table.gotos.get(b.states[b.states.length - 1 - count])?.get(prod.lhs.id);
     if (gotoState === undefined) return false;
@@ -819,6 +889,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     if (b.visited.has(configKey)) return false;
 
     const raw = count > 0 ? b.nodes.slice(b.nodes.length - count) : [];
+    // Required in separated lists: enforced only when the list has items.
+    // Checked before mutating so a failed check leaves the branch intact.
+    if (prod.requiredMarkers) {
+      const listNode = raw.flat().find(c => c.type === 'zeroOrMore');
+      const markers = listNode ? listNode.children.filter(c => c.type.startsWith('#')).map(c => c.type) : [];
+      if (markers.length > 0 && prod.requiredMarkers.some(m => !markers.includes(m))) return false;
+    }
     if (count > 0) { b.nodes.length -= count; b.states.length -= count; }
     let children = raw.flat();
     let width = children.reduce((w, c) => w + c.width, 0);
@@ -874,7 +951,61 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     if (node && b.pending) {
       node = { ...node, children: [b.pending, ...node.children], width: node.width + b.pending.width };
     }
+    node = stripMarkers(node);
     return { ok: true, node, offset: b.offset, forks, merges, errors: b.errors };
+  };
+
+  /**
+   * Bounded recursive matcher for Not/Assert guards. Returns the end offset
+   * when the symbol sequence matches at `offset`, else null. Nonterminals try
+   * their productions in order (PEG-style), bounded by a step budget so a
+   * pathological guard cannot hang the parse.
+   */
+  const matchSequence = (refs: SymbolRef[], offset: number): number | null => {
+    const memo = new Map<string, number | null>();
+    let budget = 5000;
+    const matchFrom = (idx: number, at: number): number | null => {
+      if (idx === refs.length) return at;
+      if (budget-- <= 0) return null;
+      const ref = refs[idx];
+      if (ref.kind === 'term') {
+        const lex = skipTrivia(at);
+        const end = matchTerminal(ref.term, text, lex);
+        return end === null ? null : matchFrom(idx + 1, end);
+      }
+      const key = `${ref.nt.id}@${at}:${idx}`;
+      if (memo.has(key)) {
+        const cached = memo.get(key)!;
+        return cached === null ? null : matchFrom(idx + 1, cached);
+      }
+      for (const prod of ref.nt.productions) {
+        const prodRefs: SymbolRef[] = [...prod.rhs, ...refs.slice(idx + 1)];
+        const end = matchProd(prodRefs, at);
+        if (end !== null) {
+          memo.set(key, end);
+          return end;
+        }
+      }
+      memo.set(key, null);
+      return null;
+    };
+    // Matches one production body followed by the remaining refs.
+    const matchProd = (prodRefs: SymbolRef[], at: number): number | null => {
+      if (prodRefs.length === 0) return at;
+      if (budget-- <= 0) return null;
+      const [head, ...rest] = prodRefs;
+      if (head.kind === 'term') {
+        const lex = skipTrivia(at);
+        const end = matchTerminal(head.term, text, lex);
+        return end === null ? null : matchProd(rest, end);
+      }
+      for (const prod of head.nt.productions) {
+        const end = matchProd([...prod.rhs, ...rest], at);
+        if (end !== null) return end;
+      }
+      return null;
+    };
+    return matchFrom(0, offset);
   };
 
   for (let step = 0; step < MAX_STEPS; step++) {
@@ -1120,6 +1251,19 @@ function matchTrivia(trivia: any, text: string, offset: number, memo: Map<string
     return typeof end === 'number' && end > offset ? end : null;
   }
   return null;
+}
+
+/**
+ * Removes the internal marker nodes (#itemN) used for Required checks, so they
+ * never appear in the delivered tree.
+ */
+function stripMarkers(node: ProtoNode | null): ProtoNode | null {
+  if (!node) return null;
+  if (node.type.startsWith('#')) return null;
+  if (node.children.length === 0) return node;
+  const children = node.children.map(stripMarkers).filter((c): c is ProtoNode => c !== null);
+  const width = children.reduce((w, c) => w + c.width, 0);
+  return { ...node, children, width };
 }
 
 /** Indented text dump of a prototype tree, for debugging. */
