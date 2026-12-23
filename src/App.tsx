@@ -889,7 +889,7 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen bg-slate-950 text-slate-200 flex flex-col font-sans overflow-hidden relative">
+    <div className="h-full min-h-0 bg-slate-950 text-slate-200 flex flex-col font-sans overflow-hidden relative">
       {/* Mesh Gradient Background Layers */}
       <div className="absolute inset-0 z-0 opacity-40 pointer-events-none">
         <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] bg-indigo-600 blur-[120px] rounded-full"></div>
@@ -1046,7 +1046,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 flex overflow-hidden">
+      <main className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
         <KeepAlive active={activeTab === 'designer'}>
               {/* Pillar 1: Code Editor */}
               {!designerEditorCollapsed ? (
@@ -1136,7 +1136,7 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                  <div className="flex-1 overflow-hidden flex flex-col bg-[#1a1a1a]/55 relative">
+                  <div className="flex-1 min-h-0 overflow-hidden flex flex-col bg-[#1a1a1a]/55 relative">
                     <KeepAlive active={designerEditorTab === 'guide'}>
                       <SkillGuide />
                     </KeepAlive>
@@ -1245,8 +1245,8 @@ export default function App() {
                       </div>
                     </KeepAlive>
                     <KeepAlive active={designerEditorTab === 'grammar'}>
-                      <div className="flex-1 flex min-h-0 divide-x divide-white/5 relative items-stretch">
-                        <div className="flex-1 overflow-auto custom-scrollbar relative grammar-editor-container">
+                      <div className="flex-1 min-h-0 flex divide-x divide-white/5 relative items-stretch">
+                        <div className="flex-1 min-h-0 overflow-hidden custom-scrollbar relative grammar-editor-container">
                           <GrammarCodeMirror
                             editorRef={grammarEditorRef}
                             value={grammarCode}

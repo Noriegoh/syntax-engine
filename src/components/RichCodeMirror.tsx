@@ -281,11 +281,11 @@ export const RichCodeMirror: React.FC<RichCodeMirrorProps> = React.memo(({
 
   return (
     <div
-      className={`relative w-full h-full flex flex-col ${className || ''}`}
+      className={`relative w-full h-full min-h-0 flex flex-col ${className || ''}`}
       style={style}
       onKeyDown={handleKeyDownAtReact}
     >
-      <div className="flex-1 w-full min-h-0 overflow-auto custom-scrollbar">
+      <div className="flex-1 w-full min-h-0 overflow-hidden">
         <CodeMirror
           ref={editorRef}
           value={value}
@@ -294,7 +294,7 @@ export const RichCodeMirror: React.FC<RichCodeMirrorProps> = React.memo(({
           extensions={fullExtensions}
           onChange={onChange}
           basicSetup={defaultSetup}
-          className="h-full"
+          className="h-full w-full"
         />
       </div>
 
