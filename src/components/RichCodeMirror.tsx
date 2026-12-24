@@ -285,7 +285,7 @@ export const RichCodeMirror: React.FC<RichCodeMirrorProps> = React.memo(({
       style={style}
       onKeyDown={handleKeyDownAtReact}
     >
-      <div className="flex-1 w-full min-h-0 overflow-hidden">
+      <div className="flex-1 w-full min-h-0 overflow-auto custom-scrollbar">
         <CodeMirror
           ref={editorRef}
           value={value}

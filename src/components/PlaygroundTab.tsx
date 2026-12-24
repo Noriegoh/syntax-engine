@@ -24,6 +24,8 @@ interface PlaygroundTabProps {
   lastConverged: boolean;
   incrementalMode: IncrementalMode;
   setIncrementalMode: (mode: IncrementalMode) => void;
+  errorRecoveryEnabled: boolean;
+  setErrorRecoveryEnabled: (enabled: boolean) => void;
   parseDuration: number;
   cacheStats: any;
   parseError: any;
@@ -72,6 +74,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   lastConverged,
   incrementalMode,
   setIncrementalMode,
+  errorRecoveryEnabled,
+  setErrorRecoveryEnabled,
   parseDuration,
   cacheStats,
   parseError,
@@ -247,6 +251,26 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                     None
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  aria-pressed={errorRecoveryEnabled}
+                  onClick={() => setErrorRecoveryEnabled(!errorRecoveryEnabled)}
+                  className={cn(
+                    "flex items-center gap-1 px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded-md transition-colors border",
+                    errorRecoveryEnabled
+                      ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400"
+                      : "bg-rose-500/10 border-rose-500/20 text-rose-400"
+                  )}
+                  title={errorRecoveryEnabled
+                    ? "Error recovery is enabled. Click to stop parsing at the first error."
+                    : "Error recovery is disabled. Click to resume parsing past errors."}
+                >
+                  {errorRecoveryEnabled
+                    ? <CheckCircle2 className="w-3 h-3" />
+                    : <AlertCircle className="w-3 h-3" />}
+                  Recovery {errorRecoveryEnabled ? 'On' : 'Off'}
+                </button>
 
               {/* Benchmarks & Performance Metrics */}
               {cacheStats && (

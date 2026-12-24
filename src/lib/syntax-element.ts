@@ -2844,10 +2844,10 @@ export class SyntaxElement {
 
           const errorMsgToUse = rule.customErrorMessage || res.error || "Match failed";
           
-          let shouldRecover = hasCommitted || ctx.forceRecover;
+          let shouldRecover = !ctx.disableErrorRecovery && (hasCommitted || ctx.forceRecover);
           if (ctx.isRecoveringSkip) shouldRecover = false;
           let recovered = false;
-          if (!shouldRecover && ctx.rootElement === this && !ctx.isRecoveringSkip) {
+          if (!ctx.disableErrorRecovery && !shouldRecover && ctx.rootElement === this && !ctx.isRecoveringSkip) {
             shouldRecover = true;
           }
 
