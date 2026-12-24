@@ -381,6 +381,7 @@ export default function App() {
   const [parserEngine, setParserEngine] = useState<'peg' | 'glr'>('peg');
   // LALR tables are expensive to build, so they are cached per compiled grammar.
   const glrCacheRef = useRef<{ root: SyntaxElement; grammar: LrGrammar; table: any } | null>(null);
+  const [errorRecoveryEnabled, setErrorRecoveryEnabled] = useState(true);
   const [lastConverged, setLastConverged] = useState<boolean>(false);
   const [cacheStats, setCacheStats] = useState<{ hits: number; misses: number; size: number } | null>(null);
   const [parseDuration, setParseDuration] = useState<number>(0);
@@ -798,7 +799,7 @@ export default function App() {
       // it), so a memo carried across a mode switch is out of sync.
       incrementalParserRef.current.clear();
     }
-  }, [incrementalMode]);
+  }, [incrementalMode, errorRecoveryEnabled]);
 
   useEffect(() => {
     if (incrementalParserRef.current) {
@@ -855,7 +856,8 @@ export default function App() {
         cacheHits: 0,
         cacheMisses: 0,
         profile: isPerformanceActive,
-        profileStack: isPerformanceActive ? [] : undefined
+        profileStack: isPerformanceActive ? [] : undefined,
+        disableErrorRecovery: !errorRecoveryEnabled
       };
 
       if (!incrementalParserRef.current) {
@@ -911,7 +913,7 @@ export default function App() {
       setRecoveredErrors([]);
       setCacheStats(null);
     }
-  }, [debouncedTestInput, rootElement, incrementalMode, activeTab, cstViewMode, parserEngine]);
+  }, [debouncedTestInput, rootElement, incrementalMode, errorRecoveryEnabled, activeTab, cstViewMode, parserEngine]);
 
   const getLineAndCol = (text: string, offset: number) => {
     const lines = text.slice(0, Math.min(text.length, offset)).split("\n");
@@ -924,7 +926,7 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen bg-slate-950 text-slate-200 flex flex-col font-sans overflow-hidden relative">
+    <div className="h-full min-h-0 bg-slate-950 text-slate-200 flex flex-col font-sans overflow-hidden relative">
       {/* Mesh Gradient Background Layers */}
       <div className="absolute inset-0 z-0 opacity-40 pointer-events-none">
         <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] bg-indigo-600 blur-[120px] rounded-full"></div>
@@ -1081,7 +1083,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 flex overflow-hidden">
+      <main className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
         <KeepAlive active={activeTab === 'designer'}>
               {/* Pillar 1: Code Editor */}
               {!designerEditorCollapsed ? (
@@ -1171,7 +1173,7 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                  <div className="flex-1 overflow-hidden flex flex-col bg-[#1a1a1a]/55 relative">
+                  <div className="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col bg-[#1a1a1a]/55 relative">
                     <KeepAlive active={designerEditorTab === 'guide'}>
                       <SkillGuide />
                     </KeepAlive>
@@ -1280,8 +1282,8 @@ export default function App() {
                       </div>
                     </KeepAlive>
                     <KeepAlive active={designerEditorTab === 'grammar'}>
-                      <div className="flex-1 flex min-h-0 divide-x divide-white/5 relative items-stretch">
-                        <div className="flex-1 overflow-auto custom-scrollbar relative grammar-editor-container">
+                      <div className="flex-1 min-h-0 min-w-0 flex divide-x divide-white/5 relative items-stretch">
+                        <div className="flex-1 min-h-0 min-w-0 overflow-auto custom-scrollbar relative flex flex-row grammar-editor-container">
                           <GrammarCodeMirror
                             editorRef={grammarEditorRef}
                             value={grammarCode}
@@ -1289,7 +1291,7 @@ export default function App() {
                             isGrammarTab={designerEditorTab === 'grammar'}
                             diagnostics={grammarDiagnostics}
                             codeError={codeError}
-                            className="h-full"
+                            className="h-full min-w-0"
                           />
                         </div>
                       </div>
@@ -1365,6 +1367,8 @@ export default function App() {
               setIncrementalMode={setIncrementalMode}
               parserEngine={parserEngine}
               setParserEngine={setParserEngine}
+              errorRecoveryEnabled={errorRecoveryEnabled}
+              setErrorRecoveryEnabled={setErrorRecoveryEnabled}
               parseDuration={parseDuration}
               cacheStats={cacheStats}
               parseError={parseError}

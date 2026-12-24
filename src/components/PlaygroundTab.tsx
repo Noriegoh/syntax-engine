@@ -26,6 +26,8 @@ interface PlaygroundTabProps {
   setIncrementalMode: (mode: IncrementalMode) => void;
   parserEngine: 'peg' | 'glr';
   setParserEngine: (engine: 'peg' | 'glr') => void;
+  errorRecoveryEnabled: boolean;
+  setErrorRecoveryEnabled: (enabled: boolean) => void;
   parseDuration: number;
   cacheStats: any;
   parseError: any;
@@ -76,6 +78,8 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   setIncrementalMode,
   parserEngine,
   setParserEngine,
+  errorRecoveryEnabled,
+  setErrorRecoveryEnabled,
   parseDuration,
   cacheStats,
   parseError,
@@ -115,6 +119,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [playgroundCstWidth, setPlaygroundCstWidth] = useState(500);
   const [playgroundCstCollapsed, setPlaygroundCstCollapsed] = useState(false);
   const [playgroundInputCollapsed, setPlaygroundInputCollapsed] = useState(false);
+  const [isFatalErrorExpanded, setIsFatalErrorExpanded] = useState(false);
   const [isRecoveredErrorsExpanded, setIsRecoveredErrorsExpanded] = useState(false);
   const transformComponentRef = useRef<any>(null);
 
@@ -281,6 +286,26 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                   </button>
                 </div>
 
+                <button
+                  type="button"
+                  aria-pressed={errorRecoveryEnabled}
+                  onClick={() => setErrorRecoveryEnabled(!errorRecoveryEnabled)}
+                  className={cn(
+                    "flex items-center gap-1 px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded-md transition-colors border",
+                    errorRecoveryEnabled
+                      ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400"
+                      : "bg-rose-500/10 border-rose-500/20 text-rose-400"
+                  )}
+                  title={errorRecoveryEnabled
+                    ? "Error recovery is enabled. Click to stop parsing at the first error."
+                    : "Error recovery is disabled. Click to resume parsing past errors."}
+                >
+                  {errorRecoveryEnabled
+                    ? <CheckCircle2 className="w-3 h-3" />
+                    : <AlertCircle className="w-3 h-3" />}
+                  Recovery {errorRecoveryEnabled ? 'On' : 'Off'}
+                </button>
+
               {/* Benchmarks & Performance Metrics */}
               {cacheStats && (
                 <div className="hidden lg:flex items-center gap-3 text-[9px] font-mono text-slate-400 select-none border-l border-white/10 pl-4 leading-none">
@@ -386,77 +411,107 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           </div>
           
           {parseError && (
-            <div className="p-6 bg-rose-500/10 border-t border-rose-500/20 text-rose-300 text-xs font-mono">
-              <div className="flex gap-3">
-                <AlertCircle className="w-5 h-5 flex-shrink-0 text-rose-500" />
-                <div className="flex-1">
-                  <p className="font-bold text-rose-400 mb-1 tracking-tighter uppercase font-sans">Fatal Parsing Failure</p>
-                  <p className="opacity-90 leading-relaxed max-w-2xl">{parseError.message}</p>
+            <div className="bg-rose-500/10 border-t border-rose-500/20 text-rose-300 text-xs font-mono shrink-0">
+              <button
+                type="button"
+                aria-expanded={isFatalErrorExpanded}
+                onClick={() => setIsFatalErrorExpanded(!isFatalErrorExpanded)}
+                className="w-full flex items-center justify-between p-4 hover:bg-rose-500/5 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <AlertCircle className="w-5 h-5 flex-shrink-0 text-rose-500" />
+                  <span className="font-bold text-rose-400 tracking-tighter uppercase">
+                    Fatal Parsing Failure
+                  </span>
                   {parseError.offset !== undefined && (
-                    <div className="mt-3 flex items-center gap-4">
-                      <span className="text-indigo-400 font-bold px-2 py-0.5 bg-indigo-500/10 rounded border border-indigo-500/20">
-                        Line {getLineAndCol(debouncedTestInput, parseError.offset).line}, Col {getLineAndCol(debouncedTestInput, parseError.offset).col}
-                      </span>
-                      <span className="text-slate-500 text-[10px]">RULE: {parseError.ruleId}</span>
-                    </div>
-                  )}
-
-                  {expectedRules && expectedRules.length > 0 && (
-                    <div className="mt-6 pt-5 border-t border-white/5">
-                      <h4 className="text-[11px] font-extrabold text-slate-400 uppercase tracking-widest mb-3 flex items-center gap-2 font-sans">
-                        <span>Expected Rule Continuations</span>
-                        <span className="px-1.5 py-0.5 text-[9px] bg-slate-800 text-slate-300 rounded font-normal font-sans">
-                          {expectedRules.length} possible
-                        </span>
-                      </h4>
-                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                        {expectedRules.map((item, idx) => {
-                          const isLiteral = item.ruleType === 'literal' || item.ruleType === 'caseInsensitiveLiteral' || item.description.startsWith('"');
-                          const isRegex = item.ruleType === 'regex' || item.description.startsWith('/');
-                          const isSubrule = item.ruleType === 'element';
-
-                          let badgeBg = 'bg-slate-500/10 text-slate-400 border-slate-500/20';
-                          let badgeText = 'PATTERN';
-                          if (isLiteral) {
-                            badgeBg = 'bg-sky-500/10 text-sky-300 border-sky-500/20';
-                            badgeText = 'LITERAL';
-                          } else if (isRegex) {
-                            badgeBg = 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20';
-                            badgeText = 'REGEX';
-                          } else if (isSubrule) {
-                            badgeBg = 'bg-indigo-500/10 text-indigo-300 border-indigo-500/20';
-                            badgeText = 'SUBRULE';
-                          }
-
-                          return (
-                            <div 
-                              key={idx}
-                              onClick={() => onInspectExpectedRule?.(item.elementName)}
-                              className="p-3 bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 hover:border-indigo-500/30 rounded-xl transition-all cursor-pointer flex flex-col justify-between gap-2.5 group shadow-[0_2px_8px_rgba(0,0,0,0.15)] hover:shadow-indigo-500/5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className={`px-2 py-0.5 text-[8.5px] font-bold tracking-wider rounded border ${badgeBg}`}>
-                                  {badgeText}
-                                </span>
-                                <span className="text-[9.5px] text-slate-500 group-hover:text-indigo-300 transition-colors font-sans">
-                                  in <strong className="font-semibold text-slate-400 group-hover:text-indigo-200">{item.elementName}</strong>
-                                </span>
-                              </div>
-                              <div className="font-mono text-xs text-slate-200 bg-black/20 px-2.5 py-1.5 rounded-lg border border-white/5 break-all select-all font-semibold">
-                                {item.description}
-                              </div>
-                              <div className="text-[9px] text-slate-500 group-hover:text-indigo-300 transition-colors flex items-center gap-1 font-sans justify-end font-medium">
-                                <span>Inspect Rule</span>
-                                <span className="transition-transform group-hover:translate-x-0.5">→</span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+                    <span className="text-rose-300/70 text-[10px] truncate">
+                      Line {getLineAndCol(debouncedTestInput, parseError.offset).line}, Col {getLineAndCol(debouncedTestInput, parseError.offset).col}
+                    </span>
                   )}
                 </div>
-              </div>
+                {isFatalErrorExpanded ? (
+                  <ChevronDown className="w-4 h-4 text-rose-500/70" />
+                ) : (
+                  <ChevronUp className="w-4 h-4 text-rose-500/70" />
+                )}
+              </button>
+              <AnimatePresence>
+                {isFatalErrorExpanded && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    className="overflow-hidden"
+                  >
+                    <div className="p-4 pt-0 max-h-64 overflow-y-auto custom-scrollbar">
+                      <p className="opacity-90 leading-relaxed max-w-2xl">{parseError.message}</p>
+                      {parseError.offset !== undefined && (
+                        <div className="mt-3 flex items-center gap-4">
+                          <span className="text-indigo-400 font-bold px-2 py-0.5 bg-indigo-500/10 rounded border border-indigo-500/20">
+                            Line {getLineAndCol(debouncedTestInput, parseError.offset).line}, Col {getLineAndCol(debouncedTestInput, parseError.offset).col}
+                          </span>
+                          <span className="text-slate-500 text-[10px]">RULE: {parseError.ruleId}</span>
+                        </div>
+                      )}
+
+                      {expectedRules && expectedRules.length > 0 && (
+                        <div className="mt-6 pt-5 border-t border-white/5">
+                          <h4 className="text-[11px] font-extrabold text-slate-400 uppercase tracking-widest mb-3 flex items-center gap-2 font-sans">
+                            <span>Expected Rule Continuations</span>
+                            <span className="px-1.5 py-0.5 text-[9px] bg-slate-800 text-slate-300 rounded font-normal font-sans">
+                              {expectedRules.length} possible
+                            </span>
+                          </h4>
+                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                            {expectedRules.map((item, idx) => {
+                              const isLiteral = item.ruleType === 'literal' || item.ruleType === 'caseInsensitiveLiteral' || item.description.startsWith('"');
+                              const isRegex = item.ruleType === 'regex' || item.description.startsWith('/');
+                              const isSubrule = item.ruleType === 'element';
+
+                              let badgeBg = 'bg-slate-500/10 text-slate-400 border-slate-500/20';
+                              let badgeText = 'PATTERN';
+                              if (isLiteral) {
+                                badgeBg = 'bg-sky-500/10 text-sky-300 border-sky-500/20';
+                                badgeText = 'LITERAL';
+                              } else if (isRegex) {
+                                badgeBg = 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20';
+                                badgeText = 'REGEX';
+                              } else if (isSubrule) {
+                                badgeBg = 'bg-indigo-500/10 text-indigo-300 border-indigo-500/20';
+                                badgeText = 'SUBRULE';
+                              }
+
+                              return (
+                                <div
+                                  key={idx}
+                                  onClick={() => onInspectExpectedRule?.(item.elementName)}
+                                  className="p-3 bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 hover:border-indigo-500/30 rounded-xl transition-all cursor-pointer flex flex-col justify-between gap-2.5 group shadow-[0_2px_8px_rgba(0,0,0,0.15)] hover:shadow-indigo-500/5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className={`px-2 py-0.5 text-[8.5px] font-bold tracking-wider rounded border ${badgeBg}`}>
+                                      {badgeText}
+                                    </span>
+                                    <span className="text-[9.5px] text-slate-500 group-hover:text-indigo-300 transition-colors font-sans">
+                                      in <strong className="font-semibold text-slate-400 group-hover:text-indigo-200">{item.elementName}</strong>
+                                    </span>
+                                  </div>
+                                  <div className="font-mono text-xs text-slate-200 bg-black/20 px-2.5 py-1.5 rounded-lg border border-white/5 break-all select-all font-semibold">
+                                    {item.description}
+                                  </div>
+                                  <div className="text-[9px] text-slate-500 group-hover:text-indigo-300 transition-colors flex items-center gap-1 font-sans justify-end font-medium">
+                                    <span>Inspect Rule</span>
+                                    <span className="transition-transform group-hover:translate-x-0.5">→</span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           )}
           {recoveredErrors.length > 0 && (

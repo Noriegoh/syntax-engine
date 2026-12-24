@@ -2625,17 +2625,11 @@ export class SyntaxElement {
     if (cached !== undefined) {
       const cachedRecovered = !!(cached as any).forceRecover;
       const currentRecover = !!ctx.forceRecover;
-      const cachedSuppressed = !!(cached as any).suppressed;
-      const currentSuppressed = !!ctx.suppressRecovery;
       
       let invalidateCache = false;
       if (!cached.error && !currentRecover && cachedRecovered && cached.recoveredErrors && cached.recoveredErrors.length > 0) {
         invalidateCache = true;
       } else if (cached.error && currentRecover && !cachedRecovered) {
-        invalidateCache = true;
-      } else if (cachedSuppressed !== currentSuppressed && (cached.error || (cached.recoveredErrors && cached.recoveredErrors.length > 0))) {
-        // A recovered result must not leak into a backtrackable context (or a
-        // clean failure hide recovery outside one).
         invalidateCache = true;
       }
 
@@ -2683,7 +2677,6 @@ export class SyntaxElement {
     const res = this.parseInternal(text, offset, memo, ctx);
     if (res) {
       (res as any).forceRecover = !!ctx.forceRecover;
-      (res as any).suppressed = !!ctx.suppressRecovery;
     }
 
     if (res && res.error) {
@@ -2851,14 +2844,10 @@ export class SyntaxElement {
 
           const errorMsgToUse = rule.customErrorMessage || res.error || "Match failed";
           
-          let shouldRecover = hasCommitted || ctx.forceRecover;
-          // Inside a backtrackable construct (optional, choice branch, loop
-          // iteration, lookahead) a failure must backtrack cleanly instead of
-          // recovering: recovery there turns a clean retry into a bogus error.
-          if (ctx.suppressRecovery) shouldRecover = false;
+          let shouldRecover = !ctx.disableErrorRecovery && (hasCommitted || ctx.forceRecover);
           if (ctx.isRecoveringSkip) shouldRecover = false;
           let recovered = false;
-          if (!shouldRecover && ctx.rootElement === this && !ctx.isRecoveringSkip) {
+          if (!ctx.disableErrorRecovery && !shouldRecover && ctx.rootElement === this && !ctx.isRecoveringSkip) {
             shouldRecover = true;
           }
 
@@ -3119,23 +3108,6 @@ export class SyntaxElement {
     }
   }
 
-  /**
-   * Runs a parse attempt with error recovery suppressed: the attempt either
-   * matches or fails cleanly, so the caller can backtrack. Used by every
-   * construct that retries (optional, choice alternatives, loop iterations,
-   * lookahead).
-   */
-  private withSuppressedRecovery<T>(ctx: any, fn: () => T): T {
-    if (!ctx) return fn();
-    const prev = ctx.suppressRecovery || 0;
-    ctx.suppressRecovery = prev + 1;
-    try {
-      return fn();
-    } finally {
-      ctx.suppressRecovery = prev;
-    }
-  }
-
   private evaluateOptionalRule(
     rule: Rule,
     text: string,
@@ -3152,7 +3124,7 @@ export class SyntaxElement {
     try {
       if (!isArray) {
       const beforeOptErrorsLength = ctx.recoveredErrors.length;
-      const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(rule.value, text, currentOffset, memo, rule.id, ctx));
+      const res = this.parsePattern(rule.value, text, currentOffset, memo, rule.id, ctx);
       if (res.success) {
         if (res.value && (res.value.width > 0 || res.value.type === 'eof')) {
           results.push(res.value);
@@ -3187,7 +3159,7 @@ export class SyntaxElement {
           if (matchedIndices.has(i)) continue;
           
           const beforeErrorsLength = ctx.recoveredErrors.length;
-          const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(patterns[i], text, scanOffset, memo, rule.id, ctx));
+          const res = this.parsePattern(patterns[i], text, scanOffset, memo, rule.id, ctx);
           globalMaxDependencyLimit = Math.max(globalMaxDependencyLimit, res.dependencyLimit);
           
           if (res.success && res.newOffset > scanOffset) {
@@ -3443,7 +3415,7 @@ export class SyntaxElement {
       let allSuccess = true;
       let dependencyLimit = tempOffset;
       for (const pattern of rule.value) {
-        const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(pattern, text, tempOffset, memo, rule.id, ctx));
+        const res = this.parsePattern(pattern, text, tempOffset, memo, rule.id, ctx);
         dependencyLimit = Math.max(dependencyLimit, res.dependencyLimit);
         if (res.success) {
           tempOffset = res.newOffset;
@@ -3458,7 +3430,7 @@ export class SyntaxElement {
       }
       return { success: true, newOffset: currentOffset, dependencyLimit };
     } else {
-      const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(rule.value, text, scanOffset, memo, rule.id, ctx));
+      const res = this.parsePattern(rule.value, text, scanOffset, memo, rule.id, ctx);
       if (res.success) {
         return { success: false, newOffset: currentOffset, dependencyLimit: res.dependencyLimit, error: `Forbidden pattern matched: ${SyntaxElement.getPatternDescription(rule.value)}` };
       }
@@ -3486,7 +3458,7 @@ export class SyntaxElement {
       let allSuccess = true;
       let dependencyLimit = tempOffset;
       for (const pattern of rule.value) {
-        const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(pattern, text, tempOffset, memo, rule.id, ctx));
+        const res = this.parsePattern(pattern, text, tempOffset, memo, rule.id, ctx);
         dependencyLimit = Math.max(dependencyLimit, res.dependencyLimit);
         if (res.success) {
           tempOffset = res.newOffset;
@@ -3501,7 +3473,7 @@ export class SyntaxElement {
       const desc = rule.value.map((p: any) => SyntaxElement.getPatternDescription(p)).join(' ');
       return { success: false, newOffset: currentOffset, dependencyLimit, error: `Assertion sequence failed: expected ${desc}` };
     } else {
-      const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(rule.value, text, scanOffset, memo, rule.id, ctx));
+      const res = this.parsePattern(rule.value, text, scanOffset, memo, rule.id, ctx);
       if (res.success) {
         return { success: true, newOffset: currentOffset, dependencyLimit: res.dependencyLimit };
       }
@@ -3536,7 +3508,7 @@ export class SyntaxElement {
       if (isPatArray) {
         for (let i = 0; i < pat.length; i++) {
           const beforeErrLength = ctx.recoveredErrors.length;
-          const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(pat[i], text, offset, memo, rule.id, ctx));
+          const res = this.parsePattern(pat[i], text, offset, memo, rule.id, ctx);
           localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
           if (res.success) {
             return { success: true, res, index: i };
@@ -3545,7 +3517,7 @@ export class SyntaxElement {
         }
         return { success: false, res: null, index: -1 };
       } else {
-        const res = this.withSuppressedRecovery(ctx, () => this.parsePattern(pat, text, offset, memo, rule.id, ctx));
+        const res = this.parsePattern(pat, text, offset, memo, rule.id, ctx);
         localMaxOffset = Math.max(localMaxOffset, res.dependencyLimit);
         return { success: res.success, res, index: 0 };
       }
