@@ -377,7 +377,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
           </div>
           
           {parseError && (
-            <div className="p-6 bg-rose-500/10 border-t border-rose-500/20 text-rose-300 text-xs font-mono">
+            <div className="shrink-0 max-h-[45%] overflow-y-auto custom-scrollbar p-6 bg-rose-500/10 border-t border-rose-500/20 text-rose-300 text-xs font-mono">
               <div className="flex gap-3">
                 <AlertCircle className="w-5 h-5 flex-shrink-0 text-rose-500" />
                 <div className="flex-1">
