@@ -267,10 +267,12 @@ parsing with error recovery) is being evaluated against the PEG engine. The
 current state is a workbench option in the playground (Parser: PEG | GLR).
 The remaining work is to make it a first-class engine everywhere:
 
+- [x] Lower trivia as scanner behavior, enforce `Required()` in separated
+      lists, and support `Not()` / `Assert()` as zero-width path predicates.
 - [ ] Fully incorporate the GLR engine into the TS engine
       (`src/lib/lr-parser.ts` becomes part of the engine surface: public
-      entry point, incremental parsing, tree parity with the PEG red tree,
-      trivia and `Required` in separated lists, `Not`/`Assert` lowering).
+      entry point, incremental parsing, and tree/API parity with the PEG red
+      tree).
 - [ ] Port the GLR engine to the 10 codegen targets (C#, Java, C++, Go,
       TypeScript, JavaScript, Python, Dart, Rust, Swift): emit the LALR
       tables from `codegen-core` and a small table-driven runtime per target,

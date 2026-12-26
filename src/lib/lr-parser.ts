@@ -1,17 +1,18 @@
 /**
- * Experimental LR(1) parser generated from the fluent grammar DSL.
+ * Experimental LALR(1) parser generated from the fluent grammar DSL.
  *
  * Prototype for the `experiment/parser-algorithm` branch. It lowers the
- * element graph into productions, builds canonical LR(1) tables, and parses
- * with a scannerless, on-demand lexer (the terminals are the grammar's own
- * literals/regexes). Not wired into the workbench or the code generators yet.
+ * element graph into productions, builds LALR(1) tables, and parses with a
+ * scannerless, on-demand lexer (the terminals are the grammar's own
+ * literals/regexes). It is selectable in the workbench, but is not yet a
+ * first-class engine or wired into the code generators.
  *
  * The lowering maps every PEG-flavoured construct to plain productions:
  * - sequence / choice      -> one production / one production per alternative
  * - optional              -> `O -> p | ??` (arrays become a permutation FSM)
  * - zeroOrMore/oneOrMore   -> left-recursive list productions
  * - separatedBy           -> left-recursive list with separators
- * `Not`/`Assert` have no CFG equivalent and are rejected for now.
+ * `Not`/`Assert` are represented as zero-width path predicates.
  */
 import { SyntaxElement, Rule } from './syntax-element';
 

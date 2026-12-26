@@ -50,6 +50,13 @@ function protoLeaves(node: ProtoNode | null, out: string[] = []): string[] {
   return out;
 }
 
+function protoNodes(node: ProtoNode | null, out: ProtoNode[] = []): ProtoNode[] {
+  if (!node) return out;
+  out.push(node);
+  for (const child of node.children) protoNodes(child, out);
+  return out;
+}
+
 let failures = 0;
 
 const json = EXAMPLE_GRAMMARS.find(e => e.id === 'json')!;
@@ -88,6 +95,36 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
   const peg: any = root.parse(input, 0, new Map(), mkCtx());
   const lr = parseLr(grammar, table, input);
   console.log(`info ${JSON.stringify(input).padEnd(22)} peg=${peg.ast ? 'tree' : 'none'} (${(peg.recoveredErrors ?? []).length} errors) lr=${lr.ok ? 'tree' : 'none'} (${lr.errors?.length ?? 0} recovered)`);
+}
+
+// A stray character in an object key must stay localized to one error node;
+// valid fields after it should still be represented in the recovered tree.
+{
+  const input = [
+    '{',
+    '  "name"d: "SyntaxEngine",',
+    '  "version": 1,',
+    '  "stable": true,',
+    '  "tags": ["parser", "cst", "incremental"],',
+    '  "author": { "org": "SubQ", "extra": null },',
+    '}',
+  ].join('\n');
+  const badOffset = input.indexOf('d:');
+  const peg: any = root.parse(input, 0, new Map(), mkCtx());
+  const lr = parseLr(grammar, table, input);
+  const errorNode = protoNodes(lr.node).find(node =>
+    node.type === 'error_node' && node.children.some(child => child.type === 'skipped' && child.value === 'd'),
+  );
+  const pegError = (peg.recoveredErrors ?? []).find((error: any) => error.offset === badOffset);
+  const lrError = (lr.errors ?? []).find(error => error.offset === badOffset);
+  const leaves = protoLeaves(lr.node);
+  const recovered = lr.ok
+    && !!errorNode
+    && lrError?.recoveredOffset === badOffset + 1
+    && pegError?.recoveredOffset === badOffset + 1
+    && ['"version"', '"stable"', '"tags"', '"author"', '"extra"'].every(value => leaves.includes(value));
+  if (!recovered) failures++;
+  console.log(`${recovered ? 'ok  ' : 'DIFF'} malformed JSON recovers only the stray key character`);
 }
 
 // The real shader grammar: it lowers, builds a table, and GLR parses the
