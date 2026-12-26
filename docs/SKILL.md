@@ -290,29 +290,3 @@ const modifiers = Element("Modifiers")
 ```
 
 ---
-
-## 🛡️ Automatic Error Recovery & Self-Healing
-
-The parser has built-in panic-mode recovery so one error doesn't cause a fatal parse failure.
-
-### 1. Root-level fallback recovery
-A syntax error on the very first token of the root still triggers self-healing even before any commit, so the editor keeps a structured tree (with error nodes) for the rest of the document.
-
-### 2. Forward-scanning synchronization
-When a rule fails inside an element, recovery:
-* collects the candidate patterns (static next siblings, enclosing loop rules and the active rule stack),
-* scans forward until one of them parses successfully,
-* inserts an error node for the skipped text and resumes at the recovered position.
-
-### 3. `ParseError` and squiggly ranges
-Recovered errors land in `ctx.recoveredErrors` as:
-
-```typescript
-export interface ParseError {
-  message: string;
-  offset: number;          // where the error began (fail offset)
-  recoveredOffset?: number; // where synchronization succeeded
-}
-```
-
-That lets editors squiggle exactly `offset` to `recoveredOffset` instead of guessing word bounds.
