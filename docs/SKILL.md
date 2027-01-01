@@ -290,3 +290,60 @@ const modifiers = Element("Modifiers")
 ```
 
 ---
+
+## ⚖️ Precedence & Associativity (GLR)
+
+When targeting the **GLR** engine, you can write flat left-recursive expression grammars instead of factoring them into precedence layers, and disambiguate shift/reduce or reduce/reduce conflicts directly on the DSL:
+
+| Method | Description | Example |
+| :--- | :--- | :--- |
+| **`.Prec(level, assoc?)`** | Assigns a precedence level (higher binds tighter) and optional associativity (`'left' \| 'right' \| 'none'`) to the element and the last added rule. | `.Expects("+").Prec(1, "left")` |
+| **`.Left(level?)`** | Shorthand for `.Prec(level, "left")`. | `.Expects("+").Left(1)` |
+| **`.Right(level?)`** | Shorthand for `.Prec(level, "right")`. | `.Expects("=").Right(0)` |
+| **`.NonAssoc(level?)`** | Shorthand for `.Prec(level, "none")` (drops both sides on an equal-precedence conflict). | `.Expects("==").NonAssoc(1)` |
+
+```typescript
+const expr = Element("Expr");
+const add = Element("Add").Rule(expr).Expects("+").Left(1).Rule(expr).Left(1);
+const mul = Element("Mul").Rule(expr).Expects("*").Left(2).Rule(expr).Left(2);
+const num = Element("Num").Expects(/[0-9]+/);
+expr.OneOff(add, mul, num); // 1+2*3 -> Add(1, Mul(2, 3)) with 0 conflicts
+```
+
+> **PEG vs GLR note:** The **PEG** engine uses ordered choice (first matching `.OneOff(...)` branch wins, greedy loops) and **ignores** `.Prec()`/`.Left()`/`.Right()`/`.NonAssoc()` (it also cannot execute direct left recursion). If a grammar must run on both engines, keep precedence factored into separate elements (like `Additive` -> `Multiplicative` -> `Primary`).
+
+---
+
+## 🔌 External Scanners (PEG & GLR)
+
+For tokens whose boundary depends on dynamic state (e.g. Python `INDENT`/`DEDENT`, heredocs, raw strings with variable delimiters), attach a stateful `ExternalScanner<TState>` with `.External(scanner, tokenName?)`. Both the PEG and GLR engines invoke it:
+
+```typescript
+interface ExternalScanner<TState = any> {
+  name: string;
+  createState(): TState;
+  scan(text: string, offset: number, state: TState): { width: number; state?: TState; tokenType?: string } | null;
+  cloneState?(state: TState): TState; // implement when TState is mutated in place
+}
+
+const depthScanner: ExternalScanner<{ depth: number }> = {
+  name: "Depth",
+  createState: () => ({ depth: 0 }),
+  cloneState: (s) => ({ depth: s.depth }),
+  scan: (text, off, s) => {
+    if (text[off] === "<") return { width: 1, state: { depth: s.depth + 1 }, tokenType: "Open" };
+    if (text[off] === ">" && s.depth > 0) return { width: 1, state: { depth: s.depth - 1 }, tokenType: "Close" };
+    return null;
+  },
+};
+
+const root = Element("Root")
+  .External(depthScanner, "Open")
+  .External(depthScanner, "Close")
+  .ExpectsEOF();
+```
+
+* Implement `cloneState` whenever `TState` is mutable — PEG uses it for backtracking and GLR uses it to isolate parallel branches.
+* Return `null` when the token does not match at `offset`.
+
+---

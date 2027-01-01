@@ -213,6 +213,11 @@ Idea backlog (not committed):
       `.External(scanner, tokenName?)` builder method): shared by both the PEG
       and GLR engines with optional `cloneState()` snapshots for backtracking
       and parallel GLR branches (indentation, heredocs, raw strings).
+- [ ] Left recursion in the PEG engine (Warth et al. memo-seeding): seed
+      `(rule, offset)` with failure and grow the match iteratively so flat
+      left-recursive rules (`Expr = Expr '+' Expr | Num`) work on PEG as well
+      as GLR, carefully keeping incremental memo shifting, `dependencyLimit`,
+      and error recovery consistent.
 - [ ] Capturing lookahead (e.g. `Peek` that fills an AST field without
       consuming): blocked by the tree invariant - fields are derived from
       children, and a captured node with width would make a parent's width

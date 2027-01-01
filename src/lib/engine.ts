@@ -3,7 +3,9 @@
  * Aggregates and re-exports the modular parser components.
  */
 
+export * from './cst';
 export * from './syntax-element';
+export * from './peg-parser';
 export * from './spatial-index';
 export * from './query';
 export * from './codegen-cs';
