@@ -369,32 +369,3 @@ export class RedNode {
   }
 }
 
-// AST Transformer cache helpers
-export function wrapASTTransformerWithIncrementalCache(userAstCode: string): string {
-  return `
-    if (!globalThis.__astCache) {
-      globalThis.__astCache = new WeakMap();
-    }
-    const cache = globalThis.__astCache;
-    
-    function transform(node, fullText) {
-      if (!node) return null;
-      if (node.green && typeof node.green === 'object' && cache.has(node.green)) {
-        return cache.get(node.green);
-      }
-      
-      const innerTransform = (cst, fullText) => {
-        ${userAstCode}
-      };
-      
-      const res = innerTransform(node, fullText);
-      if (node.green && typeof node.green === 'object') {
-        cache.set(node.green, res);
-      }
-      return res;
-    }
-    
-    return transform(cst, fullText);
-  `;
-}
-
