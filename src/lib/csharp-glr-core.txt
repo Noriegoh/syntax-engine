@@ -1,0 +1,990 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace SyntaxEngine.Glr
+{
+    public sealed class GlrNode
+    {
+        public static readonly GlrNode[] EmptyChildren = Array.Empty<GlrNode>();
+
+        public string Type { get; }
+        public string Value { get; }
+        public int Width { get; }
+        public GlrNode[] Children { get; }
+        public int EntryState { get; }
+        public int NtId { get; }
+        public bool HasError { get; }
+
+        public GlrNode(
+            string type,
+            GlrNode[] children,
+            int width,
+            string value = null,
+            int entryState = -1,
+            int ntId = -1,
+            bool hasError = false)
+        {
+            Type = type;
+            Children = children ?? EmptyChildren;
+            Width = width;
+            Value = value;
+            EntryState = entryState;
+            NtId = ntId;
+            HasError = hasError;
+        }
+
+        public string Dump(int indent = 0)
+        {
+            var sb = new StringBuilder();
+            DumpInto(sb, indent);
+            return sb.ToString().TrimEnd('\r', '\n');
+        }
+
+        private void DumpInto(StringBuilder sb, int indent)
+        {
+            sb.Append(' ', indent * 2);
+            sb.Append(Type).Append(" [").Append(Width).Append(']');
+            if (Children.Length == 0 && Value != null)
+            {
+                sb.Append(' ').Append(EscapeJson(Value));
+            }
+            sb.Append('\n');
+            for (int i = 0; i < Children.Length; i++)
+            {
+                Children[i].DumpInto(sb, indent + 1);
+            }
+        }
+
+        public static string EscapeJson(string s)
+        {
+            var sb = new StringBuilder(s.Length + 2);
+            sb.Append('"');
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 32) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+    }
+
+    public sealed class GlrError
+    {
+        public int Offset { get; }
+        public int RecoveredOffset { get; }
+        public string Message { get; }
+
+        public GlrError(int offset, int recoveredOffset, string message)
+        {
+            Offset = offset;
+            RecoveredOffset = recoveredOffset;
+            Message = message;
+        }
+    }
+
+    public sealed class GlrParseResult
+    {
+        public bool Ok { get; set; }
+        public GlrNode Node { get; set; }
+        public int Offset { get; set; }
+        public string Error { get; set; }
+        public int Forks { get; set; }
+        public int Merges { get; set; }
+        public int ReusedSubtrees { get; set; }
+        public List<GlrError> Errors { get; set; } = new List<GlrError>();
+    }
+
+    /// <summary>
+    /// Flat CSR-encoded LALR/GLR tables matching TypeScript's PackedLrTable.
+    /// Action op encoding: 0 = accept, op > 0 = shift(op - 1), op < 0 = reduce(-op - 1).
+    /// </summary>
+    public sealed class GlrPackedTable
+    {
+        public int StartNt { get; init; }
+        public int StateCount { get; init; }
+        public int TerminalCount { get; init; }
+        public int NonterminalCount { get; init; }
+        public int ProductionCount { get; init; }
+
+        public string[] TerminalNames { get; init; }
+        public bool[] TerminalIsSpecific { get; init; }
+        public string[] NonterminalNames { get; init; }
+        public bool[] NonterminalTransparent { get; init; }
+
+        public int[] ProdIds { get; init; }
+        public int[] ProdLhs { get; init; }
+        public int[] ProdRhsLen { get; init; }
+        /// <summary>0 = normal, 1 = list, 2 = predicate.</summary>
+        public int[] ProdKind { get; init; }
+        public string[] ProdNodeType { get; init; }
+
+        public int[] ActionRowOffsets { get; init; }
+        public int[] ActionTerminals { get; init; }
+        public int[] ActionEntryOffsets { get; init; }
+        public int[] ActionOps { get; init; }
+
+        public int[] GotoRowOffsets { get; init; }
+        public int[] GotoNts { get; init; }
+        public int[] GotoStates { get; init; }
+
+        public int Goto(int state, int ntId)
+        {
+            int lo = GotoRowOffsets[state];
+            int hi = GotoRowOffsets[state + 1];
+            int idx = BinarySearch(GotoNts, lo, hi, ntId);
+            return idx < 0 ? -1 : GotoStates[idx];
+        }
+
+        public bool TryGetActionSlice(int state, int termId, out int start, out int end)
+        {
+            int lo = ActionRowOffsets[state];
+            int hi = ActionRowOffsets[state + 1];
+            int entry = BinarySearch(ActionTerminals, lo, hi, termId);
+            if (entry < 0)
+            {
+                start = 0;
+                end = 0;
+                return false;
+            }
+            start = ActionEntryOffsets[entry];
+            end = ActionEntryOffsets[entry + 1];
+            return true;
+        }
+
+        private static int BinarySearch(int[] keys, int lo, int hi, int target)
+        {
+            int l = lo;
+            int r = hi - 1;
+            while (l <= r)
+            {
+                int mid = (l + r) >>> 1;
+                int v = keys[mid];
+                if (v == target) return mid;
+                if (v < target) l = mid + 1;
+                else r = mid - 1;
+            }
+            return -1;
+        }
+    }
+
+    public interface IGlrLexer
+    {
+        int MatchTerminal(int termId, string text, int offset);
+        int SkipLeadingTrivia(string text, int offset);
+        int MatchTrailingTrivia(string text, int offset);
+    }
+
+    public sealed class GlrReuseEntry
+    {
+        public GlrNode Node { get; init; }
+        public int EntryState { get; init; }
+        public int NtId { get; init; }
+        public int GotoState { get; init; }
+        public int NewStart { get; init; }
+        public int NewEnd { get; init; }
+    }
+
+    public sealed class GlrReuseIndex
+    {
+        public Dictionary<int, List<GlrReuseEntry>> ByOffset { get; } = new Dictionary<int, List<GlrReuseEntry>>();
+
+        public static GlrReuseIndex Build(GlrNode root, GlrPackedTable table, int editStart, int editOldEnd, int editNewEnd)
+        {
+            var index = new GlrReuseIndex();
+            int delta = editNewEnd - editOldEnd;
+
+            void Visit(GlrNode node, int oldStart)
+            {
+                int oldEnd = oldStart + node.Width;
+                if (node.Width > 0 && !node.HasError && node.EntryState >= 0 && node.NtId >= 0)
+                {
+                    bool before = oldEnd < editStart;
+                    bool after = oldStart > editOldEnd;
+                    if (before || after)
+                    {
+                        int gotoState = table.Goto(node.EntryState, node.NtId);
+                        if (gotoState >= 0)
+                        {
+                            int newStart = before ? oldStart : oldStart + delta;
+                            int newEnd = before ? oldEnd : oldEnd + delta;
+                            if (!index.ByOffset.TryGetValue(newStart, out var list))
+                            {
+                                list = new List<GlrReuseEntry>();
+                                index.ByOffset[newStart] = list;
+                            }
+                            list.Add(new GlrReuseEntry
+                            {
+                                Node = node,
+                                EntryState = node.EntryState,
+                                NtId = node.NtId,
+                                GotoState = gotoState,
+                                NewStart = newStart,
+                                NewEnd = newEnd
+                            });
+                            return;
+                        }
+                    }
+                }
+                int childOffset = oldStart;
+                for (int i = 0; i < node.Children.Length; i++)
+                {
+                    Visit(node.Children[i], childOffset);
+                    childOffset += node.Children[i].Width;
+                }
+            }
+
+            Visit(root, 0);
+            foreach (var list in index.ByOffset.Values)
+            {
+                if (list.Count > 1) list.Sort((a, b) => b.Node.Width.CompareTo(a.Node.Width));
+            }
+            return index;
+        }
+    }
+
+    public sealed class GlrParser
+    {
+        private const int MaxBranches = 256;
+        private const int MaxSteps = 100_000;
+        private const int MaxRecoveryBranches = 8;
+        private const int MaxRecoveredErrors = 16;
+        private const int MaxInsertions = 8;
+        private const int MaxInsertionCandidates = 6;
+        private const int MaxInsertionDepths = 4;
+        private const int MaxRecoveryForks = 1;
+        private const int ErrorCostBase = 500;
+        private const int ErrorCostInsert = 110;
+        private const int ErrorCostSkipChar = 2;
+        private const int ErrorCostUnwindFrame = 100;
+        private const int MaxRecoveryCostSlack = 1500;
+        private const int StickyErrorGap = 8;
+        private const int RecoveryWindow = 1000;
+        private const int MaxRecoveryCandidates = 12;
+        private const int ProbeSteps = 400;
+
+        private sealed class StateNode
+        {
+            public readonly int Id;
+            public readonly int State;
+            public readonly int Depth;
+            public readonly StateNode Parent;
+            public Dictionary<int, StateNode> Children;
+
+            public StateNode(int id, int state, int depth, StateNode parent)
+            {
+                Id = id;
+                State = state;
+                Depth = depth;
+                Parent = parent;
+            }
+        }
+
+        private sealed class NodeFrame
+        {
+            public readonly NodeFrame Parent;
+            public readonly GlrNode[] Nodes;
+
+            public NodeFrame(NodeFrame parent, GlrNode[] nodes)
+            {
+                Parent = parent;
+                Nodes = nodes;
+            }
+        }
+
+        private sealed class Branch
+        {
+            public StateNode Stack;
+            public NodeFrame Frame;
+            public int Offset;
+            public HashSet<long> Visited;
+            public GlrNode Pending;
+            public List<GlrError> Errors;
+            public int ErrorCost;
+
+            public Branch Clone() => new Branch
+            {
+                Stack = Stack,
+                Frame = Frame,
+                Offset = Offset,
+                Visited = Visited == null ? null : new HashSet<long>(Visited),
+                Pending = Pending,
+                Errors = Errors,
+                ErrorCost = ErrorCost
+            };
+        }
+
+        private struct TermMatch
+        {
+            public int TermId;
+            public int End;
+        }
+
+        private struct RecoveryCandidate
+        {
+            public int Depth;
+            public int ResumeOffset;
+            public int TermId;
+            public int End;
+            public bool Insert;
+        }
+
+        private readonly GlrPackedTable _table;
+        private readonly IGlrLexer _lexer;
+
+        public GlrParser(GlrPackedTable table, IGlrLexer lexer)
+        {
+            _table = table;
+            _lexer = lexer;
+        }
+
+        public GlrParseResult Parse(string text, GlrReuseIndex reuse = null)
+        {
+            int nextStateNodeId = 1;
+            var rootState = new StateNode(nextStateNodeId++, 0, 0, null);
+
+            StateNode PushState(StateNode parent, int state)
+            {
+                parent.Children ??= new Dictionary<int, StateNode>();
+                if (!parent.Children.TryGetValue(state, out var child))
+                {
+                    child = new StateNode(nextStateNodeId++, state, parent.Depth + 1, parent);
+                    parent.Children[state] = child;
+                }
+                return child;
+            }
+
+            static StateNode PopState(StateNode node, int count)
+            {
+                var cur = node;
+                for (int i = 0; i < count; i++) cur = cur.Parent;
+                return cur;
+            }
+
+            long stride = text.Length + 1L;
+            long MergeKey(Branch b) => ((long)b.Stack.Id) * stride + b.Offset;
+
+            var triviaEndCache = new Dictionary<int, int>();
+            int SkipTrivia(int offset)
+            {
+                if (triviaEndCache.TryGetValue(offset, out int cached)) return cached;
+                int at = offset;
+                while (at < text.Length)
+                {
+                    int next = _lexer.SkipLeadingTrivia(text, at);
+                    if (next <= at) break;
+                    at = next;
+                }
+                triviaEndCache[offset] = at;
+                return at;
+            }
+
+            var trailEndCache = new Dictionary<int, int>();
+            int MatchTrailing(int offset)
+            {
+                if (trailEndCache.TryGetValue(offset, out int cached)) return cached;
+                int end = _lexer.MatchTrailingTrivia(text, offset);
+                trailEndCache[offset] = end;
+                return end;
+            }
+
+            var termMatchCache = new Dictionary<long, int>();
+            int MatchTermCached(int termId, int lexOffset)
+            {
+                long key = ((long)lexOffset << 20) | (uint)termId;
+                if (termMatchCache.TryGetValue(key, out int cached)) return cached;
+                int end = _lexer.MatchTerminal(termId, text, lexOffset);
+                termMatchCache[key] = end;
+                return end;
+            }
+
+            var bestTermsCache = new Dictionary<long, List<TermMatch>>();
+            List<TermMatch> BestTerminals(int state, int lexOffset)
+            {
+                long cacheKey = ((long)state) * stride + lexOffset;
+                if (bestTermsCache.TryGetValue(cacheKey, out var cached)) return cached;
+
+                var list = new List<TermMatch>();
+                int bestEnd = -1;
+                int lo = _table.ActionRowOffsets[state];
+                int hi = _table.ActionRowOffsets[state + 1];
+                for (int i = lo; i < hi; i++)
+                {
+                    int termId = _table.ActionTerminals[i];
+                    if (termId == 0)
+                    {
+                        if (lexOffset == text.Length && bestEnd < lexOffset)
+                        {
+                            list.Clear();
+                            list.Add(new TermMatch { TermId = 0, End = lexOffset });
+                            bestEnd = lexOffset;
+                        }
+                        continue;
+                    }
+                    int end = MatchTermCached(termId, lexOffset);
+                    if (end < 0) continue;
+                    if (end > bestEnd)
+                    {
+                        list.Clear();
+                        list.Add(new TermMatch { TermId = termId, End = end });
+                        bestEnd = end;
+                    }
+                    else if (end == bestEnd)
+                    {
+                        list.Add(new TermMatch { TermId = termId, End = end });
+                    }
+                }
+                if (list.Count > 1)
+                {
+                    list.Sort((a, b) =>
+                    {
+                        bool sa = a.TermId > 0 && a.TermId < _table.TerminalIsSpecific.Length && _table.TerminalIsSpecific[a.TermId];
+                        bool sb = b.TermId > 0 && b.TermId < _table.TerminalIsSpecific.Length && _table.TerminalIsSpecific[b.TermId];
+                        return (sb ? 1 : 0).CompareTo(sa ? 1 : 0);
+                    });
+                }
+                bestTermsCache[cacheKey] = list;
+                return list;
+            }
+
+            static List<GlrError> AppendError(List<GlrError> errors, GlrError next)
+            {
+                if (errors.Count > 0)
+                {
+                    var last = errors[errors.Count - 1];
+                    if (next.Offset <= last.RecoveredOffset + StickyErrorGap)
+                    {
+                        var copy = new List<GlrError>(errors);
+                        copy[copy.Count - 1] = new GlrError(last.Offset, Math.Max(last.RecoveredOffset, next.RecoveredOffset), last.Message);
+                        return copy;
+                    }
+                }
+                var updated = new List<GlrError>(errors.Count + 1);
+                updated.AddRange(errors);
+                updated.Add(next);
+                return updated;
+            }
+
+            bool ApplyAction(Branch b, int op, int termId, int end, int lexOffset, out bool accepted, bool inserted = false)
+            {
+                accepted = false;
+                if (op == 0)
+                {
+                    accepted = true;
+                    return true;
+                }
+                if (op > 0)
+                {
+                    int targetState = op - 1;
+                    string termName = termId == 0 ? "$" : _table.TerminalNames[termId];
+                    if (inserted)
+                    {
+                        b.Frame = new NodeFrame(b.Frame, new[] { new GlrNode($"missing {termName}", GlrNode.EmptyChildren, 0, "") });
+                    }
+                    else
+                    {
+                        int triviaWidth = lexOffset - b.Offset;
+                        var terminal = new GlrNode(termName, GlrNode.EmptyChildren, end - lexOffset, text.Substring(lexOffset, end - lexOffset));
+                        b.Offset = end;
+                        int trailEnd = MatchTrailing(end);
+                        bool hasTrail = trailEnd > end;
+                        if (triviaWidth > 0 && hasTrail)
+                        {
+                            var lead = new GlrNode("LeadingTrivia", GlrNode.EmptyChildren, triviaWidth, text.Substring(b.Offset - (end - lexOffset) - triviaWidth, triviaWidth));
+                            var trail = new GlrNode("TrailingTrivia", GlrNode.EmptyChildren, trailEnd - end, text.Substring(end, trailEnd - end));
+                            b.Frame = new NodeFrame(b.Frame, new[] { lead, terminal, trail });
+                            b.Offset = trailEnd;
+                        }
+                        else if (triviaWidth > 0)
+                        {
+                            var lead = new GlrNode("LeadingTrivia", GlrNode.EmptyChildren, triviaWidth, text.Substring(lexOffset - triviaWidth, triviaWidth));
+                            b.Frame = new NodeFrame(b.Frame, new[] { lead, terminal });
+                        }
+                        else if (hasTrail)
+                        {
+                            var trail = new GlrNode("TrailingTrivia", GlrNode.EmptyChildren, trailEnd - end, text.Substring(end, trailEnd - end));
+                            b.Frame = new NodeFrame(b.Frame, new[] { terminal, trail });
+                            b.Offset = trailEnd;
+                        }
+                        else
+                        {
+                            b.Frame = new NodeFrame(b.Frame, new[] { terminal });
+                        }
+                    }
+                    b.Stack = PushState(b.Stack, targetState);
+                    b.Visited = null;
+                    return true;
+                }
+
+                // Reduce
+                int prodIdx = -op - 1;
+                int lhs = _table.ProdLhs[prodIdx];
+                int rhsLen = _table.ProdRhsLen[prodIdx];
+                int prodKind = _table.ProdKind[prodIdx];
+
+                var baseStack = PopState(b.Stack, rhsLen);
+                int gotoState = _table.Goto(baseStack.State, lhs);
+                if (gotoState < 0) return false;
+                var nextStack = PushState(baseStack, gotoState);
+
+                long cfgKey = ((long)nextStack.Id) * stride + b.Offset;
+                if (b.Visited != null && b.Visited.Contains(cfgKey)) return false;
+
+                var frameCursor = b.Frame;
+                var childrenList = new List<GlrNode>();
+                if (rhsLen > 0)
+                {
+                    var raw = new GlrNode[rhsLen][];
+                    for (int i = rhsLen - 1; i >= 0; i--)
+                    {
+                        raw[i] = frameCursor.Nodes;
+                        frameCursor = frameCursor.Parent;
+                    }
+                    for (int i = 0; i < rhsLen; i++)
+                    {
+                        if (raw[i] != null && raw[i].Length > 0) childrenList.AddRange(raw[i]);
+                    }
+                }
+                if (b.Pending != null)
+                {
+                    childrenList.Insert(0, b.Pending);
+                }
+
+                int totalWidth = 0;
+                bool hasError = b.Pending != null;
+                for (int i = 0; i < childrenList.Count; i++)
+                {
+                    totalWidth += childrenList[i].Width;
+                    if (childrenList[i].HasError || childrenList[i].Type == "error_node") hasError = true;
+                }
+
+                GlrNode[] outNodes;
+                if (prodKind == 1) // list
+                {
+                    string nodeType = _table.ProdNodeType[prodIdx] ?? "list";
+                    if (childrenList.Count > 0 && childrenList[0].Type == nodeType)
+                    {
+                        var lead = childrenList[0];
+                        var merged = new GlrNode[lead.Children.Length + childrenList.Count - 1];
+                        Array.Copy(lead.Children, 0, merged, 0, lead.Children.Length);
+                        int pos = lead.Children.Length;
+                        for (int i = 1; i < childrenList.Count; i++) merged[pos++] = childrenList[i];
+                        outNodes = new[] { new GlrNode(nodeType, merged, totalWidth, null, -1, -1, hasError) };
+                    }
+                    else if (childrenList.Count > 0)
+                    {
+                        outNodes = new[] { new GlrNode(nodeType, childrenList.ToArray(), totalWidth, null, -1, -1, hasError) };
+                    }
+                    else
+                    {
+                        outNodes = GlrNode.EmptyChildren;
+                    }
+                }
+                else if (_table.NonterminalTransparent[lhs])
+                {
+                    outNodes = childrenList.Count > 0 ? childrenList.ToArray() : GlrNode.EmptyChildren;
+                }
+                else
+                {
+                    outNodes = new[] { new GlrNode(_table.NonterminalNames[lhs], childrenList.Count > 0 ? childrenList.ToArray() : GlrNode.EmptyChildren, totalWidth, null, baseStack.State, lhs, hasError) };
+                }
+
+                b.Stack = nextStack;
+                b.Frame = new NodeFrame(frameCursor, outNodes);
+                b.Pending = null;
+                b.Visited ??= new HashSet<long>();
+                b.Visited.Add(cfgKey);
+                return true;
+            }
+
+            GlrParseResult Finish(Branch b, int forks, int merges, int reusedSubtrees)
+            {
+                GlrNode node = (b.Frame != null && b.Frame.Nodes.Length > 0) ? b.Frame.Nodes[0] : null;
+                if (node != null && b.Pending != null)
+                {
+                    var children = new GlrNode[node.Children.Length + 1];
+                    children[0] = b.Pending;
+                    Array.Copy(node.Children, 0, children, 1, node.Children.Length);
+                    node = new GlrNode(node.Type, children, node.Width + b.Pending.Width, node.Value, node.EntryState, node.NtId, true);
+                }
+                return new GlrParseResult
+                {
+                    Ok = true,
+                    Node = node,
+                    Offset = b.Offset,
+                    Forks = forks,
+                    Merges = merges,
+                    ReusedSubtrees = reusedSubtrees,
+                    Errors = b.Errors
+                };
+            }
+
+            var branches = new List<Branch>
+            {
+                new Branch { Stack = rootState, Frame = null, Offset = 0, Errors = new List<GlrError>() }
+            };
+            int furthest = 0;
+            int forks = 0;
+            int merges = 0;
+            int reusedSubtrees = 0;
+
+            for (int step = 0; step < MaxSteps; step++)
+            {
+                var next = new List<Branch>();
+                var merged = new Dictionary<long, int>();
+                Branch acceptedBranch = null;
+
+                for (int bi = 0; bi < branches.Count; bi++)
+                {
+                    var branch = branches[bi];
+                    if (reuse != null && branch.Pending == null && reuse.ByOffset.TryGetValue(branch.Offset, out var bucket))
+                    {
+                        GlrReuseEntry hit = null;
+                        for (int i = 0; i < bucket.Count; i++)
+                        {
+                            var cand = bucket[i];
+                            if (cand.EntryState == branch.Stack.State && cand.NewEnd <= text.Length)
+                            {
+                                hit = cand;
+                                break;
+                            }
+                        }
+                        if (hit != null)
+                        {
+                            branch.Stack = PushState(branch.Stack, hit.GotoState);
+                            branch.Frame = new NodeFrame(branch.Frame, new[] { hit.Node });
+                            branch.Offset = hit.NewEnd;
+                            branch.Visited = null;
+                            if (hit.NewEnd > furthest) furthest = hit.NewEnd;
+                            reusedSubtrees++;
+                            long rk = MergeKey(branch);
+                            if (!merged.TryGetValue(rk, out int ex))
+                            {
+                                merged[rk] = next.Count;
+                                next.Add(branch);
+                            }
+                            else
+                            {
+                                merges++;
+                                if (branch.ErrorCost < next[ex].ErrorCost || (branch.ErrorCost == next[ex].ErrorCost && branch.Errors.Count < next[ex].Errors.Count))
+                                    next[ex] = branch;
+                            }
+                            continue;
+                        }
+                    }
+
+                    int lexOffset = SkipTrivia(branch.Offset);
+                    if (lexOffset > furthest) furthest = lexOffset;
+                    var bestList = BestTerminals(branch.Stack.State, lexOffset);
+                    if (bestList.Count == 0) continue;
+
+                    var ops = new List<(int termId, int end, int op)>();
+                    for (int i = 0; i < bestList.Count; i++)
+                    {
+                        var tm = bestList[i];
+                        if (_table.TryGetActionSlice(branch.Stack.State, tm.TermId, out int s, out int e))
+                        {
+                            for (int j = s; j < e; j++) ops.Add((tm.TermId, tm.End, _table.ActionOps[j]));
+                        }
+                    }
+                    if (ops.Count == 0) continue;
+
+                    int lastIdx = ops.Count - 1;
+                    for (int ai = 0; ai < ops.Count; ai++)
+                    {
+                        var (termId, end, op) = ops[ai];
+                        var b = ai == lastIdx ? branch : branch.Clone();
+                        if (!ApplyAction(b, op, termId, end, lexOffset, out bool acc)) continue;
+                        if (acc)
+                        {
+                            acceptedBranch = b;
+                            break;
+                        }
+                        if (branches.Count == 1 && ops.Count == 1)
+                        {
+                            next.Add(b);
+                            continue;
+                        }
+                        long key = MergeKey(b);
+                        if (!merged.TryGetValue(key, out int existing))
+                        {
+                            merged[key] = next.Count;
+                            next.Add(b);
+                        }
+                        else
+                        {
+                            merges++;
+                            if (b.ErrorCost < next[existing].ErrorCost || (b.ErrorCost == next[existing].ErrorCost && b.Errors.Count < next[existing].Errors.Count))
+                                next[existing] = b;
+                        }
+                    }
+                    if (acceptedBranch != null) break;
+                }
+
+                if (acceptedBranch != null) return Finish(acceptedBranch, forks, merges, reusedSubtrees);
+                if (next.Count > 0)
+                {
+                    if (next.Count > branches.Count) forks += next.Count - branches.Count;
+                    branches = next.Count > MaxBranches ? next.GetRange(0, MaxBranches) : next;
+                    continue;
+                }
+
+                // Forced accept at EOF
+                Branch bestEof = null;
+                for (int i = 0; i < branches.Count; i++)
+                {
+                    if (SkipTrivia(branches[i].Offset) >= text.Length)
+                    {
+                        if (bestEof == null || branches[i].Stack.Depth > bestEof.Stack.Depth) bestEof = branches[i];
+                    }
+                }
+                if (bestEof != null)
+                {
+                    var frames = new List<GlrNode[]>();
+                    for (var f = bestEof.Frame; f != null; f = f.Parent) frames.Add(f.Nodes);
+                    frames.Reverse();
+                    var children = new List<GlrNode>();
+                    if (bestEof.Pending != null) children.Add(bestEof.Pending);
+                    int w = bestEof.Pending?.Width ?? 0;
+                    for (int i = 0; i < frames.Count; i++)
+                    {
+                        for (int j = 0; j < frames[i].Length; j++)
+                        {
+                            children.Add(frames[i][j]);
+                            w += frames[i][j].Width;
+                        }
+                    }
+                    GlrNode node = children.Count == 1
+                        ? children[0]
+                        : children.Count > 0 ? new GlrNode("incomplete", children.ToArray(), w, null, -1, -1, true) : null;
+                    var errs = bestEof.Errors.Count > 0 && bestEof.Errors[bestEof.Errors.Count - 1].Offset == bestEof.Offset
+                        ? bestEof.Errors
+                        : AppendError(bestEof.Errors, new GlrError(bestEof.Offset, bestEof.Offset, "Unexpected end of input"));
+                    return new GlrParseResult { Ok = true, Node = node, Offset = bestEof.Offset, Forks = forks, Merges = merges, ReusedSubtrees = reusedSubtrees, Errors = errs };
+                }
+
+                // Cost-bounded panic + insertion recovery
+                var survivors = new List<Branch>(branches);
+                survivors.Sort((a, b) =>
+                {
+                    int cmp = SkipTrivia(b.Offset).CompareTo(SkipTrivia(a.Offset));
+                    if (cmp != 0) return cmp;
+                    cmp = a.ErrorCost.CompareTo(b.ErrorCost);
+                    if (cmp != 0) return cmp;
+                    return b.Stack.Depth.CompareTo(a.Stack.Depth);
+                });
+                if (survivors.Count > MaxRecoveryBranches) survivors.RemoveRange(MaxRecoveryBranches, survivors.Count - MaxRecoveryBranches);
+
+                var recovered = new List<Branch>();
+                for (int si = 0; si < survivors.Count; si++)
+                {
+                    var branch = survivors[si];
+                    if (branch.Errors.Count >= MaxRecoveredErrors) continue;
+
+                    var stackNodes = new StateNode[branch.Stack.Depth + 1];
+                    for (var cur = branch.Stack; cur != null; cur = cur.Parent) stackNodes[cur.Depth] = cur;
+                    var frameList = new NodeFrame[branch.Stack.Depth + 1];
+                    var fc = branch.Frame;
+                    for (int d = branch.Stack.Depth; d >= 1; d--)
+                    {
+                        frameList[d] = fc;
+                        fc = fc?.Parent;
+                    }
+
+                    int furthestHere = SkipTrivia(branch.Offset);
+                    var candidates = new List<RecoveryCandidate>();
+                    for (int depth = stackNodes.Length - 1; depth >= 0 && candidates.Count < MaxRecoveryCandidates; depth--)
+                    {
+                        int st = stackNodes[depth].State;
+                        int maxD = Math.Min(text.Length, furthestHere + RecoveryWindow);
+                        for (int d = furthestHere; d <= maxD; d++)
+                        {
+                            int lex = SkipTrivia(d);
+                            var terms = BestTerminals(st, lex);
+                            if (terms.Count == 0) continue;
+                            candidates.Add(new RecoveryCandidate { Depth = depth, ResumeOffset = lex, TermId = terms[0].TermId, End = terms[0].End, Insert = false });
+                            break;
+                        }
+                    }
+
+                    int insertions = 0;
+                    for (int i = 0; i < branch.Errors.Count; i++)
+                        if (branch.Errors[i].Offset == branch.Errors[i].RecoveredOffset) insertions++;
+
+                    if (insertions < MaxInsertions)
+                    {
+                        int added = 0;
+                        int minDepth = Math.Max(0, stackNodes.Length - MaxInsertionDepths);
+                        for (int depth = stackNodes.Length - 1; depth >= minDepth && added < MaxInsertionCandidates; depth--)
+                        {
+                            int st = stackNodes[depth].State;
+                            int lo = _table.ActionRowOffsets[st];
+                            int hi = _table.ActionRowOffsets[st + 1];
+                            int perDepth = 0;
+                            for (int i = lo; i < hi && perDepth < 2 && added < MaxInsertionCandidates; i++)
+                            {
+                                int termId = _table.ActionTerminals[i];
+                                if (termId == 0) continue;
+                                int opStart = _table.ActionEntryOffsets[i];
+                                if (_table.ActionOps[opStart] <= 0) continue; // shift only
+                                candidates.Add(new RecoveryCandidate { Depth = depth, ResumeOffset = furthestHere, TermId = termId, End = furthestHere, Insert = true });
+                                perDepth++;
+                                added++;
+                            }
+                        }
+                    }
+
+                    int ScoreCandidate(RecoveryCandidate c)
+                    {
+                        var probe = new Branch { Stack = stackNodes[c.Depth], Frame = frameList[c.Depth], Offset = c.ResumeOffset, Visited = new HashSet<long>(), Errors = new List<GlrError>() };
+                        if (!_table.TryGetActionSlice(probe.Stack.State, c.TermId, out int s0, out int e0) || s0 >= e0) return -1;
+                        if (!ApplyAction(probe, _table.ActionOps[s0], c.TermId, c.End, c.ResumeOffset, out bool acc, c.Insert)) return -1;
+                        for (int ps = 0; ps < ProbeSteps; ps++)
+                        {
+                            if (acc) return 1_000_000_000;
+                            int lex = SkipTrivia(probe.Offset);
+                            var terms = BestTerminals(probe.Stack.State, lex);
+                            if (terms.Count == 0) break;
+                            if (!_table.TryGetActionSlice(probe.Stack.State, terms[0].TermId, out int s1, out int e1) || s1 >= e1) break;
+                            if (!ApplyAction(probe, _table.ActionOps[s1], terms[0].TermId, terms[0].End, lex, out acc)) break;
+                        }
+                        return acc ? 1_000_000_000 : probe.Offset;
+                    }
+
+                    int RepairCost(RecoveryCandidate c)
+                    {
+                        int unwind = Math.Max(0, stackNodes.Length - 1 - c.Depth);
+                        int skipped = c.Insert ? 0 : Math.Max(0, c.ResumeOffset - furthestHere);
+                        return ErrorCostBase + (c.Insert ? ErrorCostInsert : skipped * ErrorCostSkipChar) + unwind * ErrorCostUnwindFrame;
+                    }
+
+                    var evaluated = new List<(RecoveryCandidate cand, int score, int repairCost, int totalCost)>();
+                    for (int ci = 0; ci < candidates.Count; ci++)
+                    {
+                        var c = candidates[ci];
+                        int sc = ScoreCandidate(c);
+                        if (sc < 0) continue;
+                        int rc = RepairCost(c);
+                        evaluated.Add((c, sc, rc, branch.ErrorCost + rc));
+                    }
+                    if (evaluated.Count == 0) continue;
+
+                    evaluated.Sort((a, b) =>
+                    {
+                        bool aAcc = a.score == 1_000_000_000;
+                        bool bAcc = b.score == 1_000_000_000;
+                        if (aAcc != bAcc) return aAcc ? -1 : 1;
+                        if (aAcc)
+                        {
+                            int tc = a.totalCost.CompareTo(b.totalCost);
+                            return tc != 0 ? tc : a.cand.ResumeOffset.CompareTo(b.cand.ResumeOffset);
+                        }
+                        int scCmp = b.score.CompareTo(a.score);
+                        if (scCmp != 0) return scCmp;
+                        int tCmp = a.totalCost.CompareTo(b.totalCost);
+                        return tCmp != 0 ? tCmp : a.cand.ResumeOffset.CompareTo(b.cand.ResumeOffset);
+                    });
+
+                    int bestRepairCost = evaluated[0].repairCost;
+                    int kept = 0;
+                    var recMerged = new HashSet<long>();
+                    for (int ei = 0; ei < evaluated.Count && kept < MaxRecoveryForks; ei++)
+                    {
+                        var (best, _, rc, totalCost) = evaluated[ei];
+                        if (rc > bestRepairCost + MaxRecoveryCostSlack) continue;
+                        kept++;
+
+                        var extra = new List<GlrNode>();
+                        for (int d = best.Depth + 1; d < frameList.Length; d++)
+                        {
+                            if (frameList[d] != null) extra.AddRange(frameList[d].Nodes);
+                        }
+                        int skippedWidth = best.ResumeOffset - furthestHere;
+                        if (skippedWidth > 0)
+                        {
+                            extra.Add(new GlrNode("skipped", GlrNode.EmptyChildren, skippedWidth, text.Substring(furthestHere, skippedWidth), -1, -1, true));
+                        }
+                        GlrNode pending = branch.Pending;
+                        if (extra.Count > 0)
+                        {
+                            if (pending != null && pending.Type == "error_node")
+                            {
+                                var combined = new GlrNode[pending.Children.Length + extra.Count];
+                                Array.Copy(pending.Children, 0, combined, 0, pending.Children.Length);
+                                extra.CopyTo(combined, pending.Children.Length);
+                                int w = 0;
+                                for (int k = 0; k < combined.Length; k++) w += combined[k].Width;
+                                pending = new GlrNode("error_node", combined, w, null, -1, -1, true);
+                            }
+                            else
+                            {
+                                var combined = extra.ToArray();
+                                int w = 0;
+                                for (int k = 0; k < combined.Length; k++) w += combined[k].Width;
+                                pending = new GlrNode("error_node", combined, w, null, -1, -1, true);
+                            }
+                        }
+
+                        string termName = best.TermId == 0 ? "$" : _table.TerminalNames[best.TermId];
+                        string msg = best.Insert
+                            ? $"Syntax error: missing {termName}"
+                            : $"Syntax error: unexpected {GlrNode.EscapeJson(text.Substring(best.ResumeOffset, Math.Min(12, text.Length - best.ResumeOffset)))}";
+                        var recBranch = new Branch
+                        {
+                            Stack = stackNodes[best.Depth],
+                            Frame = frameList[best.Depth],
+                            Offset = best.ResumeOffset,
+                            Pending = pending,
+                            Errors = AppendError(branch.Errors, new GlrError(furthestHere, best.ResumeOffset, msg)),
+                            ErrorCost = totalCost
+                        };
+                        if (_table.TryGetActionSlice(recBranch.Stack.State, best.TermId, out int sA, out int eA))
+                        {
+                            for (int j = sA; j < eA; j++)
+                            {
+                                var b = j == eA - 1 ? recBranch : recBranch.Clone();
+                                if (!ApplyAction(b, _table.ActionOps[j], best.TermId, best.End, best.ResumeOffset, out bool acc, best.Insert)) continue;
+                                if (acc) return Finish(b, forks, merges, reusedSubtrees);
+                                long rk = MergeKey(b);
+                                if (recMerged.Add(rk)) recovered.Add(b);
+                            }
+                        }
+                    }
+                }
+
+                if (recovered.Count == 0)
+                {
+                    var top = survivors[0];
+                    int topOffset = SkipTrivia(top.Offset);
+                    return new GlrParseResult
+                    {
+                        Ok = false,
+                        Offset = topOffset,
+                        Error = $"unexpected input at {topOffset}",
+                        Forks = forks,
+                        Merges = merges,
+                        ReusedSubtrees = reusedSubtrees,
+                        Errors = top.Errors
+                    };
+                }
+                branches = recovered.Count > MaxBranches ? recovered.GetRange(0, MaxBranches) : recovered;
+            }
+
+            return new GlrParseResult { Ok = false, Offset = furthest, Error = "step limit exceeded", Forks = forks, Merges = merges, ReusedSubtrees = reusedSubtrees };
+        }
+    }
+}

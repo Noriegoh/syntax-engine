@@ -1,5 +1,6 @@
 import { SyntaxElement, unwrapToken, NamedRegExp, RuleHelper } from './syntax-element';
 import csharpCoreTemplate from './csharp-core.txt?raw';
+import csharpPegCoreTemplate from './csharp-peg-core.txt?raw';
 import {
   sanitize,
   compileDFA,
@@ -917,7 +918,7 @@ ${suffix}`;
  * debugging aid with a per-element-parse cost in the hot path.
  */
 export function generateCoreCSharpCode(includeProfiler: boolean = false): string {
-  let template = csharpCoreTemplate;
+  let template = csharpCoreTemplate + '\n' + csharpPegCoreTemplate;
   if (!includeProfiler) {
     template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
   } else {

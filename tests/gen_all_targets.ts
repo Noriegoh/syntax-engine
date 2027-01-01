@@ -21,14 +21,19 @@ const compile = process.argv.includes('--compile');
 const vc = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 const MAX_BUFFER = 64 * 1024 * 1024;
 
-function nodeVariant(emitter: string, template: string): string {
+function nodeVariant(emitter: string, _template: string): string {
   const src = `src/lib/${emitter}`;
   const out = `src/lib/${emitter.replace('.ts', '-node.ts')}`;
   let code = fs.readFileSync(src, 'utf8');
-  const importLine = code.match(/import \w+ from '\.\/[\w-]+\.txt\?raw';/);
-  if (!importLine) return src;
-  const varName = importLine[0].match(/import (\w+)/)![1];
-  code = code.replace(importLine[0], `import fs from 'fs'; const ${varName} = fs.readFileSync('src/lib/${template}', 'utf8');`);
+  const matches = code.match(/import \w+ from '\.\/[\w-]+\.txt\?raw';/g);
+  if (!matches || matches.length === 0) return src;
+  let injectedFs = false;
+  for (const importLine of matches) {
+    const m = importLine.match(/import (\w+) from '\.\/([\w-]+\.txt)\?raw';/)!;
+    const prefix = injectedFs ? '' : "import fs from 'fs'; ";
+    injectedFs = true;
+    code = code.replace(importLine, `${prefix}const ${m[1]} = fs.readFileSync('src/lib/${m[2]}', 'utf8');`);
+  }
   fs.writeFileSync(out, code);
   return out;
 }

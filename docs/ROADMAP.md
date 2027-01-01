@@ -300,5 +300,10 @@ The remaining work is to make it a first-class engine everywhere:
       TypeScript, JavaScript, Python, Dart, Rust, Swift): emit the LALR
       tables from `codegen-core` and a small table-driven runtime per target,
       with the same cross-target dump parity gate as the PEG runtimes.
+      - [x] C# (`csharp-core.txt` split into shared + `csharp-peg-core.txt`;
+            `csharp-glr-core.txt` + `codegen-glr-cs.ts` verified 194/194 lines
+            byte-for-byte against TS `parseLr()` on `valid_shader.txt`).
+      - [ ] Remaining targets: Java, C++, Go, TypeScript, JavaScript, Python,
+            Dart, Rust, Swift.
 - [ ] Decide the default engine per surface (workbench, CLI, generated
       parsers) once both are at parity, or keep both selectable.
