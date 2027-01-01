@@ -233,58 +233,23 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                   </button>
                 </div>
 
-              {/* Incremental Parser Options Mode Selector (None = full parse) */}
-              <div className="flex items-center gap-1 bg-white/5 border border-white/10 p-0.5 rounded-md">
-                  <span className="px-1.5 text-[7px] font-bold text-slate-500 uppercase tracking-wider select-none">Mode:</span>
-                  <button
-                    onClick={() => setIncrementalMode(IncrementalMode.PackratMemo)}
-                    className={cn(
-                      "px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded transition-all duration-150 border",
-                      incrementalMode === IncrementalMode.PackratMemo
-                        ? "bg-indigo-500/10 border-indigo-500/20 text-indigo-400"
-                        : "border-transparent text-slate-500 hover:text-slate-300"
-                    )}
-                    title="PackratMemo: Persistent memo cache, no convergence check (Fast Option)"
+              {/* Incremental Parser Mode Selector (PEG-only, compact dropdown) */}
+              {parserEngine === 'peg' && (
+                <label className="flex items-center gap-1 bg-white/5 border border-white/10 px-1.5 py-0.5 rounded-md cursor-pointer">
+                  <span className="text-[7px] font-bold text-slate-500 uppercase tracking-wider select-none">Mode:</span>
+                  <select
+                    value={incrementalMode}
+                    onChange={(e) => setIncrementalMode(Number(e.target.value) as IncrementalMode)}
+                    className="bg-transparent text-[8px] font-bold uppercase tracking-tight text-slate-200 focus:outline-none cursor-pointer pr-1"
+                    title="PEG incremental memo / convergence mode (debug)"
                   >
-                    Packrat
-                  </button>
-                  <button
-                    onClick={() => setIncrementalMode(IncrementalMode.Convergence)}
-                    className={cn(
-                      "px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded transition-all duration-150 border",
-                      incrementalMode === IncrementalMode.Convergence
-                        ? "bg-amber-500/10 border-amber-500/20 text-amber-400"
-                        : "border-transparent text-slate-500 hover:text-slate-300"
-                    )}
-                    title="Convergence: Memo cleared after done parsing (Memory Friendly Option)"
-                  >
-                    Convergence
-                  </button>
-                  <button
-                    onClick={() => setIncrementalMode(IncrementalMode.Both)}
-                    className={cn(
-                      "px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded transition-all duration-150 border",
-                      incrementalMode === IncrementalMode.Both
-                        ? "bg-teal-500/10 border-teal-500/20 text-teal-400"
-                        : "border-transparent text-slate-500 hover:text-slate-300"
-                    )}
-                    title="Both: Persistent memo + Convergence check (Ultimate Option)"
-                  >
-                    Both
-                  </button>
-                  <button
-                    onClick={() => setIncrementalMode(IncrementalMode.None)}
-                    className={cn(
-                      "px-2 py-0.5 text-[8px] font-bold uppercase tracking-tight rounded transition-all duration-150 border",
-                      incrementalMode === IncrementalMode.None
-                        ? "bg-rose-500/10 border-rose-500/20 text-rose-400"
-                        : "border-transparent text-slate-500 hover:text-slate-300"
-                    )}
-                    title="None: No memoization or convergence checks (Baseline)"
-                  >
-                    None
-                  </button>
-                </div>
+                    <option value={IncrementalMode.Both} className="bg-[#12121a] text-teal-400">Both</option>
+                    <option value={IncrementalMode.PackratMemo} className="bg-[#12121a] text-indigo-400">Packrat</option>
+                    <option value={IncrementalMode.Convergence} className="bg-[#12121a] text-amber-400">Convergence</option>
+                    <option value={IncrementalMode.None} className="bg-[#12121a] text-rose-400">None</option>
+                  </select>
+                </label>
+              )}
 
                 <button
                   type="button"
