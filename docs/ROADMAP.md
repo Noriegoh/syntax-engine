@@ -278,10 +278,11 @@ The remaining work is to make it a first-class engine everywhere:
             plus per-state terminal-list caching and trailing-trivia caching.
       - [ ] Precedence & associativity (`Prec` / `Left` / `Right`) and dynamic
             precedence conflict pruning.
-      - [ ] True incremental subtree reuse (match entry LR state across edits,
-            re-parse only the dirty window).
-      - [ ] Combined per-state lexer DFA (single scan per token instead of
-            looping regexes per terminal in the row).
+      - [x] True incremental subtree reuse (match entry LR state across edits,
+            re-parse only the dirty window via `buildLrReuseIndex` +
+            `IncrementalLrParser`).
+      - [x] Per-state first-char lexer dispatch table (`LrStateLexer`, lazily
+            built once per state to skip non-matching literals/keywords in O(1)).
       - [ ] Cost-bounded error recovery (rank skip/insert/error-node costs
             across surviving branches, prune high-cost branches once a clean
             parse exists).

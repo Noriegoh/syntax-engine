@@ -23,6 +23,12 @@ export interface ProtoNode {
   width: number;
   /** Fields from grammar labels (`As("key")`), resolved on the parent node. */
   fields?: Record<string, ProtoNode>;
+  /** LR entry state before pushing goto(entryState, ntId); used for incremental reuse. */
+  entryState?: number;
+  /** Nonterminal id that produced this node; used for incremental reuse. */
+  ntId?: number;
+  /** True when this node or any descendant came from error recovery. */
+  hasError?: boolean;
 }
 
 export interface Terminal {
@@ -431,6 +437,12 @@ export interface LrConflict {
   resolved: string;
 }
 
+export interface LrStateLexer {
+  byFirstChar: Map<number, Terminal[]>;
+  fallback: Terminal[];
+  hasEof: boolean;
+}
+
 export interface LrTable {
   /** One resolved action per (state, terminal) - what a deterministic driver uses. */
   actions: Map<number, Map<number, LrAction>>;
@@ -440,6 +452,8 @@ export interface LrTable {
   stateCount: number;
   conflicts: LrConflict[];
   warnings: string[];
+  /** Lazily built per-state first-char dispatch tables for fast lexing. */
+  stateLexers?: Map<number, LrStateLexer>;
 }
 
 interface LrItem {
@@ -714,6 +728,80 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
 // Parsing
 // ---------------------------------------------------------------------------
 
+export interface LrReuseEntry {
+  node: ProtoNode;
+  entryState: number;
+  ntId: number;
+  gotoState: number;
+  newStart: number;
+  newEnd: number;
+}
+
+export interface LrReuseIndex {
+  /** Keyed by newStart offset -> list of reusable subtrees starting there (largest first). */
+  byOffset: Map<number, LrReuseEntry[]>;
+}
+
+/**
+ * Walks a previous clean/partial parse tree and indexes subtrees whose entire
+ * span is strictly outside [editStart, editOldEnd] (with shifted coordinates
+ * for subtrees after the edit).
+ */
+export function buildLrReuseIndex(
+  root: ProtoNode,
+  table: LrTable,
+  editStart: number,
+  editOldEnd: number,
+  editNewEnd: number,
+): LrReuseIndex {
+  const byOffset = new Map<number, LrReuseEntry[]>();
+  const delta = editNewEnd - editOldEnd;
+
+  const visit = (node: ProtoNode, oldStart: number): void => {
+    const oldEnd = oldStart + node.width;
+    if (node.width > 0 && !node.hasError && node.entryState !== undefined && node.ntId !== undefined) {
+      // Require strict separation from the edited span so boundary trivia,
+      // longest-match lexing and lookahead tokens are untouched.
+      const before = oldEnd < editStart;
+      const after = oldStart > editOldEnd;
+      if (before || after) {
+        const gotoState = table.gotos.get(node.entryState)?.get(node.ntId);
+        if (gotoState !== undefined) {
+          const newStart = before ? oldStart : oldStart + delta;
+          const newEnd = before ? oldEnd : oldEnd + delta;
+          let list = byOffset.get(newStart);
+          if (!list) {
+            list = [];
+            byOffset.set(newStart, list);
+          }
+          list.push({ node, entryState: node.entryState, ntId: node.ntId, gotoState, newStart, newEnd });
+          // Don't recurse inside a reusable subtree: skipping the largest node
+          // saves the most work.
+          return;
+        }
+      }
+    }
+    // Overlaps the edit (or is transparent/non-reusable): descend into children.
+    let childOffset = oldStart;
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i];
+      if (childOffset <= editOldEnd && childOffset + child.width >= editStart) {
+        visit(child, childOffset);
+      } else {
+        visit(child, childOffset);
+      }
+      childOffset += child.width;
+    }
+  };
+
+  visit(root, 0);
+  // Sort each bucket largest-first so the parser prefers skipping big subtrees.
+  for (const list of byOffset.values()) {
+    if (list.length > 1) list.sort((a, b) => b.node.width - a.node.width);
+  }
+  return { byOffset };
+}
+
 export interface LrParseResult {
   ok: boolean;
   node: ProtoNode | null;
@@ -722,6 +810,8 @@ export interface LrParseResult {
   /** GLR statistics: branches forked and branches merged. */
   forks?: number;
   merges?: number;
+  /** Number of untouched subtrees skipped via incremental reuse. */
+  reusedSubtrees?: number;
   /** Recovered errors: where the parser skipped text and where it resumed. */
   errors?: { offset: number; recoveredOffset: number; message: string }[];
 }
@@ -742,7 +832,7 @@ export interface LrParseResult {
  * recovered error, and continues. Unlike PEG recovery, this never re-parses
  * candidates speculatively - it only tests the expected terminal set.
  */
-export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrParseResult {
+export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?: LrReuseIndex): LrParseResult {
   // Interned state-stack trie (GSS backbone): equal state stacks share the
   // exact same StateNode and integer id, so branch merging is O(1) with no
   // `states.join(',')` string allocations.
@@ -878,6 +968,72 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     return end;
   };
 
+  const getStateLexer = (stateId: number, row: Map<number, LrAction>): LrStateLexer => {
+    let lexers = table.stateLexers;
+    if (lexers === undefined) {
+      lexers = new Map<number, LrStateLexer>();
+      table.stateLexers = lexers;
+    }
+    let lexer = lexers.get(stateId);
+    if (lexer !== undefined) return lexer;
+    const byFirstChar = new Map<number, Terminal[]>();
+    const fallback: Terminal[] = [];
+    let hasEof = false;
+    const addChar = (code: number, term: Terminal) => {
+      let list = byFirstChar.get(code);
+      if (!list) { list = []; byFirstChar.set(code, list); }
+      list.push(term);
+    };
+    const addLiteralStart = (lit: string, ci: boolean, term: Terminal): boolean => {
+      if (lit.length === 0) return false;
+      const ch = lit[0];
+      if (ci) {
+        addChar(ch.toLowerCase().charCodeAt(0), term);
+        const up = ch.toUpperCase().charCodeAt(0);
+        if (up !== ch.toLowerCase().charCodeAt(0)) addChar(up, term);
+      } else {
+        addChar(ch.charCodeAt(0), term);
+      }
+      return true;
+    };
+    const indexPattern = (p: any, term: Terminal, ci: boolean = false): boolean => {
+      if (p === undefined || p === null) return false;
+      if (p.__isTokenMarker) return indexPattern(p.pattern, term, ci);
+      if (typeof p === 'string') return addLiteralStart(p, ci, term);
+      if (p.__isLiteralExp || (typeof p === 'object' && 'literal' in p && 'pattern' in p)) {
+        const lit = p.literal;
+        if (lit instanceof RegExp) return addLiteralStart(lit.source, true, term);
+        if (typeof lit === 'string') return addLiteralStart(lit, ci, term);
+        return false;
+      }
+      if (typeof p === 'object' && p.type) {
+        switch (p.type) {
+          case 'literal':
+            return indexPattern(p.value, term, false);
+          case 'caseInsensitiveLiteral':
+            return indexPattern(p.value, term, true);
+          case 'literalMatch':
+            return indexPattern(p.value, term, false);
+          case 'caseInsensitiveLiteralMatch':
+            return indexPattern(p.value, term, true);
+          default:
+            return false;
+        }
+      }
+      return false;
+    };
+    for (const termId of row.keys()) {
+      if (termId === 0) { hasEof = true; continue; }
+      const term = grammar.terminalById(termId);
+      if (!term) continue;
+      if (indexPattern(term.pattern, term)) continue;
+      fallback.push(term);
+    }
+    lexer = { byFirstChar, fallback, hasEof };
+    lexers.set(stateId, lexer);
+    return lexer;
+  };
+
   /** All terminals achieving the longest match among those this state expects. */
   const bestTerminals = (row: Map<number, LrAction>, lexOffset: number, stateId?: number): { term: Terminal; end: number }[] => {
     const cacheKey = stateId !== undefined
@@ -889,19 +1045,9 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     }
     let bestEnd = -1;
     const matches: { term: Terminal; end: number }[] = [];
-    for (const termId of row.keys()) {
-      const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId);
-      if (!term) continue;
-      if (termId === 0) {
-        if (lexOffset === text.length && bestEnd < lexOffset) {
-          matches.length = 0;
-          matches.push({ term, end: lexOffset });
-          bestEnd = lexOffset;
-        }
-        continue;
-      }
+    const testCandidate = (term: Terminal) => {
       const end = matchTerminalCached(term, lexOffset);
-      if (end === null) continue;
+      if (end === null) return;
       if (end > bestEnd) {
         matches.length = 0;
         matches.push({ term, end });
@@ -910,6 +1056,34 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         // Keep all tied longest matches so GLR explores both keyword and
         // identifier interpretations instead of picking map insertion order.
         matches.push({ term, end });
+      }
+    };
+    if (stateId !== undefined) {
+      const lexer = getStateLexer(stateId, row);
+      if (lexOffset < text.length) {
+        const bucket = lexer.byFirstChar.get(text.charCodeAt(lexOffset));
+        if (bucket !== undefined) {
+          for (let i = 0; i < bucket.length; i++) testCandidate(bucket[i]);
+        }
+      }
+      for (let i = 0; i < lexer.fallback.length; i++) testCandidate(lexer.fallback[i]);
+      if (lexer.hasEof && lexOffset === text.length && bestEnd < lexOffset) {
+        matches.length = 0;
+        matches.push({ term: EOF_TERMINAL, end: lexOffset });
+        bestEnd = lexOffset;
+      }
+    } else {
+      for (const termId of row.keys()) {
+        if (termId === 0) {
+          if (lexOffset === text.length && bestEnd < lexOffset) {
+            matches.length = 0;
+            matches.push({ term: EOF_TERMINAL, end: lexOffset });
+            bestEnd = lexOffset;
+          }
+          continue;
+        }
+        const term = grammar.terminalById(termId);
+        if (term) testCandidate(term);
       }
     }
     if (matches.length > 1) {
@@ -1025,16 +1199,27 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       const nodeType = prod.nodeType ?? 'list';
       const lead = children[0];
       if (lead && lead.type === nodeType) {
-        outNodes = [{ type: nodeType, children: [...lead.children, ...children.slice(1)], width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0) }];
+        const merged = [...lead.children, ...children.slice(1)];
+        const hasError = !!lead.hasError || children.slice(1).some(c => c.hasError || c.type === 'error_node');
+        outNodes = [{ type: nodeType, children: merged, width: lead.width + children.slice(1).reduce((w, c) => w + c.width, 0), ...(hasError ? { hasError: true } : {}) }];
       } else if (children.length > 0) {
-        outNodes = [{ type: nodeType, children, width }];
+        const hasError = children.some(c => c.hasError || c.type === 'error_node');
+        outNodes = [{ type: nodeType, children, width, ...(hasError ? { hasError: true } : {}) }];
       } else {
         outNodes = [];
       }
     } else if (prod.lhs.transparent) {
       outNodes = children;
     } else {
-      const node: ProtoNode = { type: prod.lhs.name, children, width };
+      const hasError = !!b.pending || children.some(c => c.hasError || c.type === 'error_node');
+      const node: ProtoNode = {
+        type: prod.lhs.name,
+        children,
+        width,
+        entryState: baseStack.state,
+        ntId: prod.lhs.id,
+        ...(hasError ? { hasError: true } : {}),
+      };
       // Resolve `As("label")` fields, addressed by RHS symbol index.
       if (prod.labels && raw.length > 0) {
         const fields: Record<string, ProtoNode> = {};
@@ -1060,6 +1245,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   let furthest = 0;
   let forks = 0;
   let merges = 0;
+  let reusedSubtrees = 0;
 
   const finish = (b: Branch): LrParseResult => {
     let node = b.frame?.nodes[0] ?? null;
@@ -1067,7 +1253,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       node = { ...node, children: [b.pending, ...node.children], width: node.width + b.pending.width };
     }
     node = stripMarkers(node);
-    return { ok: true, node, offset: b.offset, forks, merges, errors: b.errors };
+    return { ok: true, node, offset: b.offset, forks, merges, reusedSubtrees, errors: b.errors };
   };
 
   /**
@@ -1130,6 +1316,41 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     let acceptedBranch: Branch | null = null;
 
     for (const branch of branches) {
+      // Incremental subtree reuse: if a clean untouched subtree from the
+      // previous parse starts at this exact offset with the same LR entry state,
+      // skip straight over it in O(1) instead of re-shifting/re-reducing.
+      if (reuse && branch.pending === null) {
+        const bucket = reuse.byOffset.get(branch.offset);
+        if (bucket !== undefined) {
+          let hit: LrReuseEntry | undefined;
+          for (let i = 0; i < bucket.length; i++) {
+            const cand = bucket[i];
+            if (cand.entryState === branch.stack.state && cand.newEnd <= text.length) {
+              hit = cand;
+              break;
+            }
+          }
+          if (hit !== undefined) {
+            const nextState = pushState(branch.stack, hit.gotoState);
+            branch.stack = nextState;
+            branch.frame = { parent: branch.frame, nodes: [hit.node] };
+            branch.offset = hit.newEnd;
+            branch.visited = EMPTY_VISITED;
+            furthest = Math.max(furthest, hit.newEnd);
+            reusedSubtrees++;
+            const key = branchMergeKey(branch);
+            const existing = merged.get(key);
+            if (existing === undefined) {
+              merged.set(key, next.length);
+              next.push(branch);
+            } else {
+              merges++;
+              if (branch.errors.length < next[existing].errors.length) next[existing] = branch;
+            }
+            continue;
+          }
+        }
+      }
       const row = table.actions.get(branch.stack.state);
       if (!row) continue;
       const lexOffset = skipTrivia(branch.offset);
@@ -1455,6 +1676,7 @@ export function protoToRedNode(node: ProtoNode, offset: number = 0): RedNode {
 
 export interface LrIncrementalStats {
   reused: boolean;
+  reusedSubtrees: number;
   editStart: number;
   editOldEnd: number;
   editNewEnd: number;
@@ -1495,6 +1717,7 @@ export class IncrementalLrParser {
     if (this.lastText === text && this.lastResult !== null) {
       this.lastStats = {
         reused: true,
+        reusedSubtrees: 0,
         editStart: 0,
         editOldEnd: 0,
         editNewEnd: 0,
@@ -1529,11 +1752,15 @@ export class IncrementalLrParser {
       editNewEnd = text.length - suffix;
     }
 
-    const res = parseLr(this.grammar, this.table, text);
+    const reuse = this.lastResult?.node && this.lastText !== null
+      ? buildLrReuseIndex(this.lastResult.node, this.table, editStart, editOldEnd, editNewEnd)
+      : undefined;
+    const res = parseLr(this.grammar, this.table, text, reuse);
     this.lastText = text;
     this.lastResult = res;
     this.lastStats = {
       reused: false,
+      reusedSubtrees: res.reusedSubtrees ?? 0,
       editStart,
       editOldEnd,
       editNewEnd,
