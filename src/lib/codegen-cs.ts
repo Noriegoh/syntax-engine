@@ -1,10 +1,10 @@
 import { SyntaxElement, unwrapToken, NamedRegExp, RuleHelper } from './syntax-element';
 import csharpCoreTemplate from './csharp-core.txt?raw';
-import { 
-  sanitize, 
-  compileDFA, 
-  formatChar, 
-  escapeString, 
+import {
+  sanitize,
+  compileDFA,
+  formatChar,
+  escapeString,
   collectElements,
   collectEnumMembers,
   BaseCodeGenerator,
@@ -12,7 +12,8 @@ import {
   getRegexGeneratedId,
   hasLazyQuantifier,
   DfaRegistry,
-  GrammarAnalysis,
+  GrammarAnalysis
+  ,
   getRuleComment,
   getRecoveryErrorExpr,
   getIsValidNodeExpr,
@@ -51,40 +52,40 @@ function generatePropertiesStrForGroups(
   elName: string
 ): string {
   return Array.from(propertyGroups.entries()).map(([label, mapping]) => {
-     const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
-     if (mapping.isList) {
-         return `        public List<${mapping.type}> ${label} => Children.OfType<${mapping.type}>().ToList();
+    const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
+    if (mapping.isList) {
+      return `        public List<${mapping.type}> ${label} => Children.OfType<${mapping.type}>().ToList();
          public ${elName}Node With${capLabel}(List<${mapping.type}> newChildren)
          {
              return this;
          }`;
-     } else {
-         if (mapping.primitiveType) {
-             const primitiveCSharpType = getCSharpPrimitiveType(mapping.primitiveType);
-             return `        public ${mapping.type} ${label} => Children.OfType<${mapping.type}>().FirstOrDefault();
+    } else {
+      if (mapping.primitiveType) {
+        const primitiveCSharpType = getCSharpPrimitiveType(mapping.primitiveType);
+        return `        public ${mapping.type} ${label} => Children.OfType<${mapping.type}>().FirstOrDefault();
          public ${elName}Node With${capLabel}(${primitiveCSharpType} value)
          {
              var oldChild = this.${label}?.Green;
              var newGreen = Green.ReplaceChild(oldChild, SyntaxGreenNode.From${mapping.primitiveType}(value, oldChild?.RuleId ?? ${mapping.ruleId}));
              return new ${elName}Node(newGreen, Parent, Offset);
          }`;
-         } else {
-             return `        public ${mapping.type} ${label} => Children.OfType<${mapping.type}>().FirstOrDefault();
+      } else {
+        return `        public ${mapping.type} ${label} => Children.OfType<${mapping.type}>().FirstOrDefault();
          public ${elName}Node With${capLabel}(${mapping.type} newNode)
          {
              var oldChild = this.${label}?.Green;
              var newGreen = Green.ReplaceChild(oldChild, newNode?.Green);
              return new ${elName}Node(newGreen, Parent, Offset);
          }`;
-         }
-     }
+      }
+    }
   }).join("\n\n");
 }
 
 
 export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleId: number, type: 'Rule' | 'Spec'): string {
   const patternStr = regex.source;
-  
+
   try {
     const { acceptingStateIds, transitions } = compileDFATransitions(regex);
     // Lazy patterns must stop at the first accepting position: a DFA naturally
@@ -95,7 +96,7 @@ export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleI
       .map(id => lazy ? `                case ${id}: finalMatchLength = i; goto end_match;` : `                case ${id}: finalMatchLength = i; break;`)
       .join('\n');
     const acceptingStatesCases = acceptingCases;
-    
+
     const transitionCasesList: string[] = [];
     for (const trans of transitions) {
       const conditions: string[] = [];
@@ -117,7 +118,7 @@ export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleI
           conditions.push(`                    ${ifKeyword} (${condStr}) { state = ${t.targetId}; break; }`);
         }
       }
-      
+
       if (conditions.length > 0) {
         const lastCond = conditions[conditions.length - 1];
         if (!lastCond.includes('// Fallback transition')) {
@@ -126,13 +127,13 @@ export function generateDFACSharpMethod(methodName: string, regex: RegExp, ruleI
       } else {
         conditions.push(`                    goto end_match;`);
       }
-      
+
       transitionCasesList.push(`            case ${trans.dStateId}:
 ${conditions.join('\n')}
 `);
     }
     const transitionsCases = transitionCasesList.join('\n');
-    
+
     return `
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool ${methodName}(ITextDocument text, int offset, out string matchedValue)
@@ -240,7 +241,7 @@ function compileSpeculativeMatch(
       const leadId = nextSpecId();
       let leadDfaName;
       if (SyntaxElement.defaultLeadingTrivia instanceof RegExp) {
-         leadDfaName = getOrCreateDfaMethod ? getOrCreateDfaMethod(SyntaxElement.defaultLeadingTrivia, 'Spec', ruleId) : undefined;
+        leadDfaName = getOrCreateDfaMethod ? getOrCreateDfaMethod(SyntaxElement.defaultLeadingTrivia, 'Spec', ruleId) : undefined;
       }
       leadSpec = compileSpeculativeMatch(SyntaxElement.defaultLeadingTrivia, ruleId, leadId, childElements, leadDfaName, getOrCreateDfaMethod, getDfaId);
       leadCode = `
@@ -257,7 +258,7 @@ function compileSpeculativeMatch(
       const trailId = nextSpecId();
       let trailDfaName;
       if (SyntaxElement.defaultTrailingTrivia instanceof RegExp) {
-         trailDfaName = getOrCreateDfaMethod ? getOrCreateDfaMethod(SyntaxElement.defaultTrailingTrivia, 'Spec', ruleId) : undefined;
+        trailDfaName = getOrCreateDfaMethod ? getOrCreateDfaMethod(SyntaxElement.defaultTrailingTrivia, 'Spec', ruleId) : undefined;
       }
       trailSpec = compileSpeculativeMatch(SyntaxElement.defaultTrailingTrivia, ruleId, trailId, childElements, trailDfaName, getOrCreateDfaMethod, getDfaId);
       trailCode = `
@@ -369,7 +370,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
 
   for (const el of visibleElements) {
     const elName = sanitize(el.name);
-    
+
     // We analyze the rules of el to extract signature parameters
     const paramsList: { name: string; type: string; decl: string; rule: any }[] = [];
     const usedNames = new Set<string>();
@@ -462,7 +463,7 @@ function generateSyntaxFactory(visibleElements: SyntaxElement[]): string {
 
     // Now, build factory method body
     const sigStr = paramsList.map(p => p.decl).join(", ");
-    
+
     let bodyStatements: string[] = [];
     const capacityTerms: string[] = [];
     for (const rule of el.rules) {
@@ -655,7 +656,7 @@ ${rewriterMethods.join("\n\n")}
 export function generateStronglyTypedNodeClasses(rootElement: SyntaxElement, namespaceName: string = "SyntaxEngine"): string {
   const elements = collectElements(rootElement);
   const rootName = sanitize(rootElement.name);
-  
+
   // 1. Generate Enums for elements marked with MapToEnum
   let enumsCode = "";
   for (const el of elements) {
@@ -681,19 +682,19 @@ namespace ${namespaceName}
 {
 ${enumsCode}${visibleElements.map(el => {
     const elName = sanitize(el.name);
-    
+
     let propertiesStr = "";
-    
+
     // Explicit field binding workflow (Method 2)
     const propertyGroups: Map<string, { type: string, isList: boolean, ruleId: number, primitiveType?: string }> = new Map();
-    
+
     let hasExplicitBindings = false;
     for (const rule of el.rules) {
       if (rule.label && !rule.ignored) {
         hasExplicitBindings = true;
         let csharpType = "RedNode";
         let isList = false;
-        
+
         // Determine type based on rule content
         if (RuleHelper.isLoop(rule)) {
           isList = true;
@@ -721,11 +722,11 @@ ${enumsCode}${visibleElements.map(el => {
         } else if (rule.type === 'choice') {
           csharpType = "RedNode"; // General fallback
         }
-        
+
         propertyGroups.set(rule.label, { type: csharpType, isList, ruleId: rule.id, primitiveType: rule.primitiveType });
       }
     }
-    
+
     if (hasExplicitBindings) {
       propertiesStr = generatePropertiesStrForGroups(propertyGroups, elName);
     } else {
@@ -733,7 +734,7 @@ ${enumsCode}${visibleElements.map(el => {
       const childrenNodeTypes = new Set<string>();
       for (const rule of el.rules) {
         if (rule.ignored) continue;
-        
+
         if (rule.type === 'element' && rule.value instanceof SyntaxElement) {
           if (!rule.value.isHiddenElement) {
             childrenNodeTypes.add(sanitize(rule.value.name));
@@ -779,7 +780,7 @@ ${enumsCode}${visibleElements.map(el => {
     // Enum helper logic inside the class
     let enumHelper = "";
     if (el.isEnumTarget && el.enumName) {
-       enumHelper = `\n        private ${el.enumName}? _kindCache = null;\n        public ${el.enumName} Kind\n        {\n            get\n            {\n                if (_kindCache.HasValue) return _kindCache.Value;\n                string val = this.Value;\n                ${el.enumName} result;\n                // Unmatched values fall back to default (the first member).\n                Enum.TryParse(val, true, out result);\n                _kindCache = result;\n                return result;\n            }\n        }\n`;
+      enumHelper = `\n        private ${el.enumName}? _kindCache = null;\n        public ${el.enumName} Kind\n        {\n            get\n            {\n                if (_kindCache.HasValue) return _kindCache.Value;\n                string val = this.Value;\n                ${el.enumName} result;\n                // Unmatched values fall back to default (the first member).\n                Enum.TryParse(val, true, out result);\n                _kindCache = result;\n                return result;\n            }\n        }\n`;
     }
 
     return `    public class ${elName}Node : SyntaxRedNode
@@ -947,6 +948,10 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `            ${uId}`).join(",\n");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `            { ${uId}, new int[] { ${flat.join(', ')} } }`
+  ).join(",\n");
+
   const ruleIdMapping = analysis.ruleIdMapping
     .map(m => `            { ${m.uniqueId}, ${m.ruleId} }`)
     .join(",\n");
@@ -957,8 +962,7 @@ export function generateParserAndNodeCSharpCode(rootElement: SyntaxElement, name
     return `            { ${e.uniqueId}, new ExpectedRule[] { ${templates.join(", ")} } }`;
   }).join(",\n");
 
-  function getNodeTypeExpr(varName: string)
-  {
+  function getNodeTypeExpr(varName: string) {
     return `${rootName}.GetNodeType(${varName})`;
   }
 
@@ -1111,7 +1115,7 @@ ${lines.join('\n')}
     const ruleBlocks = el.rules.map((rule, ruleIndex) => {
       const ruleId = rule.id;
       const uniqueId = rule.uniqueId ?? rule.id;
-      
+
       const structUpdate = ``;
       const startOffsetForFailure = `currentOffset`;
       if (rule.type === 'literal') {
@@ -1285,7 +1289,7 @@ ${choiceChecks.join("\n")}
           const patterns = rule.value as any[];
           const escErrorsVar = `optListErrors_${ruleId}`;
           const branchChecks: string[] = [];
-          
+
           patterns.forEach((p, idx) => {
             const sId = nextSpecId();
             let specificDfaName: string | undefined;
@@ -1372,7 +1376,7 @@ ${choiceChecks.join("\n")}
           // Skipped alternatives no longer advance the furthest-failure offset,
           // so dispatch is only used where the loop failure cannot recover.
           const keywordDispatch = buildKeywordDispatch(rule, 'ctx.ForceRecover || isRoot');
-          
+
           const branchChecks: string[] = [];
           patterns.forEach((p, idx) => {
             const sId = nextSpecId();
@@ -1483,7 +1487,7 @@ ${choiceChecks.join("\n")}
           // Iteration 0 can inherit ForceRecover (see the loop resets), so the
           // gate keeps the dispatch off whenever recovery could fire.
           const keywordDispatch = buildKeywordDispatch(rule, 'ctx.ForceRecover || isRoot');
-          
+
           const branchChecks: string[] = [];
           patterns.forEach((p, idx) => {
             const sId = nextSpecId();
@@ -1959,7 +1963,7 @@ ${choiceChecks.join("\n")}
             }`;
       }
       if (rule.type === 'eof') {
-         return `
+        return `
             ${getRuleComment(rule)}
             if (!panicked)
             {
@@ -2360,6 +2364,11 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
         };
 
+        private static readonly Dictionary<int, int[]> RuleFirstRanges = new Dictionary<int, int[]>
+        {
+${ruleFirstRangesMapping}
+        };
+
         private static readonly Dictionary<int, ExpectedRule[]> RuleExpectations = new Dictionary<int, ExpectedRule[]>
         {
 ${ruleExpectationsMapping}
@@ -2374,6 +2383,7 @@ ${elementRuleIdsMapping}
 
 ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n') + '\n' : ''}${buildDefaultTriviaCanMatch()}
         HashSet<int> IParserRunner.RuleIsLoop => RuleIsLoop;
+        Dictionary<int, int[]> IParserRunner.RuleFirstRanges => RuleFirstRanges;
         Dictionary<int, int[]> IParserRunner.RuleNextSiblings => RuleNextSiblings;
         Dictionary<int, int> IParserRunner.RuleIdMapping => RuleIdMapping;
         Dictionary<int, ExpectedRule[]> IParserRunner.RuleExpectations => RuleExpectations;

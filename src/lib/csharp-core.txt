@@ -601,8 +601,21 @@ namespace SyntaxEngine.Core
                 int maxScanDep = failStartOffset;
                 for (int i = failStartOffset; i <= text.Length; i++)
                 {
-                    foreach (int candId in candidateRuleIds)
+                    for (int cIdx = 0; cIdx < candidateRuleIds.Count; cIdx++)
                     {
+                        int uid = candidateUniqueIds[cIdx];
+                        int candId = candidateRuleIds[cIdx];
+                        if (i < text.Length && parser.RuleFirstRanges.TryGetValue(uid, out var firstRanges) && firstRanges != null)
+                        {
+                            if (firstRanges.Length == 0) continue;
+                            int ch = text[i];
+                            bool canStart = false;
+                            for (int r = 0; r < firstRanges.Length; r += 2)
+                            {
+                                if (ch >= firstRanges[r] && ch <= firstRanges[r + 1]) { canStart = true; break; }
+                            }
+                            if (!canStart) continue;
+                        }
                         var res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
                         if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
                         if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.Length))
@@ -1495,6 +1508,7 @@ namespace SyntaxEngine.Core
         Dictionary<int, int> RuleIdMapping { get; }
         Dictionary<int, int[]> RuleNextSiblings { get; }
         HashSet<int> RuleIsLoop { get; }
+        Dictionary<int, int[]> RuleFirstRanges { get; }
         Dictionary<int, ExpectedRule[]> RuleExpectations { get; }
         /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
         /// element id it was produced by. GreenNode.RuleId is not identity -

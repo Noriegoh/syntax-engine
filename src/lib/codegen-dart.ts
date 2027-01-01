@@ -829,6 +829,10 @@ export function generateParserAndNodeDartCode(rootElement: SyntaxElement, packag
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `    ${uId}`).join(",\n");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `    ${uId}: const [${flat.join(', ')}]`
+  ).join(",\n");
+
   const ruleIdMapping = analysis.ruleIdMapping
     .map(m => `    ${m.uniqueId}: ${m.ruleId}`)
     .join(",\n");
@@ -2152,6 +2156,10 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
   };
 
+  static final Map<int, List<int>> _ruleFirstRanges = <int, List<int>>{
+${ruleFirstRangesMapping}
+  };
+
   static final Map<int, List<ExpectedRule>> _ruleExpectations = <int, List<ExpectedRule>>{
 ${ruleExpectationsMapping}
   };
@@ -2165,6 +2173,8 @@ ${elementRuleIdsMapping}
 ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n') + '\n' : ''}${buildDefaultTriviaCanMatch()}
   @override
   Set<int> get RuleIsLoop => _ruleIsLoop;
+  @override
+  Map<int, List<int>> get RuleFirstRanges => _ruleFirstRanges;
   @override
   Map<int, List<int>> get RuleNextSiblings => _ruleNextSiblings;
   @override

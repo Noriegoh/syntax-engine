@@ -839,6 +839,10 @@ export function generateParserAndNodeTSCode(rootElement: SyntaxElement, namespac
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `    ${uId}`).join(",\n");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `    [${uId}, [${flat.join(', ')}]]`
+  ).join(",\n");
+
   const ruleIdMapping = analysis.ruleIdMapping
     .map(m => `    [${m.uniqueId}, ${m.ruleId}]`)
     .join(",\n");
@@ -2268,6 +2272,10 @@ const ruleIsLoop: Set<number> = new Set<number>([
 ${ruleIsLoopList}
 ]);
 
+const ruleFirstRanges: Map<number, number[]> = new Map<number, number[]>([
+${ruleFirstRangesMapping}
+]);
+
 const ruleExpectations: Map<number, ExpectedRule[]> = new Map<number, ExpectedRule[]>([
 ${ruleExpectationsMapping}
 ]);
@@ -2282,6 +2290,7 @@ ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n')
 export class ${rootName}Parser implements IParserRunner
 {
     public get RuleIsLoop(): Set<number> { return ruleIsLoop; }
+    public get RuleFirstRanges(): Map<number, number[]> { return ruleFirstRanges; }
     public get RuleNextSiblings(): Map<number, number[]> { return ruleNextSiblings; }
     public get RuleIdMapping(): Map<number, number> { return ruleIdMapping; }
     public get RuleExpectations(): Map<number, ExpectedRule[]> { return ruleExpectations; }

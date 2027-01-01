@@ -859,6 +859,10 @@ export function generateParserAndNodeSwiftCode(rootElement: SyntaxElement, modul
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `        ${uId}`).join(",\n");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `        ${uId}: [${flat.join(', ')}]`
+  ).join(",\n");
+
   const ruleIdMapping = analysis.ruleIdMapping
     .map(m => `        ${m.uniqueId}: ${m.ruleId}`)
     .join(",\n");
@@ -2190,6 +2194,10 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
     ]
 
+    private static let _ruleFirstRanges: [Int: [Int]] = ${ruleFirstRangesMapping ? `[
+${ruleFirstRangesMapping}
+    ]` : '[:]'}
+
     private static let _ruleExpectations: [Int: [ExpectedRule]] = [
 ${ruleExpectationsMapping}
     ]
@@ -2202,6 +2210,7 @@ ${elementRuleIdsMapping}
 
 ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n') + '\n' : ''}${buildDefaultTriviaCanMatch()}
     var RuleIsLoop: Set<Int> { ${rootName}Parser._ruleIsLoop }
+    var RuleFirstRanges: [Int: [Int]] { ${rootName}Parser._ruleFirstRanges }
     var RuleNextSiblings: [Int: [Int]] { ${rootName}Parser._ruleNextSiblings }
     var RuleIdMapping: [Int: Int] { ${rootName}Parser._ruleIdMapping }
     var RuleExpectations: [Int: [ExpectedRule]] { ${rootName}Parser._ruleExpectations }

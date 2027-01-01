@@ -1218,6 +1218,7 @@ namespace SyntaxEngine::Core
         virtual const std::unordered_map<int, int>& getRuleIdMapping() const = 0;
         virtual const std::unordered_map<int, std::vector<int>>& getRuleNextSiblings() const = 0;
         virtual const std::unordered_set<int>& getRuleIsLoop() const = 0;
+        virtual const std::unordered_map<int, std::vector<int>>& getRuleFirstRanges() const = 0;
         virtual const std::unordered_map<int, std::vector<ExpectedRule>>& getRuleExpectations() const = 0;
         /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
         /// element id it was produced by. GreenNode.RuleId is not identity -
@@ -1864,8 +1865,26 @@ namespace SyntaxEngine::Core
                 int maxScanDep = failStartOffset;
                 for (int i = failStartOffset; i <= text->getLength(); i++)
                 {
-                    for (int candId : candidateRuleIds)
+                    for (size_t cIdx = 0; cIdx < candidateRuleIds.size(); cIdx++)
                     {
+                        int uid = candidateUniqueIds[cIdx];
+                        int candId = candidateRuleIds[cIdx];
+                        if (i < text->getLength())
+                        {
+                            auto itFirst = parser->getRuleFirstRanges().find(uid);
+                            if (itFirst != parser->getRuleFirstRanges().end())
+                            {
+                                const auto& firstRanges = itFirst->second;
+                                if (firstRanges.empty()) continue;
+                                int ch = static_cast<int>(static_cast<unsigned short>((*text)[i]));
+                                bool canStart = false;
+                                for (size_t r = 0; r < firstRanges.size(); r += 2)
+                                {
+                                    if (ch >= firstRanges[r] && ch <= firstRanges[r + 1]) { canStart = true; break; }
+                                }
+                                if (!canStart) continue;
+                            }
+                        }
                         ParseResultPtr res = parser->ParseRule(candId, text, i, recoveryMemo.get(), &candidateCtx);
                         if (res != nullptr && res->DependencyLimit > maxScanDep) maxScanDep = res->DependencyLimit;
                         if (res != nullptr && res->Success && !res->Error.has_value() && (res->NewOffset > i || i == text->getLength()))

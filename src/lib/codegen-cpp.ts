@@ -971,6 +971,10 @@ export function generateParserAndNodeCppCode(rootElement: SyntaxElement, namespa
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `            ${uId}`).join(",\n");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `            { ${uId}, { ${flat.join(', ')} } }`
+  ).join(",\n");
+
   const ruleIdMapping = analysis.ruleIdMapping
     .map(m => `            { ${m.uniqueId}, ${m.ruleId} }`)
     .join(",\n");
@@ -2466,6 +2470,10 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
         };
 
+        inline static const std::unordered_map<int, std::vector<int>> RuleFirstRanges = {
+${ruleFirstRangesMapping}
+        };
+
         inline static const std::unordered_map<int, std::vector<ExpectedRule>> RuleExpectations = {
 ${ruleExpectationsMapping}
         };
@@ -2479,6 +2487,7 @@ ${elementRuleIdsMapping}
 ${keywordTrieCode ? '    private:\n' + keywordTrieCode : ''}${defaultTriviaCanMatchCode}
     public:
         const std::unordered_set<int>& getRuleIsLoop() const override { return RuleIsLoop; }
+        const std::unordered_map<int, std::vector<int>>& getRuleFirstRanges() const override { return RuleFirstRanges; }
         const std::unordered_map<int, std::vector<int>>& getRuleNextSiblings() const override { return RuleNextSiblings; }
         const std::unordered_map<int, int>& getRuleIdMapping() const override { return RuleIdMapping; }
         const std::unordered_map<int, std::vector<ExpectedRule>>& getRuleExpectations() const override { return RuleExpectations; }

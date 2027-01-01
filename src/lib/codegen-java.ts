@@ -2438,6 +2438,15 @@ ${ruleNextSiblingsMapping}
 ${ruleIsLoopList}
         ));
 
+        private static final HashMap<Integer, int[]> RuleFirstRanges = initRuleFirstRanges();
+        private static HashMap<Integer, int[]> initRuleFirstRanges() {
+            HashMap<Integer, int[]> m = new HashMap<>();
+${Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `            m.put(${uId}, new int[] { ${flat.join(', ')} });`
+  ).join("\n")}
+            return m;
+        }
+
         private static final HashMap<Integer, ExpectedRule[]> RuleExpectations = new HashMap<>(Map.ofEntries(
 ${ruleExpectationsMapping}
         ));
@@ -2450,6 +2459,7 @@ ${elementRuleIdsMapping}
 
 ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n') + '\n' : ''}${buildDefaultTriviaCanMatch()}
         @Override public HashSet<Integer> getRuleIsLoop() { return RuleIsLoop; }
+        @Override public HashMap<Integer, int[]> getRuleFirstRanges() { return RuleFirstRanges; }
         @Override public HashMap<Integer, int[]> getRuleNextSiblings() { return RuleNextSiblings; }
         @Override public HashMap<Integer, Integer> getRuleIdMapping() { return RuleIdMapping; }
         @Override public HashMap<Integer, ExpectedRule[]> getRuleExpectations() { return RuleExpectations; }
