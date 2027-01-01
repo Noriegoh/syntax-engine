@@ -148,25 +148,33 @@ export const CstInvestigatorTab: React.FC<CstInvestigatorTabProps> = ({
   const matching = useMemo(() => {
     if (currentOffset === null || !parseResult) return [];
     const found: any[] = [];
-    const findMatching = (node: any) => {
+    const findMatching = (node: any, fallbackOffset: number) => {
       if (!node || typeof node !== 'object') return;
-      const start = typeof node.offset === 'number' ? node.offset : node.start;
-      const width = typeof node.width === 'number' ? node.width : (typeof node.end === 'number' && typeof start === 'number' ? node.end - start : undefined);
-      if (typeof start !== 'number' || typeof width !== 'number') return;
+      const start = typeof node.offset === 'number'
+        ? node.offset
+        : typeof node.start === 'number'
+        ? node.start
+        : fallbackOffset;
+      const width = typeof node.width === 'number'
+        ? node.width
+        : (typeof node.end === 'number' ? node.end - start : undefined);
+      if (typeof width !== 'number') return;
       const end = start + width;
       if (currentOffset >= start && currentOffset < end) {
-        found.push({ ...node, _computedStart: start, _computedWidth: width });
+        found.push({ ...node, offset: start, _computedStart: start, _computedWidth: width });
         const val = node.value;
         if (Array.isArray(val)) {
+          let cursor = start;
           for (const child of val) {
-            findMatching(child);
+            findMatching(child, cursor);
+            if (child && typeof child.width === 'number') cursor += child.width;
           }
         } else if (val && typeof val === 'object') {
-          findMatching(val);
+          findMatching(val, start);
         }
       }
     };
-    findMatching(parseResult);
+    findMatching(parseResult, 0);
     return found;
   }, [parseResult, currentOffset]);
 

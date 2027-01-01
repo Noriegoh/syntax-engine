@@ -329,17 +329,19 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
                         : "bg-white/5 border-white/10 text-slate-500"
                     )}
                     title={lastConverged
-                      ? "The edit was resolved by re-parsing one invalidated node and splicing it into the previous tree"
+                      ? (parserEngine === 'glr'
+                          ? "Untouched subtrees from the previous parse were reused via entry LR state matching"
+                          : "The edit was resolved by re-parsing one invalidated node and splicing it into the previous tree")
                       : "The document was parsed without a successful convergence patch"}
                   >
-                    {lastConverged ? "⚡ Converged" : "Full Parse"}
+                    {lastConverged ? (parserEngine === 'glr' ? "⚡ Reused" : "⚡ Converged") : "Full Parse"}
                   </span>
                   <span className="text-slate-600">|</span>
-                  <span>Reused Nodes (Hits): <strong className="text-emerald-400">{cacheStats.hits}</strong></span>
+                  <span>{parserEngine === 'glr' ? "Reused Subtrees" : "Reused Nodes (Hits)"}: <strong className="text-emerald-400">{cacheStats.hits}</strong></span>
                   <span className="text-slate-600">|</span>
-                  <span>Evaluated (Misses): <strong className="text-amber-400">{cacheStats.misses}</strong></span>
+                  <span>{parserEngine === 'glr' ? "Forks" : "Evaluated (Misses)"}: <strong className="text-amber-400">{cacheStats.misses}</strong></span>
                   <span className="text-slate-600">|</span>
-                  <span>Cache Size: <strong className="text-indigo-400">{cacheStats.size}</strong></span>
+                  <span>{parserEngine === 'glr' ? "States" : "Cache Size"}: <strong className="text-indigo-400">{cacheStats.size}</strong></span>
                 </div>
               )}
             </div>

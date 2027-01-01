@@ -43,7 +43,7 @@ import { DEFAULT_CODE } from './lib/defaultTemplates';
 import { VisualRulesInspector } from './components/VisualRulesInspector';
 import { PlaygroundTab } from './components/PlaygroundTab';
 import { AssistantPanel } from './components/AssistantPanel';
-import { LrGrammar, buildLrTable, parseLr } from './lib/lr-parser';
+import { LrGrammar, LrTable, ProtoNode, IncrementalLrParser, buildLrTable, protoToGreenNode } from './lib/lr-parser';
 import { GrammarCodeMirror } from './components/GrammarCodeMirror';
 import { SkillGuide } from './components/SkillGuide';
 
@@ -380,7 +380,7 @@ export default function App() {
   // is the experiment on this branch (LALR tables + error recovery).
   const [parserEngine, setParserEngine] = useState<'peg' | 'glr'>('peg');
   // LALR tables are expensive to build, so they are cached per compiled grammar.
-  const glrCacheRef = useRef<{ root: SyntaxElement; grammar: LrGrammar; table: any } | null>(null);
+  const glrCacheRef = useRef<{ root: SyntaxElement; grammar: LrGrammar; table: LrTable; incremental: IncrementalLrParser } | null>(null);
   const [errorRecoveryEnabled, setErrorRecoveryEnabled] = useState(true);
   const [lastConverged, setLastConverged] = useState<boolean>(false);
   const [cacheStats, setCacheStats] = useState<{ hits: number; misses: number; size: number } | null>(null);
@@ -816,30 +816,68 @@ export default function App() {
     if (activeTab !== 'playground') return;
 
     if (rootElement && parserEngine === 'glr') {
-      // GLR experiment: build (once per grammar) the LALR table, then parse.
+      // GLR: build (once per grammar) the LALR table and incremental driver.
       const startTime = performance.now();
       let entry = glrCacheRef.current;
       if (!entry || entry.root !== rootElement) {
         const grammar = new LrGrammar(rootElement);
-        entry = { root: rootElement, grammar, table: buildLrTable(grammar) };
+        const table = buildLrTable(grammar);
+        entry = { root: rootElement, grammar, table, incremental: new IncrementalLrParser(grammar, table) };
         glrCacheRef.current = entry;
       }
-      const res = parseLr(entry.grammar, entry.table, debouncedTestInput);
-      setParseDuration(performance.now() - startTime);
-      setLastConverged(false);
+      const res = entry.incremental.parse(debouncedTestInput);
+      const durationMs = performance.now() - startTime;
+      const stats = entry.incremental.lastStats;
+      const reusedSubtrees = stats?.reusedSubtrees ?? res.reusedSubtrees ?? 0;
+      setParseDuration(durationMs);
+      setLastConverged(!!stats?.reused || reusedSubtrees > 0);
       setRecoveredErrors((res.errors ?? []).map(e => ({
         offset: e.offset, recoveredOffset: e.recoveredOffset, message: e.message, ruleId: 0,
       })) as any);
-      setCacheStats(null);
+      setCacheStats({
+        hits: reusedSubtrees,
+        misses: res.forks ?? 0,
+        size: entry.table.stateCount,
+      });
       setExpectedRulesByOffset({});
       setExpectedRules([]);
-      if (res.ok) {
+      if (cstViewMode === 'performance' && res.node) {
+        const totalWidth = Math.max(1, res.node.width);
+        let nextProfId = 1;
+        const toProfileNode = (node: ProtoNode, offset: number): any => {
+          const childNodes: any[] = [];
+          let cursor = offset;
+          let childWidthSum = 0;
+          for (const ch of node.children) {
+            childNodes.push(toProfileNode(ch, cursor));
+            cursor += ch.width;
+            childWidthSum += ch.width;
+          }
+          const duration = (node.width / totalWidth) * durationMs;
+          const selfTime = (Math.max(0, node.width - childWidthSum) / totalWidth) * durationMs;
+          return {
+            name: node.type,
+            id: node.ntId ?? nextProfId++,
+            offset,
+            duration,
+            selfTime,
+            cacheHit: !!stats?.reused,
+            children: childNodes,
+          };
+        };
+        setProfileRoot(toProfileNode(res.node, 0));
+      } else if (cstViewMode !== 'performance') {
+        setProfileRoot(null);
+      }
+      if (res.ok && res.node) {
+        const greenRoot = protoToGreenNode(res.node);
         setParseError(null);
-        setParseResult(res.node);
-        latestCSTRef.current = res.node as any;
+        setParseResult(greenRoot);
+        latestCSTRef.current = greenRoot;
       } else {
         setParseError({ message: res.error ?? 'Parsing failed', offset: res.offset });
         setParseResult(null);
+        latestCSTRef.current = null;
       }
       return;
     }
