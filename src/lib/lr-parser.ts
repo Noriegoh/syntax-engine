@@ -14,7 +14,7 @@
  * - separatedBy           -> left-recursive list with separators
  * `Not`/`Assert` are represented as zero-width path predicates.
  */
-import { SyntaxElement, Rule } from './syntax-element';
+import { SyntaxElement, Rule, GreenNode, RedNode } from './syntax-element';
 
 export interface ProtoNode {
   type: string;
@@ -807,21 +807,61 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     return [...errors, next];
   };
 
-  /** The longest terminal match among the terminals this state expects. */
-  const bestTerminal = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number } | null => {
-    let best: { term: Terminal; end: number } | null = null;
+  // Cache terminal matches per (lexOffset, termId): many GLR branches probe the
+  // same terminals at the same input position.
+  const termMatchCache = new Map<number, Map<number, number | null>>();
+  const matchTerminalCached = (term: Terminal, lexOffset: number): number | null => {
+    let atOffset = termMatchCache.get(lexOffset);
+    if (atOffset === undefined) {
+      atOffset = new Map<number, number | null>();
+      termMatchCache.set(lexOffset, atOffset);
+    }
+    const cached = atOffset.get(term.id);
+    if (cached !== undefined) return cached;
+    const end = matchTerminal(term, text, lexOffset);
+    atOffset.set(term.id, end);
+    return end;
+  };
+
+  /** All terminals achieving the longest match among those this state expects. */
+  const bestTerminals = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number }[] => {
+    let bestEnd = -1;
+    const matches: { term: Terminal; end: number }[] = [];
     for (const termId of row.keys()) {
       const term = termId === 0 ? EOF_TERMINAL : grammar.terminalById(termId);
       if (!term) continue;
       if (termId === 0) {
-        if (lexOffset === text.length && !best) best = { term, end: lexOffset };
+        if (lexOffset === text.length && bestEnd < lexOffset) {
+          matches.length = 0;
+          matches.push({ term, end: lexOffset });
+          bestEnd = lexOffset;
+        }
         continue;
       }
-      const end = matchTerminal(term, text, lexOffset);
+      const end = matchTerminalCached(term, lexOffset);
       if (end === null) continue;
-      if (!best || end > best.end || (end === best.end && term.key === 'eof')) best = { term, end };
+      if (end > bestEnd) {
+        matches.length = 0;
+        matches.push({ term, end });
+        bestEnd = end;
+      } else if (end === bestEnd && term.key !== 'eof') {
+        // Keep all tied longest matches so GLR explores both keyword and
+        // identifier interpretations instead of picking map insertion order.
+        matches.push({ term, end });
+      }
     }
-    return best;
+    if (matches.length > 1) {
+      // Prefer literal / keyword terminals over regexes when tied.
+      const isSpecific = (t: Terminal) => t.key.startsWith('lit:') || t.key.startsWith('ci:') || t.key.startsWith('lm:');
+      matches.sort((a, b) => Number(isSpecific(b.term)) - Number(isSpecific(a.term)));
+    }
+    return matches;
+  };
+
+  /** Single best terminal (prefers literals/keywords over regexes on ties). */
+  const bestTerminal = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number } | null => {
+    const all = bestTerminals(row, lexOffset);
+    return all.length > 0 ? all[0] : null;
   };
 
   const cloneBranch = (b: Branch): Branch => ({
@@ -1020,24 +1060,39 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       if (!row) continue;
       const lexOffset = skipTrivia(branch.offset);
       furthest = Math.max(furthest, lexOffset);
-      const best = bestTerminal(row, lexOffset);
-      if (!best) continue;
-      const actionList = table.actionLists.get(branch.states[branch.states.length - 1])?.get(best.term.id) ?? [];
+      const stateActions = table.actionLists.get(branch.states[branch.states.length - 1]);
+      const bestList = bestTerminals(row, lexOffset);
+      if (bestList.length === 0 || !stateActions) continue;
 
-      for (let ai = 0; ai < actionList.length; ai++) {
-        const b = ai === 0 ? branch : cloneBranch(branch);
-        if (!applyAction(b, actionList[ai], best.term, best.end, lexOffset, accepted)) continue;
+      const actionsToRun: { term: Terminal; end: number; action: LrAction }[] = [];
+      for (const cand of bestList) {
+        const list = stateActions.get(cand.term.id);
+        if (!list) continue;
+        for (const action of list) {
+          actionsToRun.push({ term: cand.term, end: cand.end, action });
+        }
+      }
+      if (actionsToRun.length === 0) continue;
+
+      const lastActionIndex = actionsToRun.length - 1;
+      for (let ai = 0; ai < actionsToRun.length; ai++) {
+        const { term, end, action } = actionsToRun[ai];
+        // Clone before mutating so later actions see the original branch;
+        // reuse the original only for the final action.
+        const b = ai === lastActionIndex ? branch : cloneBranch(branch);
+        if (!applyAction(b, action, term, end, lexOffset, accepted)) continue;
         if (accepted.value) { acceptedBranch = b; break; }
         // A single branch with a single action has nothing to merge with.
-        if (branches.length === 1 && actionList.length === 1) { next.push(b); continue; }
-        const key = b.states.join(',');
+        if (branches.length === 1 && actionsToRun.length === 1) { next.push(b); continue; }
+        const key = `${b.states.join(',')}@${b.offset}`;
         const existing = merged.get(key);
         if (existing === undefined) {
           merged.set(key, next.length);
           next.push(b);
         } else {
           merges++;
-          if (b.offset > next[existing].offset) next[existing] = b;
+          // Same state stack and offset: prefer fewer errors.
+          if (b.errors.length < next[existing].errors.length) next[existing] = b;
         }
       }
       if (accepted.value) break;
@@ -1200,12 +1255,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
           }),
         };
         const actionList = table.actionLists.get(recoveredBranch.states[recoveredBranch.states.length - 1])?.get(best.term.id) ?? [];
+        const lastRecActionIndex = actionList.length - 1;
         for (let ai = 0; ai < actionList.length; ai++) {
-          const b = ai === 0 ? recoveredBranch : cloneBranch(recoveredBranch);
+          const b = ai === lastRecActionIndex ? recoveredBranch : cloneBranch(recoveredBranch);
           const acc = { value: false };
           if (!applyAction(b, actionList[ai], best.term, best.end, best.resumeOffset, acc, best.insert)) continue;
           if (acc.value) return finish(b);
-          const key = b.states.join(',');
+          const key = `${b.states.join(',')}@${b.offset}`;
           if (!recoveredMerged.has(key)) {
             recoveredMerged.set(key, recovered.length);
             recovered.push(b);
@@ -1273,6 +1329,230 @@ export function dumpProtoTree(node: ProtoNode | null, indent = 0): string {
   const lines = [`${'  '.repeat(indent)}${node.type} [${node.width}]${node.value !== undefined && node.children.length === 0 ? ` ${JSON.stringify(node.value)}` : ''}`];
   for (const child of node.children) lines.push(dumpProtoTree(child, indent + 1));
   return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// GreenNode / RedNode bridge
+// ---------------------------------------------------------------------------
+
+/**
+ * Converts a GLR ProtoNode tree into the shared GreenNode representation
+ * so CST queries, visualizers and conformance helpers can consume GLR output.
+ * Leaf nodes carry their matched text string; interior nodes carry their
+ * converted child GreenNode array.
+ */
+export function protoToGreenNode(node: ProtoNode, ruleId: number = 0): GreenNode {
+  if (node.children.length === 0) {
+    return GreenNode.create(node.type, node.value ?? '', ruleId, node.width);
+  }
+  const children = node.children.map(child => protoToGreenNode(child, ruleId));
+  return GreenNode.create(node.type, children, ruleId, node.width);
+}
+
+/** Converts a GLR ProtoNode tree into a RedNode rooted at offset 0. */
+export function protoToRedNode(node: ProtoNode, offset: number = 0): RedNode {
+  const red = new RedNode(protoToGreenNode(node), null, offset);
+  if (node.fields) {
+    for (const [k, v] of Object.entries(node.fields)) {
+      red._fields[k] = new RedNode(protoToGreenNode(v), red, offset);
+    }
+  }
+  return red;
+}
+
+// ---------------------------------------------------------------------------
+// Incremental GLR wrapper
+// ---------------------------------------------------------------------------
+
+export interface LrIncrementalStats {
+  reused: boolean;
+  editStart: number;
+  editOldEnd: number;
+  editNewEnd: number;
+  durationMs: number;
+  forks: number;
+  merges: number;
+}
+
+export interface LrTextEdit {
+  offset: number;
+  oldLength: number;
+  newText: string;
+}
+
+/**
+ * Stateful incremental driver over the LALR/GLR tables.
+ * Caches the previous parse result and skips re-parsing when the text is
+ * unchanged; tracks the edited region for future subtree-splice reuse.
+ */
+export class IncrementalLrParser {
+  private lastText: string | null = null;
+  private lastResult: LrParseResult | null = null;
+  public lastStats: LrIncrementalStats | null = null;
+
+  constructor(
+    public readonly grammar: LrGrammar,
+    public readonly table: LrTable,
+  ) {}
+
+  reset(): void {
+    this.lastText = null;
+    this.lastResult = null;
+    this.lastStats = null;
+  }
+
+  parse(text: string, edit?: LrTextEdit): LrParseResult {
+    const t0 = performance.now();
+    if (this.lastText === text && this.lastResult !== null) {
+      this.lastStats = {
+        reused: true,
+        editStart: 0,
+        editOldEnd: 0,
+        editNewEnd: 0,
+        durationMs: performance.now() - t0,
+        forks: 0,
+        merges: 0,
+      };
+      return this.lastResult;
+    }
+
+    let editStart = 0;
+    let editOldEnd = this.lastText ? this.lastText.length : 0;
+    let editNewEnd = text.length;
+    if (edit) {
+      editStart = edit.offset;
+      editOldEnd = edit.offset + edit.oldLength;
+      editNewEnd = edit.offset + edit.newText.length;
+    } else if (this.lastText !== null) {
+      const oldText = this.lastText;
+      let prefix = 0;
+      const minLen = Math.min(oldText.length, text.length);
+      while (prefix < minLen && oldText.charCodeAt(prefix) === text.charCodeAt(prefix)) prefix++;
+      let suffix = 0;
+      while (
+        suffix < minLen - prefix &&
+        oldText.charCodeAt(oldText.length - 1 - suffix) === text.charCodeAt(text.length - 1 - suffix)
+      ) {
+        suffix++;
+      }
+      editStart = prefix;
+      editOldEnd = oldText.length - suffix;
+      editNewEnd = text.length - suffix;
+    }
+
+    const res = parseLr(this.grammar, this.table, text);
+    this.lastText = text;
+    this.lastResult = res;
+    this.lastStats = {
+      reused: false,
+      editStart,
+      editOldEnd,
+      editNewEnd,
+      durationMs: performance.now() - t0,
+      forks: res.forks,
+      merges: res.merges,
+    };
+    return res;
+  }
+
+  parseToRedNode(text: string, edit?: LrTextEdit): { result: LrParseResult; redNode: RedNode | null } {
+    const result = this.parse(text, edit);
+    return { result, redNode: result.node ? protoToRedNode(result.node) : null };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Serializable LALR/GLR tables for multi-target codegen
+// ---------------------------------------------------------------------------
+
+export interface SerializedLrTerminal {
+  id: number;
+  key: string;
+  name: string;
+}
+
+export interface SerializedLrNonterminal {
+  id: number;
+  name: string;
+  transparent: boolean;
+}
+
+export interface SerializedLrProduction {
+  id: number;
+  lhs: number;
+  /** Encoded symbols: >= 0 for terminal id, < 0 for -(nt.id + 1). */
+  rhs: number[];
+  kind?: 'list' | 'predicate';
+  nodeType?: string;
+}
+
+/** Encoded action tuple: ['s', state] | ['r', prodId] | ['a'] */
+export type SerializedLrAction = ['s', number] | ['r', number] | ['a'];
+
+export interface SerializedLrTable {
+  startNt: number;
+  stateCount: number;
+  terminals: SerializedLrTerminal[];
+  nonterminals: SerializedLrNonterminal[];
+  productions: SerializedLrProduction[];
+  /** state -> terminalId -> unresolved action list (for GLR runtimes). */
+  actions: Record<number, Record<number, SerializedLrAction[]>>;
+  /** state -> nonterminalId -> target state. */
+  gotos: Record<number, Record<number, number>>;
+}
+
+/** Converts an LrGrammar + LrTable into plain JSON-serializable data for target emitters. */
+export function serializeLrTable(grammar: LrGrammar, table: LrTable): SerializedLrTable {
+  const terminals: SerializedLrTerminal[] = [...grammar.terminals.values()]
+    .sort((a, b) => a.id - b.id)
+    .map(t => ({ id: t.id, key: t.key, name: t.name }));
+
+  const nonterminals: SerializedLrNonterminal[] = grammar.nonterminals.map(nt => ({
+    id: nt.id,
+    name: nt.name,
+    transparent: nt.transparent,
+  }));
+
+  const productions: SerializedLrProduction[] = [];
+  for (const nt of grammar.nonterminals) {
+    for (const p of nt.productions) {
+      productions.push({
+        id: p.id,
+        lhs: p.lhs.id,
+        rhs: p.rhs.map(sym => (sym.kind === 'term' ? sym.term.id : -(sym.nt.id + 1))),
+        ...(p.kind ? { kind: p.kind } : {}),
+        ...(p.nodeType ? { nodeType: p.nodeType } : {}),
+      });
+    }
+  }
+
+  const actions: Record<number, Record<number, SerializedLrAction[]>> = {};
+  for (const [state, termMap] of table.actionLists) {
+    const row: Record<number, SerializedLrAction[]> = {};
+    for (const [termId, list] of termMap) {
+      row[termId] = list.map(a =>
+        a.type === 'shift' ? ['s', a.state] : a.type === 'reduce' ? ['r', a.prod.id] : ['a']
+      );
+    }
+    actions[state] = row;
+  }
+
+  const gotos: Record<number, Record<number, number>> = {};
+  for (const [state, ntMap] of table.gotos) {
+    const row: Record<number, number> = {};
+    for (const [ntId, nextState] of ntMap) row[ntId] = nextState;
+    gotos[state] = row;
+  }
+
+  return {
+    startNt: grammar.start.id,
+    stateCount: table.stateCount,
+    terminals,
+    nonterminals,
+    productions,
+    actions,
+    gotos,
+  };
 }
 
 
