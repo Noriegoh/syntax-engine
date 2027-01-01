@@ -12,6 +12,7 @@ import {
   SyntaxElement, Element, Token, DefaultLeadingTrivia, RedNode,
 } from '../src/lib/syntax-element';
 import { IncrementalParser, ParserOptions, IncrementalMode } from '../src/lib/spatial-index';
+import { parsePeg } from '../src/lib/peg-parser';
 import { CSTQuery, QueryMatch, queryCacheStats } from '../src/lib/query';
 
 function loadRoot(): SyntaxElement {
@@ -165,7 +166,7 @@ function main(): number {
   check('empty query matches nothing', new CSTQuery('').run(parsed.ast).length === 0);
 
   // ---- raw green tree ------------------------------------------------------
-  const greenResult: any = root.parse(TEXT, 0, new Map(), mkCtx());
+  const greenResult: any = parsePeg(root, TEXT, 0, new Map(), mkCtx());
   const raw = new CSTQuery('(Pair)').rawRun(greenResult.ast);
   check('rawRun works on a green tree', raw.length >= 3, raw.length);
 

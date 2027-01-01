@@ -18,6 +18,7 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { SyntaxElement, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, Sort, RedNode } from '../src/lib/syntax-element.js';
+import { parsePeg } from '../src/lib/peg-parser.js';
 import { CSTQuery } from '../src/lib/query.js';
 
 const inputsDir = path.resolve('tests/conformance/inputs');
@@ -135,7 +136,7 @@ function tsDump(root: SyntaxElement, text: string): Dump {
     maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [],
     expectedRulesByOffset: {}, recoveredErrors: [], cacheHits: 0, cacheMisses: 0,
   };
-  const res: any = root.parse(text, 0, new Map(), ctx);
+  const res: any = parsePeg(root, text, 0, new Map(), ctx);
   const recovered = (res?.recoveredErrors ?? ctx.recoveredErrors ?? []).map((e: any) => ({ o: e.offset, r: e.recoveredOffset ?? -1 }));
   return {
     newOffset: res?.newOffset ?? -1,
@@ -178,7 +179,7 @@ function nodeSpan(node: any): { s: number; e: number } | null {
 }
 
 function tsQueryDump(root: SyntaxElement, text: string, queries: string[]): any[][] {
-  const res: any = root.parse(text, 0, new Map(), {
+  const res: any = parsePeg(root, text, 0, new Map(), {
     maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [],
     expectedRulesByOffset: {}, recoveredErrors: [], cacheHits: 0, cacheMisses: 0,
   });

@@ -156,6 +156,11 @@ function emitTriviaHelper(
   return `        public int ${methodName}(string text, int offset) => -1;`;
 }
 
+export interface GlrCSharpOptions {
+  /** Emit GlrGreenNode / GlrRedNode adapters implementing SyntaxEngine.Core (enables CSTQuery). */
+  includeCoreBridge?: boolean;
+}
+
 /**
  * Generates a self-contained C# GLR parser file (runtime + CSR int[] tables +
  * \G-anchored lexer) from any SyntaxElement grammar root.
@@ -163,6 +168,7 @@ function emitTriviaHelper(
 export function generateGlrCSharp(
   rootElement: SyntaxElement,
   namespaceName: string = 'SyntaxEngine.Glr',
+  options: GlrCSharpOptions = {},
 ): string {
   const grammar = new LrGrammar(rootElement);
   const table = buildLrTable(grammar);
@@ -279,6 +285,54 @@ ${trailTriviaMethod}
             return Engine.Parse(text, reuse);
         }
     }
-}
+${options.includeCoreBridge ? `
+    public sealed class GlrGreenNode : SyntaxEngine.Core.GreenNode
+    {
+        public string NodeTypeName { get; }
+        public override object TypeObject => NodeTypeName;
+
+        public GlrGreenNode(string nodeTypeName, object value, int ruleId, int width, SyntaxEngine.Core.NodeStructure structure)
+            : base(value, ruleId, width, structure)
+        {
+            NodeTypeName = nodeTypeName;
+        }
+
+        public override SyntaxEngine.Core.GreenNode CreateWith(SyntaxEngine.Core.NodeStructure structure, object value, int width)
+            => new GlrGreenNode(NodeTypeName, value, RuleId, width, structure);
+
+        public override SyntaxEngine.Core.RedNode CreateRedNode(SyntaxEngine.Core.RedNode parent, int offset)
+            => new GlrRedNode(this, parent, offset);
+    }
+
+    public sealed class GlrRedNode : SyntaxEngine.Core.RedNode
+    {
+        public GlrRedNode(SyntaxEngine.Core.GreenNode green, SyntaxEngine.Core.RedNode parent, int offset)
+            : base(green, parent, offset) { }
+    }
+
+    public static class GlrNodeCoreExtensions
+    {
+        public static SyntaxEngine.Core.GreenNode ToGreenNode(this GlrNode node)
+        {
+            if (node == null) return null;
+            if (node.Children.Length == 0)
+            {
+                return new GlrGreenNode(node.Type, node.Value ?? string.Empty, node.NtId >= 0 ? node.NtId : 0, node.Width, SyntaxEngine.Core.NodeStructure.Terminal);
+            }
+            var children = new System.Collections.Generic.List<SyntaxEngine.Core.GreenNode>(node.Children.Length);
+            for (int i = 0; i < node.Children.Length; i++)
+            {
+                children.Add(node.Children[i].ToGreenNode());
+            }
+            return new GlrGreenNode(node.Type, children, node.NtId >= 0 ? node.NtId : 0, node.Width, SyntaxEngine.Core.NodeStructure.Node);
+        }
+
+        public static SyntaxEngine.Core.RedNode ToRedNode(this GlrNode node, int offset = 0)
+        {
+            var green = node.ToGreenNode();
+            return green?.CreateRedNode(null, offset);
+        }
+    }
+` : ''}}
 `;
 }

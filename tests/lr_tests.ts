@@ -12,6 +12,7 @@ import {
 } from '../src/lib/syntax-element';
 import { EXAMPLE_GRAMMARS } from '../src/lib/exampleGrammars';
 import { LrGrammar, buildLrTable, parseLr, dumpProtoTree, ProtoNode } from '../src/lib/lr-parser';
+import { parsePeg } from '../src/lib/peg-parser';
 
 function mkCtx() {
   return { maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [], recoveredErrors: [], cacheHits: 0, cacheMisses: 0, profile: false } as any;
@@ -79,7 +80,7 @@ const inputs = [
 ];
 
 for (const input of inputs) {
-  const peg: any = root.parse(input, 0, new Map(), mkCtx());
+  const peg: any = parsePeg(root, input, 0, new Map(), mkCtx());
   const lr = parseLr(grammar, table, input);
   const pegRoot = peg.ast ? new RedNode(peg.ast, null, 0) : null;
   const pegValues = pegRoot ? pegLeaves(pegRoot) : null;
@@ -92,7 +93,7 @@ for (const input of inputs) {
 
 // Invalid input: recovery is best effort in both engines, so only report.
 for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
-  const peg: any = root.parse(input, 0, new Map(), mkCtx());
+  const peg: any = parsePeg(root, input, 0, new Map(), mkCtx());
   const lr = parseLr(grammar, table, input);
   console.log(`info ${JSON.stringify(input).padEnd(22)} peg=${peg.ast ? 'tree' : 'none'} (${(peg.recoveredErrors ?? []).length} errors) lr=${lr.ok ? 'tree' : 'none'} (${lr.errors?.length ?? 0} recovered)`);
 }
@@ -110,7 +111,7 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
     '}',
   ].join('\n');
   const badOffset = input.indexOf('d:');
-  const peg: any = root.parse(input, 0, new Map(), mkCtx());
+  const peg: any = parsePeg(root, input, 0, new Map(), mkCtx());
   const lr = parseLr(grammar, table, input);
   const errorNode = protoNodes(lr.node).find(node =>
     node.type === 'error_node' && node.children.some(child => child.type === 'skipped' && child.value === 'd'),
@@ -151,7 +152,7 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
 
   // Token-for-token parity with the PEG engine on the valid input.
   const validText = fs.readFileSync('tests/conformance/inputs/valid_shader.txt', 'utf8').replace(/\r\n/g, '\n');
-  const pegValid: any = shaderRoot.parse(validText, 0, new Map(), mkCtx());
+  const pegValid: any = parsePeg(shaderRoot, validText, 0, new Map(), mkCtx());
   const pegValues = pegValid.ast ? pegLeaves(new RedNode(pegValid.ast, null, 0)) : [];
   const glrValues = protoLeaves(parseLr(shaderGrammar, shaderTable, validText).node);
   const parity = JSON.stringify(pegValues) === JSON.stringify(glrValues);
@@ -174,7 +175,7 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
     const cGrammar = new LrGrammar(cRoot);
     const cTable = buildLrTable(cGrammar);
     for (const input of c.inputs) {
-      const peg: any = cRoot.parse(input, 0, new Map(), mkCtx());
+      const peg: any = parsePeg(cRoot, input, 0, new Map(), mkCtx());
       const pegClean = peg?.ast != null && peg?.newOffset === input.length && (peg?.recoveredErrors ?? []).length === 0;
       const lr = parseLr(cGrammar, cTable, input);
       const lrClean = lr.ok && (lr.errors?.length ?? 0) === 0;

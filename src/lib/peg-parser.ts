@@ -90,7 +90,7 @@ class PegRuntime {
     }
 
     if (pattern instanceof SyntaxElement) {
-      const subResult = pattern.parse(text, currentOffset, memo, context);
+      const subResult = parsePeg(pattern, text, currentOffset, memo, context);
       if (subResult && !subResult.error) {
         if (subResult.ast) {
           (subResult.ast as any).parentRuleId = ruleId;
@@ -1653,9 +1653,9 @@ export function installPegRuntime(ctor: typeof SyntaxElement): void {
   _installed = true;
   const pegProto = PegRuntime.prototype as any;
   const targetProto = ctor.prototype as any;
-  _parseEntry = pegProto.parseEntry;
+  _parseEntry = pegProto.parse;
   for (const key of Object.getOwnPropertyNames(pegProto)) {
-    if (key === 'constructor' || key === 'parseEntry') continue;
+    if (key === 'constructor' || key === 'parse' || key === 'parseEntry') continue;
     targetProto[key] = pegProto[key];
   }
 }

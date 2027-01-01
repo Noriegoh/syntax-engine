@@ -1,6 +1,6 @@
-import { ParseResult, ParseError, RedNode, GreenNode } from './syntax-element';
+import { ParseResult, ParseError, RedNode, GreenNode, SyntaxElement } from './syntax-element';
+import { parsePeg } from './peg-parser';
 import { findDiff } from './utils';
-import { SyntaxElement } from './syntax-element';
 
 export enum IncrementalMode {
   None = 0,
@@ -661,7 +661,7 @@ export class IncrementalParser {
     // Baseline Mode (None): Perform standard full top-down parse without persistent/backtracking memo cache
     if (this.options.mode === IncrementalMode.None) {
       const freshMemo = new Map<string, ParseResult>();
-      const res = root.parse(newText, 0, freshMemo, ctx);
+      const res = parsePeg(root, newText, 0, freshMemo, ctx);
       this.lastText = newText;
       this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };
       this.lastContext = ctx;
@@ -675,7 +675,7 @@ export class IncrementalParser {
       ctx.cacheMisses = 0;
       this.emit({ type: 'first-parse', textLength: newText.length });
       
-      const res = root.parse(newText, 0, this.memo, ctx);
+      const res = parsePeg(root, newText, 0, this.memo, ctx);
       this.lastText = newText;
       this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };
       this.lastContext = ctx;
@@ -800,7 +800,7 @@ export class IncrementalParser {
           memoView = tx;
           commitView = () => tx.commit();
         }
-        const result = candidateElement.parse(newText, candidateStart, memoView, ctx);
+        const result = parsePeg(candidateElement, newText, candidateStart, memoView, ctx);
 
         // Check if the result converged. A zero-width result is rejected: it
         // can shrink trivia to nothing without re-checking the token boundary
@@ -866,7 +866,7 @@ export class IncrementalParser {
     ctx.maxOffset = -1;
     ctx.maxError = null;
 
-    const res = root.parse(newText, 0, this.memo, ctx);
+    const res = parsePeg(root, newText, 0, this.memo, ctx);
 
     this.lastText = newText;
     this.lastResult = res || { ast: null, newOffset: 0, error: "Parsing failed", dependencyLimit: 0 };

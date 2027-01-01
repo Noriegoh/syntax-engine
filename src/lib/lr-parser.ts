@@ -15,6 +15,7 @@
  * `Not`/`Assert` are represented as zero-width path predicates.
  */
 import { SyntaxElement, Rule, GreenNode, RedNode, ExternalScanner } from './syntax-element';
+import { parsePeg } from './peg-parser';
 
 export interface ProtoNode {
   type: string;
@@ -1795,7 +1796,7 @@ function matchTrivia(trivia: any, text: string, offset: number, memo: Map<string
       maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [],
       recoveredErrors: [], cacheHits: 0, cacheMisses: 0,
     };
-    const res: any = trivia.parse(text, offset, memo, ctx);
+    const res: any = parsePeg(trivia, text, offset, memo, ctx);
     const end = res?.newOffset;
     return typeof end === 'number' && end > offset ? end : null;
   }

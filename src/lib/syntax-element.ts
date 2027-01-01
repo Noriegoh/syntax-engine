@@ -1,4 +1,3 @@
-import { parsePeg, installPegRuntime } from './peg-parser';
 import { matchRegex, WS_REGEX, nextRuleId, isSimpleCaseInsensitiveRegex } from './utils';
 
 export interface SuggestionItem {
@@ -2132,19 +2131,6 @@ export class SyntaxElement {
     return RuleHelper.isOptional(rule);
   }
 
-  // ==========================================
-  // SECTION 4: PEG PARSING ENTRY (runtime lives in ./peg-parser.ts)
-  // ==========================================
-
-  parse(
-    text: string,
-    offset: number = 0,
-    memo: Map<string, ParseResult> = new Map(),
-    context?: any
-  ): ParseResult | null {
-    return parsePeg(this, text, offset, memo, context);
-  }
-
   getTerminalLiterals(visited: Set<number> = new Set()): string[] {
     if (visited.has(this.id)) return [];
     visited.add(this.id);
@@ -2200,7 +2186,6 @@ setCstRuleLookup(
   (ruleId) => SyntaxElement.ruleRegistry.get(ruleId),
   (rule) => RuleHelper.isList(rule as Rule)
 );
-installPegRuntime(SyntaxElement);
 
 export function Sort(...patterns: (string | RegExp | SyntaxElement)[] | [(string | RegExp | SyntaxElement)[]]): (string | RegExp | SyntaxElement)[] {
   const list = (patterns.length === 1 && Array.isArray(patterns[0]))

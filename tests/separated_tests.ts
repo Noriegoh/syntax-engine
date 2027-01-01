@@ -8,6 +8,7 @@
  * Run with: npx tsx tests/separated_tests.ts
  */
 import { SyntaxElement, Element, Token, DefaultLeadingTrivia, Required } from '../src/lib/syntax-element';
+import { parsePeg } from '../src/lib/peg-parser';
 
 function mkCtx() {
   return { maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [], recoveredErrors: [], cacheHits: 0, cacheMisses: 0, profile: false } as any;
@@ -15,7 +16,7 @@ function mkCtx() {
 
 /** True when the input parses fully with no recovered errors. */
 function parses(root: SyntaxElement, text: string): boolean {
-  const res: any = root.parse(text, 0, new Map(), mkCtx());
+  const res: any = parsePeg(root, text, 0, new Map(), mkCtx());
   return res?.ast != null && res?.newOffset === text.length && (res?.recoveredErrors ?? []).length === 0;
 }
 
