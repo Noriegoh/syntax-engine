@@ -269,6 +269,25 @@ The remaining work is to make it a first-class engine everywhere:
 
 - [x] Lower trivia as scanner behavior, enforce `Required()` in separated
       lists, and support `Not()` / `Assert()` as zero-width path predicates.
+- [x] Terminal match caching, longest-match tie forking, `ProtoNode` ->
+      `GreenNode`/`RedNode` bridge, `IncrementalLrParser` wrapper, and
+      `serializeLrTable` export.
+- [ ] Tree-sitter-level GLR architecture (before codegen):
+      - [x] Structural/persistent GSS stack + O(1) state-stack hash merging
+            (replace full `states`/`nodes` array clones and `states.join(',')`),
+            plus per-state terminal-list caching and trailing-trivia caching.
+      - [ ] Precedence & associativity (`Prec` / `Left` / `Right`) and dynamic
+            precedence conflict pruning.
+      - [ ] True incremental subtree reuse (match entry LR state across edits,
+            re-parse only the dirty window).
+      - [ ] Combined per-state lexer DFA (single scan per token instead of
+            looping regexes per terminal in the row).
+      - [ ] Cost-bounded error recovery (rank skip/insert/error-node costs
+            across surviving branches, prune high-cost branches once a clean
+            parse exists).
+      - [ ] External scanner hook for stateful tokens (indentation, heredocs,
+            raw strings).
+      - [ ] Compact packed integer tables (`Int32Array` action/goto tables).
 - [ ] Fully incorporate the GLR engine into the TS engine
       (`src/lib/lr-parser.ts` becomes part of the engine surface: public
       entry point, incremental parsing, and tree/API parity with the PEG red

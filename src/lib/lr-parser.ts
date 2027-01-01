@@ -743,9 +743,62 @@ export interface LrParseResult {
  * candidates speculatively - it only tests the expected terminal set.
  */
 export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrParseResult {
+  // Interned state-stack trie (GSS backbone): equal state stacks share the
+  // exact same StateNode and integer id, so branch merging is O(1) with no
+  // `states.join(',')` string allocations.
+  interface StateNode {
+    readonly id: number;
+    readonly state: number;
+    readonly depth: number; // 0 for initial state 0
+    readonly parent: StateNode | null;
+    children: Map<number, StateNode> | null;
+  }
+
+  // Persistent linked list of shifted/reduced node entries: cloning a branch
+  // is O(1) with no array copy.
+  interface NodeFrame {
+    readonly parent: NodeFrame | null;
+    readonly nodes: ProtoNode[];
+  }
+
+  let nextStateNodeId = 1;
+  const rootState: StateNode = { id: nextStateNodeId++, state: 0, depth: 0, parent: null, children: null };
+  const pushState = (parent: StateNode, state: number): StateNode => {
+    let children = parent.children;
+    if (children === null) {
+      children = new Map<number, StateNode>();
+      parent.children = children;
+    }
+    let child = children.get(state);
+    if (child === undefined) {
+      child = { id: nextStateNodeId++, state, depth: parent.depth + 1, parent, children: null };
+      children.set(state, child);
+    }
+    return child;
+  };
+  const popState = (node: StateNode, count: number): StateNode => {
+    let cur = node;
+    for (let i = 0; i < count; i++) cur = cur.parent!;
+    return cur;
+  };
+  const collectFrames = (frame: NodeFrame | null): ProtoNode[][] => {
+    const out: ProtoNode[][] = [];
+    for (let cur = frame; cur !== null; cur = cur.parent) out.push(cur.nodes);
+    out.reverse();
+    return out;
+  };
+  const mergeKeyStride = text.length + 1;
+  const branchMergeKey = (b: Branch): number | string => {
+    // Use exact integer arithmetic whenever it fits in IEEE-754 safe range.
+    const id = b.stack.id;
+    return id < 8_000_000 && mergeKeyStride < 1_000_000_000
+      ? id * mergeKeyStride + b.offset
+      : `${id}:${b.offset}`;
+  };
+
   interface Branch {
-    states: number[];
-    nodes: ProtoNode[][];
+    stack: StateNode;
+    frame: NodeFrame | null;
     offset: number;
     /** Configurations (state stack + offset) reached since the last shift. */
     visited: Set<string>;
@@ -807,9 +860,11 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     return [...errors, next];
   };
 
-  // Cache terminal matches per (lexOffset, termId): many GLR branches probe the
-  // same terminals at the same input position.
+  // Cache terminal matches per (lexOffset, termId) and resolved best-terminal
+  // lists per (state, lexOffset): many GLR branches share the same state and offset.
   const termMatchCache = new Map<number, Map<number, number | null>>();
+  const bestTermsCache = new Map<number | string, { term: Terminal; end: number }[]>();
+  const trailEndCache = new Map<number, number | null>();
   const matchTerminalCached = (term: Terminal, lexOffset: number): number | null => {
     let atOffset = termMatchCache.get(lexOffset);
     if (atOffset === undefined) {
@@ -824,7 +879,14 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   };
 
   /** All terminals achieving the longest match among those this state expects. */
-  const bestTerminals = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number }[] => {
+  const bestTerminals = (row: Map<number, LrAction>, lexOffset: number, stateId?: number): { term: Terminal; end: number }[] => {
+    const cacheKey = stateId !== undefined
+      ? (stateId < 8_000_000 && mergeKeyStride < 1_000_000_000 ? stateId * mergeKeyStride + lexOffset : `${stateId}:${lexOffset}`)
+      : undefined;
+    if (cacheKey !== undefined) {
+      const cached = bestTermsCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
     let bestEnd = -1;
     const matches: { term: Terminal; end: number }[] = [];
     for (const termId of row.keys()) {
@@ -855,6 +917,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       const isSpecific = (t: Terminal) => t.key.startsWith('lit:') || t.key.startsWith('ci:') || t.key.startsWith('lm:');
       matches.sort((a, b) => Number(isSpecific(b.term)) - Number(isSpecific(a.term)));
     }
+    if (cacheKey !== undefined) bestTermsCache.set(cacheKey, matches);
     return matches;
   };
 
@@ -865,10 +928,10 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
   };
 
   const cloneBranch = (b: Branch): Branch => ({
-    states: [...b.states],
-    nodes: [...b.nodes],
+    stack: b.stack,
+    frame: b.frame,
     offset: b.offset,
-    visited: new Set(b.visited),
+    visited: b.visited === EMPTY_VISITED ? EMPTY_VISITED : new Set(b.visited),
     pending: b.pending,
     errors: b.errors,
   });
@@ -886,7 +949,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       // An inserted token is zero-width and marked, so the editor can point at
       // exactly where text is missing.
       if (inserted) {
-        b.nodes.push([{ type: `missing ${term.name}`, children: [], value: '', width: 0 }]);
+        b.frame = { parent: b.frame, nodes: [{ type: `missing ${term.name}`, children: [], value: '', width: 0 }] };
       } else {
         // Trivia skipped before this token is kept in the tree as its own node,
         // so node widths add up to the document length.
@@ -900,15 +963,19 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         // the next one's leading trivia.
         const trailing = SyntaxElement.defaultTrailingTrivia;
         if (trailing !== undefined) {
-          const trailEnd = matchTrivia(trailing, text, end, triviaMemo);
+          let trailEnd = trailEndCache.get(end);
+          if (trailEnd === undefined) {
+            trailEnd = matchTrivia(trailing, text, end, triviaMemo);
+            trailEndCache.set(end, trailEnd);
+          }
           if (trailEnd !== null && trailEnd > end) {
             entry.push({ type: 'TrailingTrivia', children: [], value: text.slice(end, trailEnd), width: trailEnd - end });
             b.offset = trailEnd;
           }
         }
-        b.nodes.push(entry);
+        b.frame = { parent: b.frame, nodes: entry };
       }
-      b.states.push(action.state);
+      b.stack = pushState(b.stack, action.state);
       b.visited = EMPTY_VISITED;
       return true;
     }
@@ -924,12 +991,19 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       // Falls through: the empty production still pushes its goto state.
     }
     const count = prod.rhs.length;
-    const gotoState = table.gotos.get(b.states[b.states.length - 1 - count])?.get(prod.lhs.id);
+    const baseStack = popState(b.stack, count);
+    const gotoState = table.gotos.get(baseStack.state)?.get(prod.lhs.id);
     if (gotoState === undefined) return false;
-    const configKey = `${b.states.length - count + 1}:${gotoState}:${b.states[b.states.length - count] ?? -1}@${b.offset}`;
+    const nextStack = pushState(baseStack, gotoState);
+    const configKey = `${nextStack.id}:${b.offset}`;
     if (b.visited.has(configKey)) return false;
 
-    const raw = count > 0 ? b.nodes.slice(b.nodes.length - count) : [];
+    const raw: ProtoNode[][] = count > 0 ? new Array(count) : [];
+    let frameCursor = b.frame;
+    for (let i = count - 1; i >= 0; i--) {
+      raw[i] = frameCursor!.nodes;
+      frameCursor = frameCursor!.parent;
+    }
     // Required in separated lists: enforced only when the list has items.
     // Checked before mutating so a failed check leaves the branch intact.
     if (prod.requiredMarkers) {
@@ -937,9 +1011,9 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       const markers = listNode ? listNode.children.filter(c => c.type.startsWith('#')).map(c => c.type) : [];
       if (markers.length > 0 && prod.requiredMarkers.some(m => !markers.includes(m))) return false;
     }
-    if (count > 0) { b.nodes.length -= count; b.states.length -= count; }
-    let children = raw.flat();
-    let width = children.reduce((w, c) => w + c.width, 0);
+    let children = count === 0 ? [] : count === 1 ? raw[0] : raw.flat();
+    let width = 0;
+    for (let i = 0; i < children.length; i++) width += children[i].width;
     // The skipped text belongs inside the next reduced node.
     if (b.pending) {
       children = [b.pending, ...children];
@@ -974,21 +1048,21 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       outNodes = [node];
     }
 
-    b.states.push(gotoState);
-    b.nodes.push(outNodes);
+    b.stack = nextStack;
+    b.frame = { parent: frameCursor, nodes: outNodes };
     b.pending = null;
     if (b.visited === EMPTY_VISITED) b.visited = new Set();
     b.visited.add(configKey);
     return true;
   };
 
-  let branches: Branch[] = [{ states: [0], nodes: [], offset: 0, visited: EMPTY_VISITED, pending: null, errors: [] }];
+  let branches: Branch[] = [{ stack: rootState, frame: null, offset: 0, visited: EMPTY_VISITED, pending: null, errors: [] }];
   let furthest = 0;
   let forks = 0;
   let merges = 0;
 
   const finish = (b: Branch): LrParseResult => {
-    let node = b.nodes[b.nodes.length - 1]?.[0] ?? null;
+    let node = b.frame?.nodes[0] ?? null;
     if (node && b.pending) {
       node = { ...node, children: [b.pending, ...node.children], width: node.width + b.pending.width };
     }
@@ -1051,17 +1125,17 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
 
   for (let step = 0; step < MAX_STEPS; step++) {
     const next: Branch[] = [];
-    const merged = new Map<string, number>();
+    const merged = new Map<number | string, number>();
     const accepted = { value: false };
     let acceptedBranch: Branch | null = null;
 
     for (const branch of branches) {
-      const row = table.actions.get(branch.states[branch.states.length - 1]);
+      const row = table.actions.get(branch.stack.state);
       if (!row) continue;
       const lexOffset = skipTrivia(branch.offset);
       furthest = Math.max(furthest, lexOffset);
-      const stateActions = table.actionLists.get(branch.states[branch.states.length - 1]);
-      const bestList = bestTerminals(row, lexOffset);
+      const stateActions = table.actionLists.get(branch.stack.state);
+      const bestList = bestTerminals(row, lexOffset, branch.stack.state);
       if (bestList.length === 0 || !stateActions) continue;
 
       const actionsToRun: { term: Terminal; end: number; action: LrAction }[] = [];
@@ -1084,7 +1158,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         if (accepted.value) { acceptedBranch = b; break; }
         // A single branch with a single action has nothing to merge with.
         if (branches.length === 1 && actionsToRun.length === 1) { next.push(b); continue; }
-        const key = `${b.states.join(',')}@${b.offset}`;
+        const key = branchMergeKey(b);
         const existing = merged.get(key);
         if (existing === undefined) {
           merged.set(key, next.length);
@@ -1111,8 +1185,8 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     // accept the most complete branch and report the errors it carries.
     const atEof = branches.filter(b => skipTrivia(b.offset) >= text.length);
     if (atEof.length > 0) {
-      const best = atEof.reduce((a, b) => (b.nodes.length > a.nodes.length ? b : a));
-      const children = best.nodes.flat();
+      const best = atEof.reduce((a, b) => (b.stack.depth > a.stack.depth ? b : a));
+      const children = collectFrames(best.frame).flat();
       let width = children.reduce((w, c) => w + c.width, 0);
       if (best.pending) {
         children.unshift(best.pending);
@@ -1134,11 +1208,24 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     // Every live branch is a candidate: a branch behind the furthest offset may
     // still have the better future, so branches are only ranked, not dropped.
     const survivors = [...branches]
-      .sort((a, b) => skipTrivia(b.offset) - skipTrivia(a.offset) || b.states.length - a.states.length)
+      .sort((a, b) => skipTrivia(b.offset) - skipTrivia(a.offset) || b.stack.depth - a.stack.depth)
       .slice(0, MAX_RECOVERY_BRANCHES);
 
     let recovered: Branch[] = [];
     for (const branch of survivors) {
+      // Materialize stack/frame slices once per recovering branch (rare path).
+      const stackNodes: StateNode[] = new Array(branch.stack.depth + 1);
+      for (let cur: StateNode | null = branch.stack; cur !== null; cur = cur.parent) {
+        stackNodes[cur.depth] = cur;
+      }
+      const frameList: (NodeFrame | null)[] = new Array(branch.stack.depth + 1);
+      frameList[0] = null;
+      let fc = branch.frame;
+      for (let d = branch.stack.depth; d >= 1; d--) {
+        frameList[d] = fc;
+        fc = fc ? fc.parent : null;
+      }
+
       // Candidate resync points: the earliest match for each stack depth,
       const furthestHere = skipTrivia(branch.offset);
       // from the top down, within a bounded window, plus token insertions
@@ -1147,8 +1234,8 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       const candidates: Candidate[] = [];
       const WINDOW = 1000;
       const MAX_CANDIDATES = 12;
-      for (let depth = branch.states.length - 1; depth >= 0 && candidates.length < MAX_CANDIDATES; depth--) {
-        const row = table.actions.get(branch.states[depth]);
+      for (let depth = stackNodes.length - 1; depth >= 0 && candidates.length < MAX_CANDIDATES; depth--) {
+        const row = table.actions.get(stackNodes[depth].state);
         if (!row) continue;
         for (let d = furthestHere; d <= Math.min(text.length, furthestHere + WINDOW); d++) {
           const lexOffset = skipTrivia(d);
@@ -1164,8 +1251,8 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
         let added = 0;
         // Insertions at several depths: a missing opener (e.g. `SubShader {`)
         // belongs to an enclosing construct, not to the top of the stack.
-        for (let depth = branch.states.length - 1; depth >= Math.max(0, branch.states.length - MAX_INSERTION_DEPTHS) && added < MAX_INSERTION_CANDIDATES; depth--) {
-          const row = table.actions.get(branch.states[depth]);
+        for (let depth = stackNodes.length - 1; depth >= Math.max(0, stackNodes.length - MAX_INSERTION_DEPTHS) && added < MAX_INSERTION_CANDIDATES; depth--) {
+          const row = table.actions.get(stackNodes[depth].state);
           if (!row) continue;
           let perDepth = 0;
           for (const termId of row.keys()) {
@@ -1185,20 +1272,20 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       const PROBE_STEPS = 400;
       const score = (c: Candidate): number => {
         const probe: Branch = {
-          states: branch.states.slice(0, c.depth + 1),
-          nodes: branch.nodes.slice(0, c.depth),
+          stack: stackNodes[c.depth],
+          frame: frameList[c.depth],
           offset: c.resumeOffset,
           visited: new Set(),
           pending: null,
           errors: [],
         };
         const acc = { value: false };
-        const startAction = table.actions.get(probe.states[probe.states.length - 1])?.get(c.term.id);
+        const startAction = table.actions.get(probe.stack.state)?.get(c.term.id);
         if (!startAction) return -1;
         if (!applyAction(probe, startAction, c.term, c.end, c.resumeOffset, acc, c.insert)) return -1;
         for (let step = 0; step < PROBE_STEPS; step++) {
           if (acc.value) return 1e9;
-          const row = table.actions.get(probe.states[probe.states.length - 1]);
+          const row = table.actions.get(probe.stack.state);
           if (!row) break;
           const lex = skipTrivia(probe.offset);
           const term = bestTerminal(row, lex);
@@ -1221,14 +1308,18 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
       // Repeated zero-width recoveries can loop forever; cap them per branch.
       if (branch.errors.length >= MAX_RECOVERED_ERRORS) continue;
 
-      const recoveredMerged = new Map<string, number>();
+      const recoveredMerged = new Map<number | string, number>();
       for (const { c: best } of scored) {
         const skippedWidth = best.resumeOffset - furthestHere;
-        const row = table.actions.get(branch.states[best.depth])!;
+        const row = table.actions.get(stackNodes[best.depth].state)!;
         // Nodes above the resync point are not thrown away: like tree-sitter's
         // ERROR node, they become children of the error region, so the tree
         // still covers the whole document.
-        const discarded = branch.nodes.slice(best.depth).flat();
+        const discarded: ProtoNode[] = [];
+        for (let d = best.depth + 1; d < frameList.length; d++) {
+          const f = frameList[d];
+          if (f) discarded.push(...f.nodes);
+        }
         const skippedNode = skippedWidth > 0
           ? { type: 'skipped', children: [], value: text.slice(furthestHere, best.resumeOffset), width: skippedWidth }
           : null;
@@ -1239,12 +1330,10 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
           pending = { type: 'error_node', children, width: children.reduce((w, c) => w + c.width, 0) };
         }
         const recoveredBranch: Branch = {
-          ...cloneBranch(branch),
-          states: branch.states.slice(0, best.depth + 1),
-          // states has one more entry than nodes (the bottom state), so keep the
-          // node stack in sync with the truncated states.
-          nodes: branch.nodes.slice(0, best.depth),
+          stack: stackNodes[best.depth],
+          frame: frameList[best.depth],
           offset: best.resumeOffset,
+          visited: EMPTY_VISITED,
           pending,
           errors: appendError(branch.errors, {
             offset: furthestHere,
@@ -1254,14 +1343,14 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
               : `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
           }),
         };
-        const actionList = table.actionLists.get(recoveredBranch.states[recoveredBranch.states.length - 1])?.get(best.term.id) ?? [];
+        const actionList = table.actionLists.get(recoveredBranch.stack.state)?.get(best.term.id) ?? [];
         const lastRecActionIndex = actionList.length - 1;
         for (let ai = 0; ai < actionList.length; ai++) {
           const b = ai === lastRecActionIndex ? recoveredBranch : cloneBranch(recoveredBranch);
           const acc = { value: false };
           if (!applyAction(b, actionList[ai], best.term, best.end, best.resumeOffset, acc, best.insert)) continue;
           if (acc.value) return finish(b);
-          const key = `${b.states.join(',')}@${b.offset}`;
+          const key = branchMergeKey(b);
           if (!recoveredMerged.has(key)) {
             recoveredMerged.set(key, recovered.length);
             recovered.push(b);
@@ -1273,7 +1362,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string): LrPar
     if (recovered.length === 0) {
       const top = survivors[0];
       const topOffset = top ? skipTrivia(top.offset) : furthest;
-      const row = top ? table.actions.get(top.states[top.states.length - 1]) : undefined;
+      const row = top ? table.actions.get(top.stack.state) : undefined;
       const expected = row ? expectedNames(row) : '';
       return {
         ok: false, node: null, offset: topOffset,
