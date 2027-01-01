@@ -705,8 +705,25 @@ public final class SyntaxEngineCore
                 int maxScanDep = failStartOffset;
                 for (int i = failStartOffset; i <= text.getLength(); i++)
                 {
-                    for (int candId : candidateRuleIds)
+                    for (int cIdx = 0; cIdx < candidateRuleIds.size(); cIdx++)
                     {
+                        int uid = candidateUniqueIds.get(cIdx);
+                        int candId = candidateRuleIds.get(cIdx);
+                        if (i < text.getLength())
+                        {
+                            int[] firstRanges = parser.getRuleFirstRanges().get(uid);
+                            if (firstRanges != null)
+                            {
+                                if (firstRanges.length == 0) continue;
+                                int ch = (int)text.GetChar(i);
+                                boolean canStart = false;
+                                for (int r = 0; r < firstRanges.length; r += 2)
+                                {
+                                    if (ch >= firstRanges[r] && ch <= firstRanges[r + 1]) { canStart = true; break; }
+                                }
+                                if (!canStart) continue;
+                            }
+                        }
                         ParseResult res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
                         if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
                         if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.getLength()))
@@ -1667,6 +1684,7 @@ public final class SyntaxEngineCore
         HashMap<Integer, Integer> getRuleIdMapping();
         HashMap<Integer, int[]> getRuleNextSiblings();
         HashSet<Integer> getRuleIsLoop();
+        HashMap<Integer, int[]> getRuleFirstRanges();
         HashMap<Integer, ExpectedRule[]> getRuleExpectations();
         /// <summary>Maps a GreenNode type (the generated NodeType enum) to the
         /// element id it was produced by. GreenNode.RuleId is not identity -

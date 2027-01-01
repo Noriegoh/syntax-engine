@@ -1213,6 +1213,10 @@ export function generateParserAndNodeGoCode(rootElement: SyntaxElement, packageN
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `\t${uId}: {}`).join(",\n") + (analysis.loopRules.size > 0 ? "," : "");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `\t${uId}: {${flat.join(', ')}},`
+  ).join("\n");
+
   const ruleIdMapping = analysis.ruleIdMapping.map(m => `\t${m.uniqueId}: ${m.ruleId}`).join(",\n")
     + (analysis.ruleIdMapping.length > 0 ? "," : "");
   const ruleExpectationsMapping = analysis.expectations.map(e => {
@@ -2671,6 +2675,10 @@ var ruleIsLoop = map[int]struct{}{
 ${ruleIsLoopList}
 }
 
+var ruleFirstRanges = map[int][]int{
+${ruleFirstRangesMapping}
+}
+
 var ruleExpectations = map[int][]ExpectedRule{
 ${ruleExpectationsMapping}
 }
@@ -2684,6 +2692,7 @@ ${elementRuleIdsMapping}
 ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n') + '\n' : ''}${buildDefaultTriviaCanMatch()}
 
 func (p *${rootName}Parser) RuleIsLoop() map[int]struct{} { return ruleIsLoop }
+func (p *${rootName}Parser) RuleFirstRanges() map[int][]int { return ruleFirstRanges }
 func (p *${rootName}Parser) RuleNextSiblings() map[int][]int { return ruleNextSiblings }
 func (p *${rootName}Parser) RuleIdMapping() map[int]int { return ruleIdMapping }
 func (p *${rootName}Parser) RuleExpectations() map[int][]ExpectedRule { return ruleExpectations }

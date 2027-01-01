@@ -593,7 +593,21 @@ export class ParserExtensions {
 
             let maxScanDep = failStartOffset;
             for (let i = failStartOffset; i <= text.Length; i++) {
-                for (const candId of candidateRuleIds) {
+                for (let cIdx = 0; cIdx < candidateRuleIds.length; cIdx++) {
+                    const uid = candidateUniqueIds[cIdx];
+                    const candId = candidateRuleIds[cIdx];
+                    if (i < text.Length) {
+                        const firstRanges = parser.RuleFirstRanges.get(uid);
+                        if (firstRanges !== undefined) {
+                            if (firstRanges.length === 0) continue;
+                            const ch = text.At(i).charCodeAt(0);
+                            let canStart = false;
+                            for (let r = 0; r < firstRanges.length; r += 2) {
+                                if (ch >= firstRanges[r] && ch <= firstRanges[r + 1]) { canStart = true; break; }
+                            }
+                            if (!canStart) continue;
+                        }
+                    }
                     const res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
                     if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
                     if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i === text.Length)) {
@@ -1411,6 +1425,7 @@ export interface IParserRunner {
     readonly RuleIdMapping: Map<number, number>;
     readonly RuleNextSiblings: Map<number, number[]>;
     readonly RuleIsLoop: Set<number>;
+    readonly RuleFirstRanges: Map<number, number[]>;
     readonly RuleExpectations: Map<number, ExpectedRule[]>;
     /**
      * Maps a GreenNode type (the generated NodeType enum) to the element id it

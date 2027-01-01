@@ -727,7 +727,25 @@ func TryRecover(
 
 		maxScanDep := failStartOffset
 		for i := failStartOffset; i <= text.Length(); i++ {
-			for _, candId := range candidateRuleIds {
+			for cIdx, candId := range candidateRuleIds {
+				if i < text.Length() {
+					if firstRanges, ok := parser.RuleFirstRanges()[candidateUniqueIds[cIdx]]; ok {
+						if len(firstRanges) == 0 {
+							continue
+						}
+						ch := int(text.At(i))
+						canStart := false
+						for r := 0; r < len(firstRanges); r += 2 {
+							if ch >= firstRanges[r] && ch <= firstRanges[r+1] {
+								canStart = true
+								break
+							}
+						}
+						if !canStart {
+							continue
+						}
+					}
+				}
 				res := parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx)
 				if res != nil && res.DependencyLimit > maxScanDep {
 					maxScanDep = res.DependencyLimit
@@ -1898,6 +1916,7 @@ type IParserRunner interface {
 	RuleIdMapping() map[int]int
 	RuleNextSiblings() map[int][]int
 	RuleIsLoop() map[int]struct{}
+	RuleFirstRanges() map[int][]int
 	RuleExpectations() map[int][]ExpectedRule
 	// TryGetElementRuleId maps a GreenNode type (the generated NodeType enum)
 	// to the element id it was produced by. GreenNode.RuleId is not identity -

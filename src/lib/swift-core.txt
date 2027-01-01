@@ -639,7 +639,20 @@ enum ParserExtensions {
             var maxScanDep = failStartOffset
             var i = failStartOffset
             while i <= text.Length {
-                for candId in candidateRuleIds {
+                for cIdx in 0..<candidateRuleIds.count {
+                    let uid = candidateUniqueIds[cIdx]
+                    let candId = candidateRuleIds[cIdx]
+                    if i < text.Length, let firstRanges = parser.RuleFirstRanges[uid] {
+                        if firstRanges.isEmpty { continue }
+                        let ch = Int(text[i])
+                        var canStart = false
+                        var r = 0
+                        while r + 1 < firstRanges.count {
+                            if ch >= firstRanges[r] && ch <= firstRanges[r + 1] { canStart = true; break }
+                            r += 2
+                        }
+                        if !canStart { continue }
+                    }
                     let res = try parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx)
                     if let res = res, res.DependencyLimit > maxScanDep { maxScanDep = res.DependencyLimit }
                     if let res = res, res.Success && res.Error == nil && (res.NewOffset > i || i == text.Length) {
@@ -1473,6 +1486,7 @@ protocol IParserRunner {
     var RuleIdMapping: [Int: Int] { get }
     var RuleNextSiblings: [Int: [Int]] { get }
     var RuleIsLoop: Set<Int> { get }
+    var RuleFirstRanges: [Int: [Int]] { get }
     var RuleExpectations: [Int: [ExpectedRule]] { get }
     /// Maps a GreenNode type (the generated NodeType enum) to the
     /// element id it was produced by. GreenNode.RuleId is not identity -

@@ -972,6 +972,10 @@ export function generateParserAndNodePythonCode(rootElement: SyntaxElement, pack
 
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `        ${uId}`).join(",\n");
 
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `        ${uId}: (${flat.join(', ')}${flat.length === 1 ? ',' : ''})`
+  ).join(",\n");
+
   const ruleIdMapping = analysis.ruleIdMapping
     .map(m => `        ${m.uniqueId}: ${m.ruleId}`)
     .join(",\n");
@@ -2225,6 +2229,10 @@ ${ruleNextSiblingsMapping}
     RuleIsLoop = ${ruleIsLoopList ? `{
 ${ruleIsLoopList}
     }` : 'set()'}
+
+    RuleFirstRanges = {
+${ruleFirstRangesMapping}
+    }
 
     RuleExpectations = {
 ${ruleExpectationsMapping}

@@ -2090,7 +2090,7 @@ export class SyntaxElement {
     return merged;
   }
 
-  private static isDefaultTrivia(pattern: any, isLeading: boolean): boolean {
+  public static isDefaultTrivia(pattern: any, isLeading: boolean): boolean {
     const def = isLeading ? SyntaxElement.defaultLeadingTrivia : SyntaxElement.defaultTrailingTrivia;
     if (def === undefined) return false;
     if (pattern === def) return true;
@@ -2139,6 +2139,7 @@ export class SyntaxElement {
     switch (rule.type) {
       case 'literal':
       case 'caseInsensitiveLiteral':
+      case 'regex':
         return SyntaxElement.computeFirstInfo(rule.value, visited);
       case 'literalMatch':
         return SyntaxElement.computeFirstInfo(rule.value?.literal, visited);
@@ -2571,19 +2572,30 @@ export class SyntaxElement {
     memo: Map<string, ParseResult> = new Map(), 
     context?: any
   ): ParseResult | null {
-    for (const el of SyntaxElement.registry.values()) {
-      for (let i = 0; i < el.rules.length; i++) {
-        const rule = el.rules[i];
-        rule.parentElement = el;
-        if (!rule.nextSiblingRules) rule.nextSiblingRules = el.rules.slice(i + 1);
+    const ctx: any = context || { maxOffset: -1, maxError: null, expectedPaths: [], recoveredErrors: [] };
+    if (ctx.maxOffset === undefined) ctx.maxOffset = -1;
+    if (ctx.maxError === undefined) ctx.maxError = null;
+    if (ctx.expectedPaths === undefined) ctx.expectedPaths = [];
+    if (ctx.recoveredErrors === undefined) ctx.recoveredErrors = [];
+
+    if (ctx._ruleRegistryVersion !== SyntaxElement.grammarVersion) {
+      for (const el of SyntaxElement.registry.values()) {
+        for (let i = 0; i < el.rules.length; i++) {
+          const rule = el.rules[i];
+          rule.parentElement = el;
+          if (!rule.nextSiblingRules) rule.nextSiblingRules = el.rules.slice(i + 1);
+          SyntaxElement.ruleRegistry.set(rule.id, rule);
+        }
+      }
+      ctx._ruleRegistryVersion = SyntaxElement.grammarVersion;
+    }
+    if (this.rules.length > 0 && this.rules[0].parentElement !== this) {
+      for (let i = 0; i < this.rules.length; i++) {
+        const rule = this.rules[i];
+        rule.parentElement = this;
+        if (!rule.nextSiblingRules) rule.nextSiblingRules = this.rules.slice(i + 1);
         SyntaxElement.ruleRegistry.set(rule.id, rule);
       }
-    }
-    for (let i = 0; i < this.rules.length; i++) {
-      const rule = this.rules[i];
-      rule.parentElement = this;
-      if (!rule.nextSiblingRules) rule.nextSiblingRules = this.rules.slice(i + 1);
-      SyntaxElement.ruleRegistry.set(rule.id, rule);
     }
 
     const isSpatial = 'tryGet' in memo && typeof (memo as any).tryGet === 'function';
@@ -2593,12 +2605,6 @@ export class SyntaxElement {
     } else {
       cached = memo.get(`${this.id}-${offset}`);
     }
-
-    const ctx: any = context || { maxOffset: -1, maxError: null, expectedPaths: [], recoveredErrors: [] };
-    if (ctx.maxOffset === undefined) ctx.maxOffset = -1;
-    if (ctx.maxError === undefined) ctx.maxError = null;
-    if (ctx.expectedPaths === undefined) ctx.expectedPaths = [];
-    if (ctx.recoveredErrors === undefined) ctx.recoveredErrors = [];
 
     let profilerNode: any = null;
     let profilerStartTime = 0;
@@ -3790,23 +3796,32 @@ export class SyntaxElement {
     const recoveryMemo: Map<string, ParseResult> =
       ctx.recoveryMemo ?? (ctx.recoveryMemo = new Map<string, ParseResult>());
 
+    // Precompute first-sets once per recovery call (not per scanned character)
+    // and skip EOF inside the body loop (it can only match at text.length).
+    const scanCandidates: Array<{ rule: Rule; first: FirstInfo }> = [];
+    for (const fRule of filteredCandidates) {
+      if (fRule.type === 'eof') continue;
+      const cachedFirst = (fRule as any).cachedRecoveryFirst;
+      const first: FirstInfo = cachedFirst && cachedFirst.version === SyntaxElement.grammarVersion
+        ? cachedFirst.info
+        : ((fRule as any).cachedRecoveryFirst = { version: SyntaxElement.grammarVersion, info: SyntaxElement.computeRuleFirstInfo(fRule, new Set()) }).info;
+      scanCandidates.push({ rule: fRule, first });
+    }
+
     let maxScanDep = offset;
     let i = offset;
     while (i < text.length) {
       const triviaMayMatch = SyntaxElement.canStartAfterTrivia(text, i);
-      for (const fRule of filteredCandidates) {
+      for (let c = 0; c < scanCandidates.length; c++) {
+        const { rule: fRule, first } = scanCandidates[c];
         // Skip candidates that provably cannot start here (first-set pruning):
         // a zero-width match is useless to recovery anyway, so even a nullable
         // candidate is skipped when no alternative can consume a character.
-        const cachedFirst = (fRule as any).cachedRecoveryFirst;
-        const first: FirstInfo = cachedFirst && cachedFirst.version === SyntaxElement.grammarVersion
-          ? cachedFirst.info
-          : ((fRule as any).cachedRecoveryFirst = { version: SyntaxElement.grammarVersion, info: SyntaxElement.computeFirstInfo(fRule) }).info;
         if (!first.unknown && SyntaxElement.firstMatches(first, text, i) === false && !triviaMayMatch) continue;
 
         const res = this.evaluateRuleSpeculative(fRule, text, i, recoveryMemo, speculativeCtx);
         if (res.dependencyLimit > maxScanDep) maxScanDep = res.dependencyLimit;
-        if (res.success && (res.newOffset > i || (fRule.type === 'eof' && i === text.length))) {
+        if (res.success && res.newOffset > i) {
           return {
             newOffset: i,
             matchedRule: fRule,

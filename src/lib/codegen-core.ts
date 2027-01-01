@@ -1015,6 +1015,156 @@ export class DfaRegistry {
   }
 }
 
+function mergeCharRanges(ranges: [number, number][]): [number, number][] {
+  if (ranges.length <= 1) return ranges.map(r => [r[0], r[1]]);
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [[sorted[0][0], sorted[0][1]]];
+  for (let i = 1; i < sorted.length; i++) {
+    const r = sorted[i];
+    const last = merged[merged.length - 1];
+    if (r[0] <= last[1] + 1) {
+      if (r[1] > last[1]) last[1] = r[1];
+    } else {
+      merged.push([r[0], r[1]]);
+    }
+  }
+  return merged;
+}
+
+function totalRangeWidth(ranges: [number, number][]): number {
+  let total = 0;
+  for (const [lo, hi] of ranges) total += hi - lo + 1;
+  return total;
+}
+
+interface FirstRangeResult {
+  ranges: [number, number][];
+  nullable: boolean;
+}
+
+function extractRegexFirstRanges(regex: RegExp): FirstRangeResult | null {
+  try {
+    const start = buildNFA(regex.source, regex.flags);
+    const visited = new Set<NState>([start]);
+    const queue: NState[] = [start];
+    const raw: [number, number][] = [];
+    let nullable = false;
+    while (queue.length > 0) {
+      const s = queue.pop()!;
+      if (s.isAccepting) nullable = true;
+      for (const t of s.transitions) {
+        const lo = Math.max(0, Math.min(0xFFFF, t.range[0]));
+        const hi = Math.max(0, Math.min(0xFFFF, t.range[1]));
+        if (lo <= hi) raw.push([lo, hi]);
+      }
+      for (const eps of s.epsilonTransitions) {
+        if (!visited.has(eps)) {
+          visited.add(eps);
+          queue.push(eps);
+        }
+      }
+    }
+    const merged = mergeCharRanges(raw);
+    if (totalRangeWidth(merged) > 60000) return null;
+    return { ranges: merged, nullable };
+  } catch {
+    return null;
+  }
+}
+
+function computePatternFirstRanges(
+  pattern: any,
+  visited: Set<number>,
+  caseInsensitive: boolean = false
+): FirstRangeResult | null {
+  if (pattern === undefined || pattern === null) return { ranges: [], nullable: true };
+  if (typeof pattern === 'string') {
+    if (pattern.length === 0) return { ranges: [], nullable: true };
+    const code = pattern.charCodeAt(0);
+    const raw: [number, number][] = [[code, code]];
+    if (caseInsensitive) {
+      raw.push(...foldRange(code, code));
+    }
+    return { ranges: mergeCharRanges(raw), nullable: false };
+  }
+  if (pattern instanceof RegExp) {
+    return extractRegexFirstRanges(pattern);
+  }
+  if (Array.isArray(pattern)) {
+    const raw: [number, number][] = [];
+    let nullable = false;
+    for (const p of pattern) {
+      const r = computePatternFirstRanges(p, visited, caseInsensitive);
+      if (!r) return null;
+      raw.push(...r.ranges);
+      if (r.nullable) nullable = true;
+    }
+    return { ranges: mergeCharRanges(raw), nullable };
+  }
+  if (pattern instanceof SyntaxElement) {
+    if (visited.has(pattern.id)) return null;
+    visited.add(pattern.id);
+    try {
+      const raw: [number, number][] = [];
+      let allNullable = true;
+      for (const rule of pattern.rules) {
+        const r = computeRuleFirstRanges(rule, visited);
+        if (!r) return null;
+        raw.push(...r.ranges);
+        if (!r.nullable) {
+          allNullable = false;
+          break;
+        }
+      }
+      return { ranges: mergeCharRanges(raw), nullable: allNullable };
+    } finally {
+      visited.delete(pattern.id);
+    }
+  }
+  if (typeof pattern === 'object') {
+    if ('__isTokenMarker' in pattern) {
+      return computePatternFirstRanges((pattern as any).pattern, visited, caseInsensitive);
+    }
+    if ('__isLiteralExp' in pattern) {
+      const marker = pattern as any;
+      return computePatternFirstRanges(marker.literal, visited, caseInsensitive);
+    }
+  }
+  return null;
+}
+
+function computeRuleFirstRanges(rule: Rule, visited: Set<number>): FirstRangeResult | null {
+  switch (rule.type) {
+    case 'literal':
+    case 'regex':
+      return computePatternFirstRanges(rule.value, visited, false);
+    case 'caseInsensitiveLiteral':
+      return computePatternFirstRanges(rule.value, visited, true);
+    case 'literalMatch':
+      return computePatternFirstRanges(rule.value?.literal, visited, false);
+    case 'caseInsensitiveLiteralMatch':
+      return computePatternFirstRanges(rule.value?.literal, visited, true);
+    case 'element':
+    case 'choice':
+    case 'oneOrMore':
+      return computePatternFirstRanges(rule.value, visited, false);
+    case 'separatedBy':
+      return computePatternFirstRanges(rule.value?.item, visited, false);
+    case 'leadingTrivia':
+      return SyntaxElement.isDefaultTrivia(rule.value, true) ? { ranges: [], nullable: true } : null;
+    case 'trailingTrivia':
+      return SyntaxElement.isDefaultTrivia(rule.value, false) ? { ranges: [], nullable: true } : null;
+    case 'optional':
+    case 'zeroOrMore': {
+      const r = computePatternFirstRanges(rule.value, visited, false);
+      if (!r) return null;
+      return { ranges: r.ranges, nullable: true };
+    }
+    default:
+      return null;
+  }
+}
+
 export interface GrammarExpectation {
   uniqueId: number;
   rule: Rule;
@@ -1025,8 +1175,8 @@ export interface GrammarExpectation {
 /**
  * Whole-grammar analysis shared by every target: assigns rule uniqueIds, then
  * derives the flat rule list, next-sibling sets, loop rules, uniqueId -> ruleId
- * mapping and the expected-rule descriptions (mirroring recordRulesExpectations
- * in the TS engine). Targets only format these into their own syntax.
+ * mapping, expected-rule descriptions and sound recovery first-set char ranges.
+ * Targets only format these into their own syntax.
  */
 export class GrammarAnalysis {
   public readonly rules: Rule[];
@@ -1034,6 +1184,16 @@ export class GrammarAnalysis {
   public readonly loopRules = new Set<number>();
   public readonly ruleIdMapping: { uniqueId: number; ruleId: number }[] = [];
   public readonly expectations: GrammarExpectation[] = [];
+  /**
+   * Recovery first-set filter keyed by uniqueId. Values are flat inclusive
+   * UTF-16 code unit pairs [lo0, hi0, lo1, hi1, ...].
+   * - Missing key: unknown / unpruned (always attempt).
+   * - Empty array []: EOF rule (only attempt when offset == text.length).
+   * - Non-empty array: attempt only when offset == text.length or text[offset]
+   *   falls inside at least one [lo, hi] pair (already unioned with default
+   *   leading trivia start chars).
+   */
+  public readonly ruleFirstRanges = new Map<number, number[]>();
 
   constructor(elements: SyntaxElement[]) {
     let uniqueIdCounter = 1;
@@ -1044,6 +1204,13 @@ export class GrammarAnalysis {
     }
 
     this.rules = elements.flatMap(el => el.rules);
+
+    // Default leading trivia can precede any token/element match, so its start
+    // chars are unioned into every non-EOF rule entry (soundness). If custom
+    // trivia has unknown start chars, we skip emitting non-EOF filters.
+    const triviaFirst = SyntaxElement.defaultLeadingTrivia
+      ? computePatternFirstRanges(SyntaxElement.defaultLeadingTrivia, new Set())
+      : { ranges: [] as [number, number][], nullable: true };
 
     for (const el of elements) {
       el.rules.forEach((rule, idx) => {
@@ -1062,7 +1229,24 @@ export class GrammarAnalysis {
         // 2. Loop rules
         if (RuleHelper.isLoop(rule)) this.loopRules.add(uId);
 
-        // 3. Expected rule descriptions
+        // 3. Recovery first-set char ranges
+        if (rule.type === 'eof') {
+          this.ruleFirstRanges.set(uId, []);
+        } else if (triviaFirst !== null) {
+          const rf = computeRuleFirstRanges(rule, new Set());
+          if (rf !== null) {
+            const merged = mergeCharRanges([...rf.ranges, ...triviaFirst.ranges]);
+            if (totalRangeWidth(merged) <= 32768) {
+              const flat: number[] = [];
+              for (const [lo, hi] of merged) {
+                flat.push(lo, hi);
+              }
+              this.ruleFirstRanges.set(uId, flat);
+            }
+          }
+        }
+
+        // 4. Expected rule descriptions
         const descriptions: string[] = [];
         if (rule.type === 'choice' && Array.isArray(rule.value)) {
           for (const pat of rule.value) descriptions.push(SyntaxElement.getPatternDescription(pat));

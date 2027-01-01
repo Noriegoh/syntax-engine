@@ -580,7 +580,21 @@ class ParserExtensions {
 
       int maxScanDep = failStartOffset;
       for (int i = failStartOffset; i <= text.Length; i++) {
-        for (final candId in candidateRuleIds) {
+        for (int cIdx = 0; cIdx < candidateRuleIds.length; cIdx++) {
+          final uid = candidateUniqueIds[cIdx];
+          final candId = candidateRuleIds[cIdx];
+          if (i < text.Length) {
+            final firstRanges = parser.RuleFirstRanges[uid];
+            if (firstRanges != null) {
+              if (firstRanges.isEmpty) continue;
+              final ch = text[i].codeUnitAt(0);
+              bool canStart = false;
+              for (int r = 0; r < firstRanges.length; r += 2) {
+                if (ch >= firstRanges[r] && ch <= firstRanges[r + 1]) { canStart = true; break; }
+              }
+              if (!canStart) continue;
+            }
+          }
           final res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx);
           if (res != null && res.DependencyLimit > maxScanDep) maxScanDep = res.DependencyLimit;
           if (res != null && res.Success && res.Error == null && (res.NewOffset > i || i == text.Length)) {
@@ -1403,6 +1417,7 @@ abstract class IParserRunner {
   Map<int, int> get RuleIdMapping;
   Map<int, List<int>> get RuleNextSiblings;
   Set<int> get RuleIsLoop;
+  Map<int, List<int>> get RuleFirstRanges;
   Map<int, List<ExpectedRule>> get RuleExpectations;
   /// Maps a GreenNode type (the generated NodeType enum) to the
   /// element id it was produced by. GreenNode.RuleId is not identity -

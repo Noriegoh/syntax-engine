@@ -642,7 +642,20 @@ class ParserExtensions:
 
             maxScanDep = failStartOffset
             for i in range(failStartOffset, text.Length + 1):
-                for candId in candidateRuleIds:
+                for cIdx, candId in enumerate(candidateRuleIds):
+                    if i < text.Length:
+                        firstRanges = parser.RuleFirstRanges.get(candidateUniqueIds[cIdx])
+                        if firstRanges is not None:
+                            if len(firstRanges) == 0:
+                                continue
+                            ch = ord(text[i])
+                            canStart = False
+                            for r in range(0, len(firstRanges), 2):
+                                if firstRanges[r] <= ch <= firstRanges[r + 1]:
+                                    canStart = True
+                                    break
+                            if not canStart:
+                                continue
                     res = parser.ParseRule(candId, text, i, recoveryMemo, candidateCtx)
                     if res is not None and res.DependencyLimit > maxScanDep:
                         maxScanDep = res.DependencyLimit
@@ -1480,6 +1493,11 @@ class IParserRunner(ABC):
     @property
     @abstractmethod
     def RuleIsLoop(self):
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def RuleFirstRanges(self):
         raise NotImplementedError
 
     @property

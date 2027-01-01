@@ -1116,7 +1116,27 @@ impl ParserExtensions {
             let mut maxScanDep = failStartOffset;
             let mut i = failStartOffset;
             while i <= text.Length() {
-                for candId in &candidateRuleIds {
+                for (cIdx, candId) in candidateRuleIds.iter().enumerate() {
+                    if i < text.Length() {
+                        if let Some(firstRanges) = parser.RuleFirstRanges().get(&candidateUniqueIds[cIdx]) {
+                            if firstRanges.is_empty() {
+                                continue;
+                            }
+                            let ch = text.At(i) as i32;
+                            let mut canStart = false;
+                            let mut r = 0;
+                            while r + 1 < firstRanges.len() {
+                                if ch >= firstRanges[r] && ch <= firstRanges[r + 1] {
+                                    canStart = true;
+                                    break;
+                                }
+                                r += 2;
+                            }
+                            if !canStart {
+                                continue;
+                            }
+                        }
+                    }
                     let res = parser.ParseRule(*candId, text, i, recoveryMemo, &mut candidateCtx);
                     if let Some(r) = &res {
                         if r.DependencyLimit > maxScanDep {
@@ -1847,6 +1867,7 @@ pub trait IParserRunner<T> {
     fn RuleIdMapping(&self) -> &HashMap<i32, i32>;
     fn RuleNextSiblings(&self) -> &HashMap<i32, Vec<i32>>;
     fn RuleIsLoop(&self) -> &HashSet<i32>;
+    fn RuleFirstRanges(&self) -> &HashMap<i32, &'static [i32]>;
     fn RuleExpectations(&self) -> &HashMap<i32, Vec<ExpectedRule>>;
     /// Maps a GreenNode type (the generated NodeType enum) to the element id
     /// it was produced by. GreenNode.RuleId is not identity - the node cache

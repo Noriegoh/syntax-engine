@@ -911,6 +911,9 @@ export function generateParserAndNodeRustCode(rootElement: SyntaxElement, _names
     .map(([uId, sibSet]) => `    m.insert(${uId}, vec![${Array.from(sibSet).join(', ')}]);`)
     .join('\n');
   const ruleIsLoopList = Array.from(analysis.loopRules).map(uId => `    m.insert(${uId});`).join('\n');
+  const ruleFirstRangesMapping = Array.from(analysis.ruleFirstRanges.entries()).map(([uId, flat]) =>
+    `    m.insert(${uId}, &[${flat.join(', ')}] as &[i32]);`
+  ).join('\n');
   const ruleIdMapping = analysis.ruleIdMapping.map(m => `    m.insert(${m.uniqueId}, ${m.ruleId});`).join('\n');
   const ruleExpectationsMapping = analysis.expectations.map(e => {
     const templates = e.descriptions.map(d =>
@@ -2232,6 +2235,12 @@ ${ruleIsLoopList}
     m
 });
 
+pub static RULE_FIRST_RANGES: std::sync::LazyLock<HashMap<i32, &'static [i32]>> = std::sync::LazyLock::new(|| {
+    let mut m: HashMap<i32, &'static [i32]> = HashMap::new();
+${ruleFirstRangesMapping}
+    m
+});
+
 pub static RULE_EXPECTATIONS: std::sync::LazyLock<HashMap<i32, Vec<ExpectedRule>>> = std::sync::LazyLock::new(|| {
     let mut m: HashMap<i32, Vec<ExpectedRule>> = HashMap::new();
 ${ruleExpectationsMapping}
@@ -2250,6 +2259,7 @@ ${keywordTrieFields.size > 0 ? Array.from(keywordTrieFields.values()).join('\n')
 
 impl IParserRunner<NodeType> for ${rootName}Parser {
     fn RuleIsLoop(&self) -> &HashSet<i32> { &RULE_IS_LOOP }
+    fn RuleFirstRanges(&self) -> &HashMap<i32, &'static [i32]> { &RULE_FIRST_RANGES }
     fn RuleNextSiblings(&self) -> &HashMap<i32, Vec<i32>> { &RULE_NEXT_SIBLINGS }
     fn RuleIdMapping(&self) -> &HashMap<i32, i32> { &RULE_ID_MAPPING }
     fn RuleExpectations(&self) -> &HashMap<i32, Vec<ExpectedRule>> { &RULE_EXPECTATIONS }
