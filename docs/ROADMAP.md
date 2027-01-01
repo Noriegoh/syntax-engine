@@ -283,9 +283,9 @@ The remaining work is to make it a first-class engine everywhere:
             `IncrementalLrParser`).
       - [x] Per-state first-char lexer dispatch table (`LrStateLexer`, lazily
             built once per state to skip non-matching literals/keywords in O(1)).
-      - [ ] Cost-bounded error recovery (rank skip/insert/error-node costs
-            across surviving branches, prune high-cost branches once a clean
-            parse exists).
+      - [x] Cost-bounded error recovery (rank skip/insert/unwind/error-node
+            costs across surviving branches, prune candidates beyond cost slack,
+            and keep lowest-cost branches on merges).
       - [ ] External scanner hook for stateful tokens (indentation, heredocs,
             raw strings).
       - [ ] Compact packed integer tables (`Int32Array` action/goto tables).

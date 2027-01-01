@@ -895,6 +895,8 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     /** Skipped text not yet attached to the tree. */
     pending: ProtoNode | null;
     errors: { offset: number; recoveredOffset: number; message: string }[];
+    /** Cumulative recovery penalty (0 for clean parses); lower wins on merges. */
+    errorCost: number;
   }
 
   const triviaMemo = new Map<string, any>();
@@ -923,6 +925,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
   const MAX_INSERTION_CANDIDATES = 6;
   const MAX_INSERTION_DEPTHS = 4;
   const MAX_RECOVERY_FORKS = 1;
+  // Tree-sitter-inspired error cost model: lower cost wins during branch
+  // merging and candidate ranking.
+  const ERROR_COST_BASE = 500;
+  const ERROR_COST_INSERT = 110;
+  const ERROR_COST_SKIP_CHAR = 2;
+  const ERROR_COST_UNWIND_FRAME = 100;
+  const MAX_RECOVERY_COST_SLACK = 1500;
   /** Failures this close to the previous one are one broken region. */
   const STICKY_ERROR_GAP = 8;
   const EMPTY_VISITED: Set<string> = new Set();
@@ -1108,6 +1117,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     visited: b.visited === EMPTY_VISITED ? EMPTY_VISITED : new Set(b.visited),
     pending: b.pending,
     errors: b.errors,
+    errorCost: b.errorCost,
   });
 
   /**
@@ -1241,7 +1251,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     return true;
   };
 
-  let branches: Branch[] = [{ stack: rootState, frame: null, offset: 0, visited: EMPTY_VISITED, pending: null, errors: [] }];
+  let branches: Branch[] = [{ stack: rootState, frame: null, offset: 0, visited: EMPTY_VISITED, pending: null, errors: [], errorCost: 0 }];
   let furthest = 0;
   let forks = 0;
   let merges = 0;
@@ -1345,7 +1355,12 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
               next.push(branch);
             } else {
               merges++;
-              if (branch.errors.length < next[existing].errors.length) next[existing] = branch;
+              if (
+                branch.errorCost < next[existing].errorCost ||
+                (branch.errorCost === next[existing].errorCost && branch.errors.length < next[existing].errors.length)
+              ) {
+                next[existing] = branch;
+              }
             }
             continue;
           }
@@ -1386,8 +1401,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
           next.push(b);
         } else {
           merges++;
-          // Same state stack and offset: prefer fewer errors.
-          if (b.errors.length < next[existing].errors.length) next[existing] = b;
+          // Same state stack and offset: prefer lowest error cost, then fewer errors.
+          if (
+            b.errorCost < next[existing].errorCost ||
+            (b.errorCost === next[existing].errorCost && b.errors.length < next[existing].errors.length)
+          ) {
+            next[existing] = b;
+          }
         }
       }
       if (accepted.value) break;
@@ -1426,10 +1446,14 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     // Like PEG recovery, search down the state stack: any state on it is a
     // possible resync point, so a dead end inside a nested block can unwind to
     // the enclosing construct instead of giving up.
-    // Every live branch is a candidate: a branch behind the furthest offset may
-    // still have the better future, so branches are only ranked, not dropped.
+    // Every live branch is a candidate: rank by furthest progress, then lowest
+    // cumulative error cost, then deepest stack.
     const survivors = [...branches]
-      .sort((a, b) => skipTrivia(b.offset) - skipTrivia(a.offset) || b.stack.depth - a.stack.depth)
+      .sort((a, b) =>
+        skipTrivia(b.offset) - skipTrivia(a.offset) ||
+        a.errorCost - b.errorCost ||
+        b.stack.depth - a.stack.depth,
+      )
       .slice(0, MAX_RECOVERY_BRANCHES);
 
     let recovered: Branch[] = [];
@@ -1491,6 +1515,15 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
 
       // Score a candidate by how far the parse continues after resuming there.
       const PROBE_STEPS = 400;
+      const computeRepairCost = (c: Candidate): number => {
+        const unwindFrames = Math.max(0, stackNodes.length - 1 - c.depth);
+        const skippedChars = c.insert ? 0 : Math.max(0, c.resumeOffset - furthestHere);
+        return (
+          ERROR_COST_BASE +
+          (c.insert ? ERROR_COST_INSERT : skippedChars * ERROR_COST_SKIP_CHAR) +
+          unwindFrames * ERROR_COST_UNWIND_FRAME
+        );
+      };
       const score = (c: Candidate): number => {
         const probe: Branch = {
           stack: stackNodes[c.depth],
@@ -1499,6 +1532,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
           visited: new Set(),
           pending: null,
           errors: [],
+          errorCost: 0,
         };
         const acc = { value: false };
         const startAction = table.actions.get(probe.stack.state)?.get(c.term.id);
@@ -1518,19 +1552,35 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
         return acc.value ? 1e9 : probe.offset;
       };
 
-      // Keep the best few resyncs as parallel branches: the parse decides
-      // which one survives instead of committing to the top-scored guess.
-      const scored = candidates
-        .map(c => ({ c, s: score(c) }))
+      // Rank viable recoveries by probe reachability and repair cost, then
+      // prune candidates that exceed the best repair cost by more than the
+      // allowed slack (cost-bounded search).
+      const evaluated = candidates
+        .map(c => {
+          const s = score(c);
+          const repairCost = computeRepairCost(c);
+          return { c, s, repairCost, totalCost: branch.errorCost + repairCost };
+        })
         .filter(x => x.s >= 0)
-        .sort((a, b) => b.s - a.s || a.c.resumeOffset - b.c.resumeOffset)
+        .sort((a, b) => {
+          const aAcc = a.s === 1e9;
+          const bAcc = b.s === 1e9;
+          if (aAcc !== bAcc) return aAcc ? -1 : 1;
+          if (aAcc) return a.totalCost - b.totalCost || a.c.resumeOffset - b.c.resumeOffset;
+          // Prefer further progress while penalizing costly unwinds/skips.
+          if (b.s !== a.s) return b.s - a.s;
+          return a.totalCost - b.totalCost || a.c.resumeOffset - b.c.resumeOffset;
+        });
+      const bestRepairCost = evaluated[0]?.repairCost ?? Infinity;
+      const scored = evaluated
+        .filter(x => x.repairCost <= bestRepairCost + MAX_RECOVERY_COST_SLACK)
         .slice(0, MAX_RECOVERY_FORKS);
       if (scored.length === 0) continue;
       // Repeated zero-width recoveries can loop forever; cap them per branch.
       if (branch.errors.length >= MAX_RECOVERED_ERRORS) continue;
 
       const recoveredMerged = new Map<number | string, number>();
-      for (const { c: best } of scored) {
+      for (const { c: best, totalCost } of scored) {
         const skippedWidth = best.resumeOffset - furthestHere;
         const row = table.actions.get(stackNodes[best.depth].state)!;
         // Nodes above the resync point are not thrown away: like tree-sitter's
@@ -1563,6 +1613,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
               ? `Syntax error: missing ${best.term.name}`
               : `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
           }),
+          errorCost: totalCost,
         };
         const actionList = table.actionLists.get(recoveredBranch.stack.state)?.get(best.term.id) ?? [];
         const lastRecActionIndex = actionList.length - 1;
