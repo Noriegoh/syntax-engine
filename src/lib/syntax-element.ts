@@ -2,8 +2,8 @@ import { parsePeg, installPegRuntime } from './peg-parser';
 import { matchRegex, WS_REGEX, nextRuleId, isSimpleCaseInsensitiveRegex } from './utils';
 
 export interface SuggestionItem {
-  label: string; 
-  insertText: string; 
+  label: string;
+  insertText: string;
   type: 'method' | 'class' | 'variable' | 'keyword';
   description: string;
 }
@@ -77,21 +77,21 @@ export function unexpectedTokenDependencyEnd(text: string, offset: number, recov
 // SECTION 1: GLOBAL TYPE & INTERFACE DEFINITIONS
 // ==========================================
 
-export type RuleType = 
-  | 'literal' 
+export type RuleType =
+  | 'literal'
   | 'caseInsensitiveLiteral'
-  | 'regex' 
-  | 'element' 
-  | 'not' 
+  | 'regex'
+  | 'element'
+  | 'not'
   | 'assert'
   | 'separatedBy'
-  | 'choice' 
-  | 'optional' 
-  | 'leadingTrivia' 
-  | 'trailingTrivia' 
-  | 'zeroOrMore' 
-  | 'oneOrMore' 
-  | 'eof' 
+  | 'choice'
+  | 'optional'
+  | 'leadingTrivia'
+  | 'trailingTrivia'
+  | 'zeroOrMore'
+  | 'oneOrMore'
+  | 'eof'
   | 'literalMatch'
   | 'caseInsensitiveLiteralMatch'
   | 'external';
@@ -135,7 +135,7 @@ export interface Rule {
   isBeginScope?: boolean;
   isEndScope?: boolean;
   parentElement?: SyntaxElement;
-  
+
   // Cached properties directly on Rule for fast lookup and codegen inspection
   cachedExpectations?: any[];
   nextSiblingRules?: Rule[];
@@ -186,8 +186,7 @@ export class RuleHelper {
     return rule.type === 'optional' || rule.type === 'zeroOrMore' || rule.type === 'leadingTrivia' || rule.type === 'trailingTrivia';
   }
 
-  public static isLiteral(rule:Rule):boolean
-  {
+  public static isLiteral(rule: Rule): boolean {
     return rule.type == "literal" || rule.type == "caseInsensitiveLiteral" || rule.type == "literalMatch" || rule.type == "caseInsensitiveLiteralMatch";
   }
 
@@ -323,7 +322,7 @@ export interface ParseResult {
 // SECTION 2: GREEN NODE & RED NODE (moved to ./cst.ts)
 // ==========================================
 import { GreenNode, RedNode, setCstRuleLookup } from './cst';
-export { GreenNode, RedNode, setCstRuleLookup, wrapASTTransformerWithIncrementalCache } from './cst';
+export { GreenNode, RedNode, setCstRuleLookup } from './cst';
 
 // ==========================================
 // SECTION 3: SYNTAXELEMENT (ENGINE BACKBONE)
@@ -331,8 +330,7 @@ export { GreenNode, RedNode, setCstRuleLookup, wrapASTTransformerWithIncremental
 
 export class SyntaxElement {
 
-  public static Reset()
-  {
+  public static Reset() {
     SyntaxElement.registry.clear();
     SyntaxElement.ruleRegistry.clear();
     SyntaxElement.allInstances = [];
@@ -358,7 +356,7 @@ export class SyntaxElement {
   public readonly id: number;
   public readonly name: string;
   public readonly rules: Rule[] = [];
-  
+
   public isInlined: boolean = false;
   public warnings: string[] = [];
 
@@ -648,13 +646,13 @@ export class SyntaxElement {
   public getFirstReachableElements(nullable: Map<SyntaxElement, boolean>): Set<SyntaxElement> {
     const referenced = new Set<SyntaxElement>();
     if (!this.rules) return referenced;
-    
+
     for (const rule of this.rules) {
       if (rule.type === 'element' && rule.value instanceof SyntaxElement) {
         referenced.add(rule.value);
       } else if (
-        rule.type === 'choice' || 
-        rule.type === 'zeroOrMore' || 
+        rule.type === 'choice' ||
+        rule.type === 'zeroOrMore' ||
         rule.type === 'oneOrMore'
       ) {
         if (Array.isArray(rule.value)) {
@@ -691,7 +689,7 @@ export class SyntaxElement {
           }
         };
         addReachable(unwrappedItem);
-        
+
         let isItemNullable = false;
         if (Array.isArray(unwrappedItem)) {
           isItemNullable = unwrappedItem.some((alt: any) => SyntaxElement.isPatternNullable(SyntaxElement.unwrapPattern(alt), nullable));
@@ -704,12 +702,12 @@ export class SyntaxElement {
           addReachable(unwrappedSep);
         }
       }
-      
+
       if (!SyntaxElement.isRuleNullable(rule, nullable)) {
         break;
       }
     }
-    
+
     return referenced;
   }
 
@@ -936,8 +934,8 @@ export class SyntaxElement {
       throw new Error("Match parameter must be a RegExp instance.");
     }
     const isSimple = isSimpleCaseInsensitiveRegex(regex);
-    const rule = isSimple 
-      ? { type: 'caseInsensitiveLiteral' as RuleType, value: regex } 
+    const rule = isSimple
+      ? { type: 'caseInsensitiveLiteral' as RuleType, value: regex }
       : { type: 'regex' as RuleType, value: regex };
     const id = nextRuleId(rule);
     this.rules.push({ id, ...rule });
@@ -1044,9 +1042,9 @@ export class SyntaxElement {
       }
       return res;
     };
-    
+
     const flatPatterns = flatten(patterns);
-      
+
     let hasToken = false;
     let hasLiteralMatch = false;
     const unwrapped: any[] = [];
@@ -1061,16 +1059,16 @@ export class SyntaxElement {
         unwrapped.push(p as any);
       }
     }
-    
+
     if (hasToken || hasLiteralMatch) {
       const lead = SyntaxElement.defaultLeadingTrivia;
       const trail = SyntaxElement.defaultTrailingTrivia;
       if (lead) this.LeadingTrivia(lead);
-      
+
       const rule = { type: 'choice' as RuleType, value: unwrapped, hasTokenWarning: hasToken, hasLiteralMatchWarning: hasLiteralMatch };
       const id = nextRuleId(rule);
       this.rules.push({ id, ...rule });
-      
+
       if (trail) this.TrailingTrivia(trail);
     } else {
       const rule = { type: 'choice' as RuleType, value: unwrapped as any };
@@ -1191,11 +1189,11 @@ export class SyntaxElement {
       const lead = SyntaxElement.defaultLeadingTrivia;
       const trail = SyntaxElement.defaultTrailingTrivia;
       if (lead) this.LeadingTrivia(lead);
-      
+
       const rule = { type: 'zeroOrMore' as RuleType, value: valueToWrite, hasLiteralMatchWarning: hasLiteralMatch };
       const id = nextRuleId(rule);
       this.rules.push({ id, ...rule });
-      
+
       if (trail) this.TrailingTrivia(trail);
     } else {
       const rule = { type: 'zeroOrMore' as RuleType, value: valueToWrite };
@@ -1248,11 +1246,11 @@ export class SyntaxElement {
       const lead = SyntaxElement.defaultLeadingTrivia;
       const trail = SyntaxElement.defaultTrailingTrivia;
       if (lead) this.LeadingTrivia(lead);
-      
+
       const rule = { type: 'oneOrMore' as RuleType, value: valueToWrite, hasLiteralMatchWarning: hasLiteralMatch };
       const id = nextRuleId(rule);
       this.rules.push({ id, ...rule });
-      
+
       if (trail) this.TrailingTrivia(trail);
     } else {
       const rule = { type: 'oneOrMore' as RuleType, value: valueToWrite };
@@ -1461,10 +1459,10 @@ export class SyntaxElement {
     const lead = leading !== undefined ? leading : SyntaxElement.defaultLeadingTrivia;
     const trail = trailing !== undefined ? trailing : SyntaxElement.defaultTrailingTrivia;
     if (lead) this.LeadingTrivia(lead);
-    
+
     const markerName = (pattern && typeof pattern === 'object' && '__isTokenMarker' in pattern) ? pattern.name : undefined;
     const realPattern = (pattern && typeof pattern === 'object' && '__isTokenMarker' in pattern) ? pattern.pattern : pattern;
-    
+
     let rule: any;
     if (realPattern instanceof SyntaxElement) {
       rule = { type: 'element' as RuleType, value: realPattern };
@@ -1495,7 +1493,7 @@ export class SyntaxElement {
     rule.id = id;
     if (markerName) rule.tokenName = markerName;
     this.rules.push(rule);
-    
+
     if (trail) this.TrailingTrivia(trail);
     return this;
   }
@@ -1566,14 +1564,14 @@ export class SyntaxElement {
 
     const patternOverlaps = (startPat: any, followPat: any): boolean => {
       if (!startPat || !followPat) return false;
-      
+
       const sp = unwrapToken(startPat);
       const fp = unwrapToken(followPat);
-      
+
       if (typeof sp === 'string' && typeof fp === 'string') {
         return sp === fp || fp.startsWith(sp) || sp.startsWith(fp);
       }
-      
+
       if (sp instanceof RegExp && typeof fp === 'string') {
         try {
           const anchored = new RegExp('^(?:' + sp.source + ')');
@@ -1583,7 +1581,7 @@ export class SyntaxElement {
           return true;
         }
       }
-      
+
       if (typeof sp === 'string' && fp instanceof RegExp) {
         try {
           const anchored = new RegExp('^(?:' + fp.source + ')');
@@ -1593,12 +1591,12 @@ export class SyntaxElement {
           return true;
         }
       }
-      
+
       if (sp instanceof RegExp && fp instanceof RegExp) {
         if (sp.source === fp.source) return true;
         return true;
       }
-      
+
       return false;
     };
 
@@ -1686,7 +1684,7 @@ export class SyntaxElement {
         }
       }
     }
-    
+
     if (isRootCall) {
       this.precomputeRecoveryBoundaries();
     }
@@ -2047,7 +2045,7 @@ export class SyntaxElement {
 
   public gatherFollowPatterns(rules: Rule[], startIndex: number, visitedElements: Set<number>): [any[], number] {
     const patterns: any[] = [];
-    let structuralBreak:number = undefined;
+    let structuralBreak: number = undefined;
     for (let j = startIndex; j < rules.length; j++) {
       const rule = rules[j];
       const subPatterns = this.collectStartPatterns(rule, visitedElements);
@@ -2247,7 +2245,7 @@ export function unwrapToken(pattern: any): any {
 
 export class LiteralExp {
   public readonly __isLiteralExp = true;
-  constructor(public literal: string | RegExp, public pattern: string | RegExp) {}
+  constructor(public literal: string | RegExp, public pattern: string | RegExp) { }
 }
 
 export function LiteralMatch(literal: string | RegExp, pattern: string | RegExp): LiteralExp {
