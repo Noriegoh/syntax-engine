@@ -1922,6 +1922,189 @@ export function serializeLrTable(grammar: LrGrammar, table: LrTable): Serialized
   };
 }
 
+// ---------------------------------------------------------------------------
+// Compact packed integer tables (CSR Int32Array format for fast runtimes)
+// ---------------------------------------------------------------------------
+
+/**
+ * Flat CSR-encoded LALR/GLR tables backed purely by Int32Arrays.
+ * Zero nested Maps/objects: directly mirrors static `int[]` / `i32[]` tables
+ * for generated runtimes in C#, Java, C++, Go, Rust, Swift, Dart, Python, TS/JS.
+ *
+ * Action op encoding:
+ * - `0`      -> accept
+ * - `op > 0` -> shift to state `op - 1`
+ * - `op < 0` -> reduce production index `-op - 1` (into prodIds/prodLhs/prodRhsLen)
+ */
+export interface PackedLrTable {
+  startNt: number;
+  stateCount: number;
+  terminalCount: number;
+  nonterminalCount: number;
+  productionCount: number;
+  // Productions (indexed by prodIndex = 0..productionCount-1)
+  prodIds: Int32Array;
+  prodLhs: Int32Array;
+  prodRhsLen: Int32Array;
+  // CSR action table (unresolved GLR action lists; terminals sorted per row)
+  actionRowOffsets: Int32Array;   // length: stateCount + 1
+  actionTerminals: Int32Array;    // length: entryCount
+  actionEntryOffsets: Int32Array; // length: entryCount + 1
+  actionOps: Int32Array;          // length: totalOps
+  // CSR goto table (nonterminal ids sorted per row)
+  gotoRowOffsets: Int32Array;     // length: stateCount + 1
+  gotoNts: Int32Array;            // length: gotoEntryCount
+  gotoStates: Int32Array;         // length: gotoEntryCount
+}
+
+/** Packs an LrGrammar + LrTable into compact flat Int32Arrays (CSR layout). */
+export function packLrTable(grammar: LrGrammar, table: LrTable): PackedLrTable {
+  const prodIndexById = new Map<number, number>();
+  const prodIdsArr: number[] = [];
+  const prodLhsArr: number[] = [];
+  const prodRhsLenArr: number[] = [];
+
+  for (const nt of grammar.nonterminals) {
+    for (const p of nt.productions) {
+      const idx = prodIdsArr.length;
+      prodIndexById.set(p.id, idx);
+      prodIdsArr.push(p.id);
+      prodLhsArr.push(p.lhs.id);
+      prodRhsLenArr.push(p.rhs.length);
+    }
+  }
+
+  const stateCount = table.stateCount;
+  const actionRowOffsets = new Int32Array(stateCount + 1);
+  const actionTerminalsArr: number[] = [];
+  const actionEntryOffsetsArr: number[] = [0];
+  const actionOpsArr: number[] = [];
+
+  for (let s = 0; s < stateCount; s++) {
+    actionRowOffsets[s] = actionTerminalsArr.length;
+    const termMap = table.actionLists.get(s);
+    if (!termMap || termMap.size === 0) continue;
+    const sortedTerms = Array.from(termMap.keys()).sort((a, b) => a - b);
+    for (let i = 0; i < sortedTerms.length; i++) {
+      const termId = sortedTerms[i];
+      const list = termMap.get(termId)!;
+      actionTerminalsArr.push(termId);
+      for (let j = 0; j < list.length; j++) {
+        const a = list[j];
+        if (a.type === 'accept') {
+          actionOpsArr.push(0);
+        } else if (a.type === 'shift') {
+          actionOpsArr.push(a.state + 1);
+        } else {
+          const pIdx = prodIndexById.get(a.prod.id);
+          if (pIdx === undefined) throw new Error(`Missing production id ${a.prod.id} while packing LR table`);
+          actionOpsArr.push(-(pIdx + 1));
+        }
+      }
+      actionEntryOffsetsArr.push(actionOpsArr.length);
+    }
+  }
+  actionRowOffsets[stateCount] = actionTerminalsArr.length;
+
+  const gotoRowOffsets = new Int32Array(stateCount + 1);
+  const gotoNtsArr: number[] = [];
+  const gotoStatesArr: number[] = [];
+
+  for (let s = 0; s < stateCount; s++) {
+    gotoRowOffsets[s] = gotoNtsArr.length;
+    const ntMap = table.gotos.get(s);
+    if (!ntMap || ntMap.size === 0) continue;
+    const sortedNts = Array.from(ntMap.keys()).sort((a, b) => a - b);
+    for (let i = 0; i < sortedNts.length; i++) {
+      const ntId = sortedNts[i];
+      gotoNtsArr.push(ntId);
+      gotoStatesArr.push(ntMap.get(ntId)!);
+    }
+  }
+  gotoRowOffsets[stateCount] = gotoNtsArr.length;
+
+  return {
+    startNt: grammar.start.id,
+    stateCount,
+    terminalCount: grammar.terminals.size,
+    nonterminalCount: grammar.nonterminals.length,
+    productionCount: prodIdsArr.length,
+    prodIds: Int32Array.from(prodIdsArr),
+    prodLhs: Int32Array.from(prodLhsArr),
+    prodRhsLen: Int32Array.from(prodRhsLenArr),
+    actionRowOffsets,
+    actionTerminals: Int32Array.from(actionTerminalsArr),
+    actionEntryOffsets: Int32Array.from(actionEntryOffsetsArr),
+    actionOps: Int32Array.from(actionOpsArr),
+    gotoRowOffsets,
+    gotoNts: Int32Array.from(gotoNtsArr),
+    gotoStates: Int32Array.from(gotoStatesArr),
+  };
+}
+
+function binarySearchRow(keys: Int32Array, lo: number, hi: number, target: number): number {
+  let l = lo;
+  let r = hi - 1;
+  while (l <= r) {
+    const mid = (l + r) >>> 1;
+    const v = keys[mid];
+    if (v === target) return mid;
+    if (v < target) l = mid + 1;
+    else r = mid - 1;
+  }
+  return -1;
+}
+
+/** O(log k) goto lookup on a PackedLrTable; returns -1 if no transition exists. */
+export function packedGoto(packed: PackedLrTable, state: number, ntId: number): number {
+  const lo = packed.gotoRowOffsets[state];
+  const hi = packed.gotoRowOffsets[state + 1];
+  const idx = binarySearchRow(packed.gotoNts, lo, hi, ntId);
+  return idx === -1 ? -1 : packed.gotoStates[idx];
+}
+
+/** O(log k) action lookup on a PackedLrTable; returns `[start, end)` in `actionOps`, or null. */
+export function packedActionSlice(packed: PackedLrTable, state: number, termId: number): [number, number] | null {
+  const lo = packed.actionRowOffsets[state];
+  const hi = packed.actionRowOffsets[state + 1];
+  const entry = binarySearchRow(packed.actionTerminals, lo, hi, termId);
+  if (entry === -1) return null;
+  return [packed.actionEntryOffsets[entry], packed.actionEntryOffsets[entry + 1]];
+}
+
+/** Decodes a single encoded action integer from `PackedLrTable.actionOps`. */
+export function packedDecodeOp(
+  packed: PackedLrTable,
+  op: number,
+): { type: 'accept' } | { type: 'shift'; state: number } | { type: 'reduce'; prodIndex: number; prodId: number; lhs: number; rhsLen: number } {
+  if (op === 0) return { type: 'accept' };
+  if (op > 0) return { type: 'shift', state: op - 1 };
+  const prodIndex = -op - 1;
+  return {
+    type: 'reduce',
+    prodIndex,
+    prodId: packed.prodIds[prodIndex],
+    lhs: packed.prodLhs[prodIndex],
+    rhsLen: packed.prodRhsLen[prodIndex],
+  };
+}
+
+/** Total backing memory of all Int32Arrays in a PackedLrTable, in bytes. */
+export function packedByteSize(packed: PackedLrTable): number {
+  return (
+    packed.prodIds.byteLength +
+    packed.prodLhs.byteLength +
+    packed.prodRhsLen.byteLength +
+    packed.actionRowOffsets.byteLength +
+    packed.actionTerminals.byteLength +
+    packed.actionEntryOffsets.byteLength +
+    packed.actionOps.byteLength +
+    packed.gotoRowOffsets.byteLength +
+    packed.gotoNts.byteLength +
+    packed.gotoStates.byteLength
+  );
+}
+
 
 
 

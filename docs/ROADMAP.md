@@ -288,7 +288,8 @@ The remaining work is to make it a first-class engine everywhere:
             and keep lowest-cost branches on merges).
       - [ ] External scanner hook for stateful tokens (indentation, heredocs,
             raw strings).
-      - [ ] Compact packed integer tables (`Int32Array` action/goto tables).
+      - [x] Compact packed integer tables (`PackedLrTable`, CSR `Int32Array`
+            action/goto/production tables with binary-search lookups).
 - [ ] Fully incorporate the GLR engine into the TS engine
       (`src/lib/lr-parser.ts` becomes part of the engine surface: public
       entry point, incremental parsing, and tree/API parity with the PEG red
