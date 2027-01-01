@@ -92,7 +92,25 @@ export type RuleType =
   | 'oneOrMore' 
   | 'eof' 
   | 'literalMatch'
-  | 'caseInsensitiveLiteralMatch';
+  | 'caseInsensitiveLiteralMatch'
+  | 'external';
+
+/**
+ * Stateful external scanner shared by both the PEG and GLR engines (e.g. for
+ * Python INDENT/DEDENT, heredocs, or raw string delimiters).
+ * Implement `cloneState` whenever `TState` is mutated in place so backtracking
+ * (PEG) and parallel branches (GLR) remain isolated.
+ */
+export interface ExternalScanner<TState = any> {
+  /** Unique identifier used for diagnostics and codegen. */
+  name: string;
+  /** Creates the initial scanner state at offset 0. */
+  createState(): TState;
+  /** Attempts to match a token at `offset`. Returns null when it does not match. */
+  scan(text: string, offset: number, state: TState): { width: number; state?: TState; tokenType?: string } | null;
+  /** Optional snapshot hook for backtracking / parallel GLR branches. */
+  cloneState?(state: TState): TState;
+}
 
 export interface Rule {
   id: number;
@@ -109,6 +127,10 @@ export interface Rule {
   customErrorMessage?: string;
   /** Name of the token marker this rule was built from, e.g. Token(re, "Identifier"). */
   tokenName?: string;
+  /** Optional operator precedence used by the GLR table builder (ignored by PEG). */
+  precedence?: number;
+  /** Optional associativity used by the GLR table builder (ignored by PEG). */
+  associativity?: 'left' | 'right' | 'none';
   isBeginScope?: boolean;
   isEndScope?: boolean;
   parentElement?: SyntaxElement;
@@ -717,6 +739,9 @@ export class SyntaxElement {
   }
 
   public enumName: string | null = null;
+  /** Optional precedence / associativity metadata for the GLR table builder (ignored by PEG). */
+  public precedence: number | undefined = undefined;
+  public associativity: 'left' | 'right' | 'none' | undefined = undefined;
 
   public addWarning(message: string): void {
     if (!this.warnings.includes(message)) {
@@ -1619,6 +1644,52 @@ export class SyntaxElement {
 
   ExpectsEOF(): this {
     return this.ExpectEOF();
+  }
+
+  /**
+   * Declares precedence for this element (or the last added rule if called
+   * immediately after a rule). Used by the GLR engine to resolve shift/reduce
+   * and reduce/reduce conflicts; ignored by the PEG engine.
+   */
+  Prec(level: number, assoc?: 'left' | 'right' | 'none'): this {
+    this.precedence = level;
+    if (assoc !== undefined) this.associativity = assoc;
+    if (this.rules.length > 0) {
+      const last = this.rules[this.rules.length - 1];
+      last.precedence = level;
+      if (assoc !== undefined) last.associativity = assoc;
+    }
+    return this;
+  }
+
+  /** Shorthand for left-associative precedence (GLR conflict resolution). */
+  Left(level?: number): this {
+    const nextLevel = level !== undefined ? level : (this.precedence ?? 0);
+    return this.Prec(nextLevel, 'left');
+  }
+
+  /** Shorthand for right-associative precedence (GLR conflict resolution). */
+  Right(level?: number): this {
+    const nextLevel = level !== undefined ? level : (this.precedence ?? 0);
+    return this.Prec(nextLevel, 'right');
+  }
+
+  /** Shorthand for non-associative precedence (GLR conflict resolution). */
+  NonAssoc(level?: number): this {
+    const nextLevel = level !== undefined ? level : (this.precedence ?? 0);
+    return this.Prec(nextLevel, 'none');
+  }
+
+  /** Matches a stateful external scanner token (shared by PEG and GLR). */
+  External(scanner: ExternalScanner, tokenName?: string): this {
+    const rule: Omit<Rule, 'id'> = {
+      type: 'external' as RuleType,
+      value: scanner,
+      tokenName: tokenName ?? scanner.name,
+    };
+    const id = nextRuleId(rule);
+    this.rules.push({ id, ...rule });
+    return this;
   }
 
   LeadingTrivia(pattern?: string | RegExp | SyntaxElement): this {
@@ -2815,6 +2886,10 @@ export class SyntaxElement {
             res = this.evaluateEofRule(rule, text, currentOffset, results);
             break;
 
+          case 'external':
+            res = this.evaluateExternalRule(rule, text, currentOffset, ctx, results);
+            break;
+
           case 'not':
             res = this.evaluateNotRule(rule, text, currentOffset, memo, ctx);
             break;
@@ -3387,6 +3462,43 @@ export class SyntaxElement {
     }
   }
 
+  private evaluateExternalRule(
+    rule: Rule,
+    text: string,
+    currentOffset: number,
+    ctx: any,
+    results: any[]
+  ) {
+    const scanner = rule.value as ExternalScanner;
+    if (!scanner || typeof scanner.scan !== 'function') {
+      return { success: false, newOffset: currentOffset, dependencyLimit: currentOffset + 1, error: 'Invalid external scanner' };
+    }
+    if (!ctx.scannerStates) {
+      ctx.scannerStates = new Map<string, any>();
+    }
+    if (!ctx.scannerStates.has(scanner.name)) {
+      ctx.scannerStates.set(scanner.name, scanner.createState());
+    }
+    const prevState = ctx.scannerStates.get(scanner.name);
+    const workingState = scanner.cloneState ? scanner.cloneState(prevState) : prevState;
+    const match = scanner.scan(text, currentOffset, workingState);
+    if (!match || match.width < 0 || currentOffset + match.width > text.length) {
+      return {
+        success: false,
+        newOffset: currentOffset,
+        dependencyLimit: currentOffset + 1,
+        error: `Expected ${rule.tokenName ?? scanner.name}`,
+      };
+    }
+    const nextState = match.state !== undefined ? match.state : workingState;
+    ctx.scannerStates.set(scanner.name, nextState);
+    const end = currentOffset + match.width;
+    const slice = text.slice(currentOffset, end);
+    const nodeType = match.tokenType ?? rule.tokenName ?? scanner.name;
+    results.push(GreenNode.create(nodeType, slice, rule.id, match.width));
+    return { success: true, newOffset: end, dependencyLimit: end };
+  }
+
   private evaluateEofRule(
     rule: Rule,
     text: string,
@@ -3754,6 +3866,9 @@ export class SyntaxElement {
         break;
       case 'eof':
         res = this.evaluateEofRule(rule, text, offset, dummyResults);
+        break;
+      case 'external':
+        res = this.evaluateExternalRule(rule, text, offset, ctx, dummyResults);
         break;
       default:
         res = { success: false, newOffset: offset, dependencyLimit: offset + 1 };

@@ -14,7 +14,7 @@
  * - separatedBy           -> left-recursive list with separators
  * `Not`/`Assert` are represented as zero-width path predicates.
  */
-import { SyntaxElement, Rule, GreenNode, RedNode } from './syntax-element';
+import { SyntaxElement, Rule, GreenNode, RedNode, ExternalScanner } from './syntax-element';
 
 export interface ProtoNode {
   type: string;
@@ -36,6 +36,11 @@ export interface Terminal {
   key: string;
   pattern: any;
   name: string;
+  /** Optional operator precedence / associativity from the DSL (GLR conflict resolution). */
+  precedence?: number;
+  associativity?: 'left' | 'right' | 'none';
+  /** Optional stateful external scanner (e.g. INDENT/DEDENT). */
+  external?: ExternalScanner;
 }
 
 export interface Nonterminal {
@@ -65,6 +70,9 @@ export interface Production {
   labels?: Map<number, string>;
   /** Required-list check: these marker types must appear once the list is non-empty. */
   requiredMarkers?: string[];
+  /** Optional precedence / associativity metadata from the DSL (GLR conflict resolution). */
+  precedence?: number;
+  associativity?: 'left' | 'right' | 'none';
 }
 
 // ---------------------------------------------------------------------------
@@ -74,6 +82,7 @@ export interface Production {
 export class LrGrammar {
   readonly nonterminals: Nonterminal[] = [];
   readonly terminals = new Map<string, Terminal>();
+  readonly externalScanners = new Map<string, ExternalScanner>();
   readonly start: Nonterminal;
 
   private readonly elementNts = new Map<number, Nonterminal>();
@@ -128,6 +137,8 @@ export class LrGrammar {
     }
     const p = this.prod(nt, rhs);
     if (labels.size > 0) p.labels = labels;
+    if (el.precedence !== undefined) p.precedence = el.precedence;
+    if (el.associativity !== undefined) p.associativity = el.associativity;
     return nt;
   }
 
@@ -139,6 +150,7 @@ export class LrGrammar {
       case 'literalMatch':
       case 'caseInsensitiveLiteralMatch':
       case 'eof':
+      case 'external':
         return [{ kind: 'term', term: this.terminalFor(rule) }];
       case 'element':
         return [{ kind: 'nt', nt: this.lowerElement(rule.value) }];
@@ -287,16 +299,24 @@ export class LrGrammar {
 
   private terminalFor(pattern: any): Terminal {
     const key = terminalKey(pattern);
-    const existing = this.terminals.get(key);
-    if (existing) return existing;
-    const term: Terminal = {
-      id: this.nextTermId++,
-      key,
-      pattern,
-      name: terminalName(pattern),
-    };
-    this.terminals.set(key, term);
-    this.terminalIndex.set(term.id, term);
+    let term = this.terminals.get(key);
+    if (!term) {
+      const ext: ExternalScanner | undefined = pattern && pattern.type === 'external' ? pattern.value : undefined;
+      if (ext) this.externalScanners.set(ext.name, ext);
+      term = {
+        id: this.nextTermId++,
+        key,
+        pattern,
+        name: terminalName(pattern),
+        ...(ext ? { external: ext } : {}),
+      };
+      this.terminals.set(key, term);
+      this.terminalIndex.set(term.id, term);
+    }
+    if (pattern && typeof pattern === 'object') {
+      if (pattern.precedence !== undefined) term.precedence = pattern.precedence;
+      if (pattern.associativity !== undefined) term.associativity = pattern.associativity;
+    }
     return term;
   }
 }
@@ -321,6 +341,8 @@ function terminalKey(pattern: any): string {
         return terminalKey(pattern.value);
       case 'eof':
         return 'eof';
+      case 'external':
+        return `ext:${pattern.value?.name ?? 'unknown'}:${pattern.tokenName ?? pattern.value?.name ?? ''}`;
       default:
         return `rule:${pattern.type}:${pattern.id}`;
     }
@@ -673,15 +695,60 @@ export function buildLrTable(grammar: LrGrammar): LrTable {
     let listRow = actionLists.get(state);
     if (!listRow) { listRow = new Map(); actionLists.set(state, listRow); }
     const list = listRow.get(termId) ?? [];
-    if (!list.some(a => actionLabel(a) === actionLabel(action))) list.push(action);
-    listRow.set(termId, list);
+    if (list.some(a => actionLabel(a) === actionLabel(action))) return;
 
     const row = actions.get(state)!;
     const existing = row.get(termId);
-    if (!existing) { row.set(termId, action); return; }
-    if (actionLabel(existing) === actionLabel(action)) return;
+    if (!existing) {
+      list.push(action);
+      listRow.set(termId, list);
+      row.set(termId, action);
+      return;
+    }
 
-    // Resolve: accept > shift > the earlier production (PEG alternative order).
+    // Explicit DSL precedence / associativity resolves conflicts statically AND
+    // prunes the losing action from actionLists so GLR does not fork on it.
+    const resolveWithPrec = (a: LrAction, b: LrAction): { winner: LrAction | null; prune: boolean } | null => {
+      const term = termId === 0 ? undefined : grammar.terminalById(termId);
+      if (a.type === 'shift' && b.type === 'reduce') {
+        const sPrec = term?.precedence;
+        const rPrec = b.prod.precedence;
+        if (sPrec !== undefined && rPrec !== undefined) {
+          if (sPrec > rPrec) return { winner: a, prune: true };
+          if (rPrec > sPrec) return { winner: b, prune: true };
+          const assoc = b.prod.associativity ?? term?.associativity;
+          if (assoc === 'left') return { winner: b, prune: true };
+          if (assoc === 'right') return { winner: a, prune: true };
+          if (assoc === 'none') return { winner: null, prune: true };
+        }
+      } else if (a.type === 'reduce' && b.type === 'shift') {
+        return resolveWithPrec(b, a);
+      } else if (a.type === 'reduce' && b.type === 'reduce') {
+        const aPrec = a.prod.precedence;
+        const bPrec = b.prod.precedence;
+        if (aPrec !== undefined && bPrec !== undefined && aPrec !== bPrec) {
+          return { winner: aPrec > bPrec ? a : b, prune: true };
+        }
+      }
+      return null;
+    };
+
+    const precDecision = resolveWithPrec(existing, action);
+    if (precDecision) {
+      if (precDecision.winner === null) {
+        row.delete(termId);
+        listRow.set(termId, []);
+      } else {
+        row.set(termId, precDecision.winner);
+        listRow.set(termId, [precDecision.winner]);
+      }
+      return;
+    }
+
+    list.push(action);
+    listRow.set(termId, list);
+
+    // Fallback resolution: accept > shift > the earlier production (PEG order).
     let resolved: LrAction;
     if (existing.type === 'accept') resolved = existing;
     else if (action.type === 'accept') resolved = action;
@@ -897,7 +964,28 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     errors: { offset: number; recoveredOffset: number; message: string }[];
     /** Cumulative recovery penalty (0 for clean parses); lower wins on merges. */
     errorCost: number;
+    /** Per-branch snapshots for stateful external scanners (null when unused). */
+    scannerStates: Map<string, any> | null;
   }
+
+  const hasExternalScanners = grammar.externalScanners.size > 0;
+  const initScannerStates = (): Map<string, any> | null => {
+    if (!hasExternalScanners) return null;
+    const states = new Map<string, any>();
+    for (const [name, scanner] of grammar.externalScanners) {
+      states.set(name, scanner.createState());
+    }
+    return states;
+  };
+  const cloneScannerStates = (states: Map<string, any> | null): Map<string, any> | null => {
+    if (states === null) return null;
+    const copy = new Map<string, any>();
+    for (const [name, value] of states) {
+      const scanner = grammar.externalScanners.get(name);
+      copy.set(name, scanner?.cloneState ? scanner.cloneState(value) : value);
+    }
+    return copy;
+  };
 
   const triviaMemo = new Map<string, any>();
   // The same offset is trivia-scanned by many branches and steps.
@@ -964,17 +1052,25 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
   const termMatchCache = new Map<number, Map<number, number | null>>();
   const bestTermsCache = new Map<number | string, { term: Terminal; end: number }[]>();
   const trailEndCache = new Map<number, number | null>();
-  const matchTerminalCached = (term: Terminal, lexOffset: number): number | null => {
+  const matchTerminalCached = (term: Terminal, lexOffset: number, scannerStates: Map<string, any> | null = null): { end: number; nextState?: any } | null => {
+    if (term.external) {
+      const scanner = term.external;
+      const baseState = scannerStates?.get(scanner.name) ?? scanner.createState();
+      const workingState = scanner.cloneState ? scanner.cloneState(baseState) : baseState;
+      const match = scanner.scan(text, lexOffset, workingState);
+      if (!match || match.width < 0 || lexOffset + match.width > text.length) return null;
+      return { end: lexOffset + match.width, nextState: match.state !== undefined ? match.state : workingState };
+    }
     let atOffset = termMatchCache.get(lexOffset);
     if (atOffset === undefined) {
       atOffset = new Map<number, number | null>();
       termMatchCache.set(lexOffset, atOffset);
     }
     const cached = atOffset.get(term.id);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return cached === null ? null : { end: cached };
     const end = matchTerminal(term, text, lexOffset);
     atOffset.set(term.id, end);
-    return end;
+    return end === null ? null : { end };
   };
 
   const getStateLexer = (stateId: number, row: Map<number, LrAction>): LrStateLexer => {
@@ -1044,8 +1140,13 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
   };
 
   /** All terminals achieving the longest match among those this state expects. */
-  const bestTerminals = (row: Map<number, LrAction>, lexOffset: number, stateId?: number): { term: Terminal; end: number }[] => {
-    const cacheKey = stateId !== undefined
+  const bestTerminals = (
+    row: Map<number, LrAction>,
+    lexOffset: number,
+    stateId?: number,
+    scannerStates: Map<string, any> | null = null,
+  ): { term: Terminal; end: number; nextState?: any }[] => {
+    const cacheKey = stateId !== undefined && !hasExternalScanners
       ? (stateId < 8_000_000 && mergeKeyStride < 1_000_000_000 ? stateId * mergeKeyStride + lexOffset : `${stateId}:${lexOffset}`)
       : undefined;
     if (cacheKey !== undefined) {
@@ -1053,18 +1154,19 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
       if (cached !== undefined) return cached;
     }
     let bestEnd = -1;
-    const matches: { term: Terminal; end: number }[] = [];
+    const matches: { term: Terminal; end: number; nextState?: any }[] = [];
     const testCandidate = (term: Terminal) => {
-      const end = matchTerminalCached(term, lexOffset);
-      if (end === null) return;
+      const res = matchTerminalCached(term, lexOffset, scannerStates);
+      if (res === null) return;
+      const end = res.end;
       if (end > bestEnd) {
         matches.length = 0;
-        matches.push({ term, end });
+        matches.push({ term, end, ...(res.nextState !== undefined ? { nextState: res.nextState } : {}) });
         bestEnd = end;
       } else if (end === bestEnd && term.key !== 'eof') {
         // Keep all tied longest matches so GLR explores both keyword and
         // identifier interpretations instead of picking map insertion order.
-        matches.push({ term, end });
+        matches.push({ term, end, ...(res.nextState !== undefined ? { nextState: res.nextState } : {}) });
       }
     };
     if (stateId !== undefined) {
@@ -1105,8 +1207,12 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
   };
 
   /** Single best terminal (prefers literals/keywords over regexes on ties). */
-  const bestTerminal = (row: Map<number, LrAction>, lexOffset: number): { term: Terminal; end: number } | null => {
-    const all = bestTerminals(row, lexOffset);
+  const bestTerminal = (
+    row: Map<number, LrAction>,
+    lexOffset: number,
+    scannerStates: Map<string, any> | null = null,
+  ): { term: Terminal; end: number; nextState?: any } | null => {
+    const all = bestTerminals(row, lexOffset, undefined, scannerStates);
     return all.length > 0 ? all[0] : null;
   };
 
@@ -1118,13 +1224,23 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     pending: b.pending,
     errors: b.errors,
     errorCost: b.errorCost,
+    scannerStates: cloneScannerStates(b.scannerStates),
   });
 
   /**
    * Applies one action to the branch in place. Returns false when the action is
    * impossible (a cycle). Sets `accepted` for the accept action.
    */
-  const applyAction = (b: Branch, action: LrAction, term: Terminal, end: number, lexOffset: number, accepted: { value: boolean }, inserted = false): boolean => {
+  const applyAction = (
+    b: Branch,
+    action: LrAction,
+    term: Terminal,
+    end: number,
+    lexOffset: number,
+    accepted: { value: boolean },
+    inserted = false,
+    nextScannerState?: any,
+  ): boolean => {
     if (action.type === 'accept') {
       accepted.value = true;
       return true;
@@ -1135,6 +1251,10 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
       if (inserted) {
         b.frame = { parent: b.frame, nodes: [{ type: `missing ${term.name}`, children: [], value: '', width: 0 }] };
       } else {
+        if (term.external && nextScannerState !== undefined) {
+          if (b.scannerStates === null) b.scannerStates = initScannerStates() ?? new Map<string, any>();
+          b.scannerStates.set(term.external.name, nextScannerState);
+        }
         // Trivia skipped before this token is kept in the tree as its own node,
         // so node widths add up to the document length.
         const triviaWidth = lexOffset - b.offset;
@@ -1251,7 +1371,16 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
     return true;
   };
 
-  let branches: Branch[] = [{ stack: rootState, frame: null, offset: 0, visited: EMPTY_VISITED, pending: null, errors: [], errorCost: 0 }];
+  let branches: Branch[] = [{
+    stack: rootState,
+    frame: null,
+    offset: 0,
+    visited: EMPTY_VISITED,
+    pending: null,
+    errors: [],
+    errorCost: 0,
+    scannerStates: initScannerStates(),
+  }];
   let furthest = 0;
   let forks = 0;
   let merges = 0;
@@ -1371,26 +1500,26 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
       const lexOffset = skipTrivia(branch.offset);
       furthest = Math.max(furthest, lexOffset);
       const stateActions = table.actionLists.get(branch.stack.state);
-      const bestList = bestTerminals(row, lexOffset, branch.stack.state);
+      const bestList = bestTerminals(row, lexOffset, branch.stack.state, branch.scannerStates);
       if (bestList.length === 0 || !stateActions) continue;
 
-      const actionsToRun: { term: Terminal; end: number; action: LrAction }[] = [];
+      const actionsToRun: { term: Terminal; end: number; action: LrAction; nextState?: any }[] = [];
       for (const cand of bestList) {
         const list = stateActions.get(cand.term.id);
         if (!list) continue;
         for (const action of list) {
-          actionsToRun.push({ term: cand.term, end: cand.end, action });
+          actionsToRun.push({ term: cand.term, end: cand.end, action, nextState: cand.nextState });
         }
       }
       if (actionsToRun.length === 0) continue;
 
       const lastActionIndex = actionsToRun.length - 1;
       for (let ai = 0; ai < actionsToRun.length; ai++) {
-        const { term, end, action } = actionsToRun[ai];
+        const { term, end, action, nextState } = actionsToRun[ai];
         // Clone before mutating so later actions see the original branch;
         // reuse the original only for the final action.
         const b = ai === lastActionIndex ? branch : cloneBranch(branch);
-        if (!applyAction(b, action, term, end, lexOffset, accepted)) continue;
+        if (!applyAction(b, action, term, end, lexOffset, accepted, false, nextState)) continue;
         if (accepted.value) { acceptedBranch = b; break; }
         // A single branch with a single action has nothing to merge with.
         if (branches.length === 1 && actionsToRun.length === 1) { next.push(b); continue; }
@@ -1533,6 +1662,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
           pending: null,
           errors: [],
           errorCost: 0,
+          scannerStates: cloneScannerStates(branch.scannerStates),
         };
         const acc = { value: false };
         const startAction = table.actions.get(probe.stack.state)?.get(c.term.id);
@@ -1614,6 +1744,7 @@ export function parseLr(grammar: LrGrammar, table: LrTable, text: string, reuse?
               : `Syntax error: unexpected ${JSON.stringify(text.slice(best.resumeOffset, best.resumeOffset + 12))} (expected ${expectedNames(row)})`,
           }),
           errorCost: totalCost,
+          scannerStates: cloneScannerStates(branch.scannerStates),
         };
         const actionList = table.actionLists.get(recoveredBranch.stack.state)?.get(best.term.id) ?? [];
         const lastRecActionIndex = actionList.length - 1;

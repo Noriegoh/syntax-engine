@@ -209,14 +209,10 @@ Idea backlog (not committed):
 - [x] C# query fixes found by the parity harness: `GetPreOrderCandidates`
       recursed forever (it re-added each node as its own child), and the
       child-pattern scan could match the parent node itself.
-- [ ] External matcher / semantic-predicate rule (indentation-sensitive
-      languages such as Python): a custom rule implemented by the runtime
-      that can keep state while matching (an indent stack for INDENT/DEDENT),
-      like tree-sitter's external scanner or ANTLR semantic predicates. Today
-      a grammar can only model a fixed indent unit; real Python indentation
-      depends on the actual whitespace text, which a static rule cannot
-      compare. Alternatives: pre-tokenize the input (CPython does this) or
-      extend the DSL.
+- [x] External matcher / semantic-predicate rule (`ExternalScanner` interface +
+      `.External(scanner, tokenName?)` builder method): shared by both the PEG
+      and GLR engines with optional `cloneState()` snapshots for backtracking
+      and parallel GLR branches (indentation, heredocs, raw strings).
 - [ ] Capturing lookahead (e.g. `Peek` that fills an AST field without
       consuming): blocked by the tree invariant - fields are derived from
       children, and a captured node with width would make a parent's width
@@ -276,8 +272,9 @@ The remaining work is to make it a first-class engine everywhere:
       - [x] Structural/persistent GSS stack + O(1) state-stack hash merging
             (replace full `states`/`nodes` array clones and `states.join(',')`),
             plus per-state terminal-list caching and trailing-trivia caching.
-      - [ ] Precedence & associativity (`Prec` / `Left` / `Right`) and dynamic
-            precedence conflict pruning.
+      - [x] Precedence & associativity (`.Prec(level, assoc)` / `.Left()` /
+            `.Right()` / `.NonAssoc()`) with static conflict resolution and
+            action-list pruning in `buildLrTable()` (ignored by PEG).
       - [x] True incremental subtree reuse (match entry LR state across edits,
             re-parse only the dirty window via `buildLrReuseIndex` +
             `IncrementalLrParser`).
@@ -286,8 +283,8 @@ The remaining work is to make it a first-class engine everywhere:
       - [x] Cost-bounded error recovery (rank skip/insert/unwind/error-node
             costs across surviving branches, prune candidates beyond cost slack,
             and keep lowest-cost branches on merges).
-      - [ ] External scanner hook for stateful tokens (indentation, heredocs,
-            raw strings).
+      - [x] External scanner hook (`ExternalScanner` + `.External()`) shared
+            by both PEG and GLR with per-branch state snapshots.
       - [x] Compact packed integer tables (`PackedLrTable`, CSR `Int32Array`
             action/goto/production tables with binary-search lookups).
 - [ ] Fully incorporate the GLR engine into the TS engine
