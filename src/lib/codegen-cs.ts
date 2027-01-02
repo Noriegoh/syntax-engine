@@ -917,15 +917,25 @@ ${suffix}`;
  * The profiler members are omitted unless includeProfiler is set: they are a
  * debugging aid with a per-element-parse cost in the hot path.
  */
-export function generateCoreCSharpCode(includeProfiler: boolean = false): string {
-  let template = csharpCoreTemplate + '\n' + csharpPegCoreTemplate;
+function stripProfilerMarkers(template: string, includeProfiler: boolean): string {
   if (!includeProfiler) {
-    template = template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
-  } else {
-    // The markers are generation-only; never emit them.
-    template = template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
+    return template.replace(/[ \t]*\/\/ __PROFILER_START__[\s\S]*?\/\/ __PROFILER_END__\r?\n?/g, '');
   }
-  return template;
+  return template.replace(/[ \t]*\/\/ __PROFILER_(START|END)__\r?\n?/g, '');
+}
+
+/** Shared core only (ITextDocument, GreenNode, RedNode, CSTQuery, ParseResult, ParserOptions). */
+export function generateSharedCoreCSharpCode(includeProfiler: boolean = false): string {
+  return stripProfilerMarkers(csharpCoreTemplate, includeProfiler);
+}
+
+/** PEG runtime core only (KeywordTrieNode, ParserExtensions, SpatialCSTIndex, IncrementalParser). */
+export function generatePegCoreCSharpCode(includeProfiler: boolean = false): string {
+  return stripProfilerMarkers(csharpPegCoreTemplate, includeProfiler);
+}
+
+export function generateCoreCSharpCode(includeProfiler: boolean = false): string {
+  return stripProfilerMarkers(csharpCoreTemplate + '\n' + csharpPegCoreTemplate, includeProfiler);
 }
 /**
  * Generates the specific Parser and and supporting AST Node structure.

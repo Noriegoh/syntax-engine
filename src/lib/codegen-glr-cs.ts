@@ -159,6 +159,13 @@ function emitTriviaHelper(
 export interface GlrCSharpOptions {
   /** Emit GlrGreenNode / GlrRedNode adapters implementing SyntaxEngine.Core (enables CSTQuery). */
   includeCoreBridge?: boolean;
+  /** Omit the shared SyntaxEngine.Glr runtime (when exported separately as SyntaxEngine.Glr.Core.cs). */
+  omitCoreRuntime?: boolean;
+}
+
+/** Returns only the reusable C# GLR runtime core (for modular exports). */
+export function generateGlrCoreCSharpCode(): string {
+  return csharpGlrCoreTemplate;
 }
 
 /**
@@ -210,7 +217,7 @@ export function generateGlrCSharp(
   const leadTriviaMethod = emitTriviaHelper('SkipLeadingTrivia', SyntaxElement.defaultLeadingTrivia, regexFields, nextRegexId);
   const trailTriviaMethod = emitTriviaHelper('MatchTrailingTrivia', SyntaxElement.defaultTrailingTrivia, regexFields, nextRegexId);
 
-  return `${csharpGlrCoreTemplate}
+  return `${options.omitCoreRuntime ? 'using SyntaxEngine.Glr;\n' : csharpGlrCoreTemplate}
 namespace ${namespaceName}
 {
     using System;

@@ -9,6 +9,7 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags as t } from '@lezer/highlight';
 import { SyntaxElement } from '../lib/syntax-element';
 import * as codegenCs from '../lib/codegen-cs';
+import * as codegenGlrCs from '../lib/codegen-glr-cs';
 import * as codegenJava from '../lib/codegen-java';
 import * as codegenCpp from '../lib/codegen-cpp';
 import * as codegenGo from '../lib/codegen-go';
@@ -66,6 +67,7 @@ interface GeneratedFile {
 }
 
 export type CodegenTargetId = 'cs' | 'java' | 'cpp' | 'go' | 'ts' | 'js' | 'python' | 'dart' | 'rust' | 'swift';
+export type CodegenEngineMode = 'peg' | 'glr' | 'both';
 
 interface TargetInfo {
   id: CodegenTargetId;
@@ -74,11 +76,13 @@ interface TargetInfo {
   ext: string;
   /** Whether the target has a single-file (bundle) entry point. */
   hasBundle: boolean;
+  /** Whether the target has a GLR emitter. */
+  hasGlr?: boolean;
 }
 
 // Java cannot hold the whole program in one file, so it is modular only.
 const TARGETS: TargetInfo[] = [
-  { id: 'cs', label: 'C#', ext: '.cs', hasBundle: true },
+  { id: 'cs', label: 'C#', ext: '.cs', hasBundle: true, hasGlr: true },
   { id: 'java', label: 'Java', ext: '.java', hasBundle: false },
   { id: 'cpp', label: 'C++', ext: '.h', hasBundle: true },
   { id: 'go', label: 'Go', ext: '.go', hasBundle: true },
@@ -102,15 +106,44 @@ interface GenerateOptions {
   namespace: string;
   profiler: boolean;
   bundle: boolean;
+  engine: CodegenEngineMode;
 }
 
 /** Synchronous targets. JavaScript is generated lazily (it pulls in tsc). */
 function generateFiles(target: CodegenTargetId, root: SyntaxElement, o: GenerateOptions, rootName: string): GeneratedFile[] {
   switch (target) {
-    case 'cs':
-      return o.bundle
-        ? [{ name: `${rootName}Parser.cs`, content: codegenCs.generateFullCSharp(root, o.namespace, o.profiler) }]
-        : codegenCs.generateModularCSharp(root, { namespace: o.namespace, includeProfiler: o.profiler });
+    case 'cs': {
+      const effectiveEngine: CodegenEngineMode = o.engine;
+      if (o.bundle) {
+        if (effectiveEngine === 'glr') {
+          return [{ name: `${rootName}GlrParser.cs`, content: codegenGlrCs.generateGlrCSharp(root, o.namespace) }];
+        }
+        if (effectiveEngine === 'both') {
+          return [
+            { name: `${rootName}Parser.cs`, content: codegenCs.generateFullCSharp(root, o.namespace, o.profiler) },
+            { name: `${rootName}GlrParser.cs`, content: codegenGlrCs.generateGlrCSharp(root, `${o.namespace}.Glr`) },
+          ];
+        }
+        return [{ name: `${rootName}Parser.cs`, content: codegenCs.generateFullCSharp(root, o.namespace, o.profiler) }];
+      }
+      // Modular exports: split shared core, PEG core, and GLR core cleanly so
+      // consumers only ship the runtime for the engine(s) they actually use.
+      const files: GeneratedFile[] = [
+        { name: 'SyntaxEngine.Core.cs', content: codegenCs.generateSharedCoreCSharpCode(o.profiler) },
+      ];
+      if (effectiveEngine === 'peg' || effectiveEngine === 'both') {
+        files.push({ name: 'SyntaxEngine.Peg.Core.cs', content: codegenCs.generatePegCoreCSharpCode(o.profiler) });
+        files.push({ name: `${rootName}Parser.cs`, content: codegenCs.generateParserAndNodeCSharpCode(root, o.namespace, o.profiler) });
+      }
+      if (effectiveEngine === 'glr' || effectiveEngine === 'both') {
+        files.push({ name: 'SyntaxEngine.Glr.Core.cs', content: codegenGlrCs.generateGlrCoreCSharpCode() });
+        files.push({
+          name: `${rootName}GlrParser.cs`,
+          content: codegenGlrCs.generateGlrCSharp(root, `${o.namespace}.Glr`, { includeCoreBridge: true, omitCoreRuntime: true }),
+        });
+      }
+      return files;
+    }
     case 'java':
       return codegenJava.generateModularJava(root, { package: o.namespace, includeProfiler: o.profiler });
     case 'cpp':
@@ -158,6 +191,7 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
   const [namespace, setNamespace] = useState(() => defaultNamespace('cs', rootName));
   const [debouncedNamespace, setDebouncedNamespace] = useState(namespace);
   const [bundle, setBundle] = useState(true);
+  const [engine, setEngine] = useState<CodegenEngineMode>('peg');
   const [profiler, setProfiler] = useState(false);
   const [selectedFileIndex, setSelectedFileIndex] = useState(0);
   const [copiedFileIndex, setCopiedFileIndex] = useState<number | null>(null);
@@ -174,6 +208,7 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
     setSelectedFileIndex(0);
     setCopiedFileIndex(null);
     if (id === 'java') setBundle(false);
+    if (!TARGETS.find(t => t.id === id)?.hasGlr) setEngine('peg');
   };
 
   useEffect(() => {
@@ -203,12 +238,12 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
   const generatedFiles = useMemo<GeneratedFile[]>(() => {
     if (!open || !rootName || !rootElement || target === 'js') return [];
     try {
-      return generateFiles(target, rootElement, { namespace: debouncedNamespace, profiler, bundle: bundle && targetInfo.hasBundle }, rootName);
+      return generateFiles(target, rootElement, { namespace: debouncedNamespace, profiler, bundle: bundle && targetInfo.hasBundle, engine: targetInfo.hasGlr ? engine : 'peg' }, rootName);
     } catch (e) {
       console.error('Code generation failed', e);
       return [{ name: 'error.txt', content: String((e as Error)?.message ?? e) }];
     }
-  }, [open, rootElement, target, debouncedNamespace, profiler, bundle]);
+  }, [open, rootElement, target, debouncedNamespace, profiler, bundle, engine, targetInfo.hasBundle, targetInfo.hasGlr]);
 
   const files = target === 'js' ? jsFiles : generatedFiles;
   const selectedFile = files[Math.min(selectedFileIndex, files.length - 1)];
@@ -302,6 +337,33 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
                     <p className="mt-2 text-[10px] text-slate-500 leading-relaxed">Rust output is a module tree; the namespace only labels the header comment.</p>
                   )}
                 </div>
+
+                {targetInfo.hasGlr && (
+                  <div>
+                    <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 mb-2 font-mono">Parser Engine</span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(['peg', 'glr', 'both'] as CodegenEngineMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          onClick={() => { setEngine(mode); setSelectedFileIndex(0); setCopiedFileIndex(null); }}
+                          className={cn(
+                            "px-3 py-2 rounded-xl border text-xs font-bold uppercase tracking-wider transition-all cursor-pointer",
+                            engine === mode
+                              ? "bg-indigo-500/15 border-indigo-500 text-white ring-1 ring-indigo-500/30"
+                              : "bg-slate-950 border-white/5 text-slate-400 hover:border-white/10 hover:text-slate-200"
+                          )}
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-2 text-[10px] text-slate-500 leading-relaxed">
+                      {engine === 'peg' && 'Exports only the PEG runtime core and recursive-descent parser.'}
+                      {engine === 'glr' && 'Exports only the GLR runtime core and packed LALR/GLR tables (no PEG core).'}
+                      {engine === 'both' && 'Shares SyntaxEngine.Core.cs across separate PEG and GLR core files.'}
+                    </p>
+                  </div>
+                )}
 
                 <div>
                   <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 mb-2 font-mono">Export Mode</span>
