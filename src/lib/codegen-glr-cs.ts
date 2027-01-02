@@ -174,7 +174,7 @@ export function generateGlrCoreCSharpCode(): string {
  */
 export function generateGlrCSharp(
   rootElement: SyntaxElement,
-  namespaceName: string = 'SyntaxEngine.Glr',
+  namespaceName: string = 'SyntaxEngine.Core.Glr',
   options: GlrCSharpOptions = {},
 ): string {
   const grammar = new LrGrammar(rootElement);
@@ -217,7 +217,7 @@ export function generateGlrCSharp(
   const leadTriviaMethod = emitTriviaHelper('SkipLeadingTrivia', SyntaxElement.defaultLeadingTrivia, regexFields, nextRegexId);
   const trailTriviaMethod = emitTriviaHelper('MatchTrailingTrivia', SyntaxElement.defaultTrailingTrivia, regexFields, nextRegexId);
 
-  return `${options.omitCoreRuntime ? 'using SyntaxEngine.Glr;\n' : csharpGlrCoreTemplate}
+  return `${options.omitCoreRuntime ? 'using SyntaxEngine.Core.Glr;\n' : csharpGlrCoreTemplate}
 namespace ${namespaceName}
 {
     using System;
@@ -257,7 +257,7 @@ ${leadTriviaMethod}
 ${trailTriviaMethod}
     }
 
-    public static class ${rootName}GlrParser
+    public static class ${rootName}Parser
     {
         public static readonly GlrPackedTable Table = new GlrPackedTable
         {

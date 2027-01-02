@@ -678,6 +678,7 @@ export function generateStronglyTypedNodeClasses(rootElement: SyntaxElement, nam
 using System.Collections.Generic;
 using System.Linq;
 using SyntaxEngine.Core;
+using SyntaxEngine.Core.Peg;
 
 namespace ${namespaceName}
 {
@@ -832,7 +833,7 @@ export class CSharpCodeGenerator extends BaseCodeGenerator {
     // C# requires every using before any namespace member, so emit one
     // deduplicated block at the top instead of a second block between namespaces.
     const coreUsings = coreCode.match(/^using .+;$/gm) || [];
-    const extraUsings = ['using System.Text.RegularExpressions;', 'using SyntaxEngine.Core;'];
+    const extraUsings = ['using System.Text.RegularExpressions;', 'using SyntaxEngine.Core;', 'using SyntaxEngine.Core.Peg;'];
     const allUsings = Array.from(new Set([...coreUsings, ...extraUsings]));
     const coreWithoutUsings = coreCode.replace(/^using .+;\s*$/gm, '');
 
@@ -2166,6 +2167,7 @@ using System.Text.RegularExpressions;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using SyntaxEngine.Core;
+using SyntaxEngine.Core.Peg;
 
 namespace ${namespaceName}
 {

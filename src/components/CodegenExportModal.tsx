@@ -67,7 +67,7 @@ interface GeneratedFile {
 }
 
 export type CodegenTargetId = 'cs' | 'java' | 'cpp' | 'go' | 'ts' | 'js' | 'python' | 'dart' | 'rust' | 'swift';
-export type CodegenEngineMode = 'peg' | 'glr' | 'both';
+export type CodegenEngineMode = 'peg' | 'glr';
 
 interface TargetInfo {
   id: CodegenTargetId;
@@ -107,39 +107,41 @@ interface GenerateOptions {
   profiler: boolean;
   bundle: boolean;
   engine: CodegenEngineMode;
+  includeCore: boolean;
+  includePegCore: boolean;
+  includeGlrCore: boolean;
 }
 
 /** Synchronous targets. JavaScript is generated lazily (it pulls in tsc). */
 function generateFiles(target: CodegenTargetId, root: SyntaxElement, o: GenerateOptions, rootName: string): GeneratedFile[] {
   switch (target) {
     case 'cs': {
-      const effectiveEngine: CodegenEngineMode = o.engine;
       if (o.bundle) {
-        if (effectiveEngine === 'glr') {
-          return [{ name: `${rootName}GlrParser.cs`, content: codegenGlrCs.generateGlrCSharp(root, o.namespace) }];
-        }
-        if (effectiveEngine === 'both') {
-          return [
-            { name: `${rootName}Parser.cs`, content: codegenCs.generateFullCSharp(root, o.namespace, o.profiler) },
-            { name: `${rootName}GlrParser.cs`, content: codegenGlrCs.generateGlrCSharp(root, `${o.namespace}.Glr`) },
-          ];
-        }
-        return [{ name: `${rootName}Parser.cs`, content: codegenCs.generateFullCSharp(root, o.namespace, o.profiler) }];
+        return o.engine === 'glr'
+          ? [{ name: `${rootName}Parser.cs`, content: codegenGlrCs.generateGlrCSharp(root, o.namespace) }]
+          : [{ name: `${rootName}Parser.cs`, content: codegenCs.generateFullCSharp(root, o.namespace, o.profiler) }];
       }
-      // Modular exports: split shared core, PEG core, and GLR core cleanly so
-      // consumers only ship the runtime for the engine(s) they actually use.
-      const files: GeneratedFile[] = [
-        { name: 'SyntaxEngine.Core.cs', content: codegenCs.generateSharedCoreCSharpCode(o.profiler) },
-      ];
-      if (effectiveEngine === 'peg' || effectiveEngine === 'both') {
-        files.push({ name: 'SyntaxEngine.Peg.Core.cs', content: codegenCs.generatePegCoreCSharpCode(o.profiler) });
-        files.push({ name: `${rootName}Parser.cs`, content: codegenCs.generateParserAndNodeCSharpCode(root, o.namespace, o.profiler) });
+      // Modular exports: shared/PEG/GLR cores are optional (users may have
+      // exported them once already). The parser file is always <Root>Parser.cs.
+      const files: GeneratedFile[] = [];
+      if (o.includeCore) {
+        files.push({ name: 'SyntaxEngine.Core.cs', content: codegenCs.generateSharedCoreCSharpCode(o.profiler) });
+        if (o.includePegCore) {
+          files.push({ name: 'SyntaxEngine.Core.Peg.cs', content: codegenCs.generatePegCoreCSharpCode(o.profiler) });
+        }
+        if (o.includeGlrCore) {
+          files.push({ name: 'SyntaxEngine.Core.Glr.cs', content: codegenGlrCs.generateGlrCoreCSharpCode() });
+        }
       }
-      if (effectiveEngine === 'glr' || effectiveEngine === 'both') {
-        files.push({ name: 'SyntaxEngine.Glr.Core.cs', content: codegenGlrCs.generateGlrCoreCSharpCode() });
+      if (o.engine === 'glr') {
         files.push({
-          name: `${rootName}GlrParser.cs`,
-          content: codegenGlrCs.generateGlrCSharp(root, `${o.namespace}.Glr`, { includeCoreBridge: true, omitCoreRuntime: true }),
+          name: `${rootName}Parser.cs`,
+          content: codegenGlrCs.generateGlrCSharp(root, o.namespace, { includeCoreBridge: true, omitCoreRuntime: true }),
+        });
+      } else {
+        files.push({
+          name: `${rootName}Parser.cs`,
+          content: codegenCs.generateParserAndNodeCSharpCode(root, o.namespace, o.profiler),
         });
       }
       return files;
@@ -192,6 +194,9 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
   const [debouncedNamespace, setDebouncedNamespace] = useState(namespace);
   const [bundle, setBundle] = useState(true);
   const [engine, setEngine] = useState<CodegenEngineMode>('peg');
+  const [includeCore, setIncludeCore] = useState(true);
+  const [includePegCore, setIncludePegCore] = useState(true);
+  const [includeGlrCore, setIncludeGlrCore] = useState(false);
   const [profiler, setProfiler] = useState(false);
   const [selectedFileIndex, setSelectedFileIndex] = useState(0);
   const [copiedFileIndex, setCopiedFileIndex] = useState<number | null>(null);
@@ -238,12 +243,20 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
   const generatedFiles = useMemo<GeneratedFile[]>(() => {
     if (!open || !rootName || !rootElement || target === 'js') return [];
     try {
-      return generateFiles(target, rootElement, { namespace: debouncedNamespace, profiler, bundle: bundle && targetInfo.hasBundle, engine: targetInfo.hasGlr ? engine : 'peg' }, rootName);
+      return generateFiles(target, rootElement, {
+        namespace: debouncedNamespace,
+        profiler,
+        bundle: bundle && targetInfo.hasBundle,
+        engine: targetInfo.hasGlr ? engine : 'peg',
+        includeCore,
+        includePegCore,
+        includeGlrCore,
+      }, rootName);
     } catch (e) {
       console.error('Code generation failed', e);
       return [{ name: 'error.txt', content: String((e as Error)?.message ?? e) }];
     }
-  }, [open, rootElement, target, debouncedNamespace, profiler, bundle, engine, targetInfo.hasBundle, targetInfo.hasGlr]);
+  }, [open, rootElement, target, debouncedNamespace, profiler, bundle, engine, includeCore, includePegCore, includeGlrCore, targetInfo.hasBundle, targetInfo.hasGlr]);
 
   const files = target === 'js' ? jsFiles : generatedFiles;
   const selectedFile = files[Math.min(selectedFileIndex, files.length - 1)];
@@ -341,11 +354,17 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
                 {targetInfo.hasGlr && (
                   <div>
                     <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 mb-2 font-mono">Parser Engine</span>
-                    <div className="grid grid-cols-3 gap-2">
-                      {(['peg', 'glr', 'both'] as CodegenEngineMode[]).map((mode) => (
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['peg', 'glr'] as CodegenEngineMode[]).map((mode) => (
                         <button
                           key={mode}
-                          onClick={() => { setEngine(mode); setSelectedFileIndex(0); setCopiedFileIndex(null); }}
+                          onClick={() => {
+                            setEngine(mode);
+                            if (mode === 'peg') setIncludePegCore(true);
+                            else setIncludeGlrCore(true);
+                            setSelectedFileIndex(0);
+                            setCopiedFileIndex(null);
+                          }}
                           className={cn(
                             "px-3 py-2 rounded-xl border text-xs font-bold uppercase tracking-wider transition-all cursor-pointer",
                             engine === mode
@@ -358,10 +377,60 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
                       ))}
                     </div>
                     <p className="mt-2 text-[10px] text-slate-500 leading-relaxed">
-                      {engine === 'peg' && 'Exports only the PEG runtime core and recursive-descent parser.'}
-                      {engine === 'glr' && 'Exports only the GLR runtime core and packed LALR/GLR tables (no PEG core).'}
-                      {engine === 'both' && 'Shares SyntaxEngine.Core.cs across separate PEG and GLR core files.'}
+                      Exports <code className="text-slate-300">{rootName}Parser.cs</code> using the {engine.toUpperCase()} engine.
                     </p>
+                  </div>
+                )}
+
+                {targetInfo.hasGlr && !bundle && (
+                  <div className="pt-4 border-t border-white/5 space-y-2.5">
+                    <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 font-mono">Core Runtime</span>
+                    <button
+                      onClick={() => { setIncludeCore(v => !v); setSelectedFileIndex(0); }}
+                      className={cn(
+                        "w-full flex items-center gap-2.5 p-2.5 rounded-xl border text-[11px] font-sans transition-all cursor-pointer text-left",
+                        includeCore
+                          ? "bg-indigo-500/10 border-indigo-500/40 text-slate-200"
+                          : "bg-slate-950/50 border-white/5 text-slate-400"
+                      )}
+                    >
+                      <span className={cn("w-4 h-4 rounded border flex items-center justify-center shrink-0", includeCore ? "bg-indigo-500 border-indigo-400" : "border-white/20")}>
+                        {includeCore && <Check className="w-3 h-3 text-white" />}
+                      </span>
+                      <span><strong>Include Core</strong> (skip if already exported)</span>
+                    </button>
+                    {includeCore && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          onClick={() => { setIncludePegCore(v => !v); setSelectedFileIndex(0); }}
+                          className={cn(
+                            "flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer",
+                            includePegCore
+                              ? "bg-teal-500/10 border-teal-500/40 text-teal-200"
+                              : "bg-slate-950/50 border-white/5 text-slate-500"
+                          )}
+                        >
+                          <span className={cn("w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0", includePegCore ? "bg-teal-500 border-teal-400" : "border-white/20")}>
+                            {includePegCore && <Check className="w-2.5 h-2.5 text-slate-950" />}
+                          </span>
+                          PEG Core
+                        </button>
+                        <button
+                          onClick={() => { setIncludeGlrCore(v => !v); setSelectedFileIndex(0); }}
+                          className={cn(
+                            "flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer",
+                            includeGlrCore
+                              ? "bg-purple-500/10 border-purple-500/40 text-purple-200"
+                              : "bg-slate-950/50 border-white/5 text-slate-500"
+                          )}
+                        >
+                          <span className={cn("w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0", includeGlrCore ? "bg-purple-500 border-purple-400" : "border-white/20")}>
+                            {includeGlrCore && <Check className="w-2.5 h-2.5 text-slate-950" />}
+                          </span>
+                          GLR Core
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 

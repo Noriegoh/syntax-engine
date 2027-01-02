@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 
-namespace SyntaxEngine.Core
+using SyntaxEngine.Core;
+
+namespace SyntaxEngine.Core.Peg
 {
     /// <summary>Trie of lowercased literal prefixes for keyword dispatch;
     /// leaves carry the alternative indices whose required prefix ends there.</summary>

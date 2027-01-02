@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using SyntaxEngine;
 using SyntaxEngine.Core;
+using SyntaxEngine.Core.Peg;
 
 /// <summary>
 /// C# side of the cross-language conformance harness.
