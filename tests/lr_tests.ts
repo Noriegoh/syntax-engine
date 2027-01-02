@@ -8,11 +8,15 @@
  * Run with: npx tsx tests/lr_tests.ts
  */
 import {
-  SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode, Required,
+  SyntaxElement, Sort, Token, DefaultLeadingTrivia, DefaultTrailingTrivia, LiteralMatch, Element, InlinedElement, Regex, RedNode, Required, ExternalScanner,
 } from '../src/lib/syntax-element';
 import { EXAMPLE_GRAMMARS } from '../src/lib/exampleGrammars';
-import { LrGrammar, buildLrTable, parseLr, dumpProtoTree, ProtoNode } from '../src/lib/lr-parser';
+import {
+  LrGrammar, buildLrTable, parseLr, dumpProtoTree, ProtoNode,
+  IncrementalLrParser, protoToRedNode, packLrTable, packedGoto, packedActionSlice, packedDecodeOp,
+} from '../src/lib/lr-parser';
 import { parsePeg } from '../src/lib/peg-parser';
+import { CSTQuery } from '../src/lib/query';
 
 function mkCtx() {
   return { maxOffset: -1, maxError: null, expectedPaths: [], expectedRules: [], recoveredErrors: [], cacheHits: 0, cacheMisses: 0, profile: false } as any;
@@ -154,10 +158,118 @@ for (const input of ['{"a":1', '[1 2]', '[1,,2]']) {
   const validText = fs.readFileSync('tests/conformance/inputs/valid_shader.txt', 'utf8').replace(/\r\n/g, '\n');
   const pegValid: any = parsePeg(shaderRoot, validText, 0, new Map(), mkCtx());
   const pegValues = pegValid.ast ? pegLeaves(new RedNode(pegValid.ast, null, 0)) : [];
-  const glrValues = protoLeaves(parseLr(shaderGrammar, shaderTable, validText).node);
+  const glrValid = parseLr(shaderGrammar, shaderTable, validText);
+  const glrValues = protoLeaves(glrValid.node);
   const parity = JSON.stringify(pegValues) === JSON.stringify(glrValues);
   if (!parity) failures++;
   console.log(`${parity ? 'ok  ' : 'DIFF'} leaf parity with PEG: ${pegValues.length} vs ${glrValues.length} leaves${parity ? '' : '\n     ' + JSON.stringify(pegValues.slice(0, 20)) + '\n     ' + JSON.stringify(glrValues.slice(0, 20))}`);
+
+  // Incremental subtree reuse parity on shader edits.
+  {
+    const inc = new IncrementalLrParser(shaderGrammar, shaderTable);
+    inc.parse(validText);
+    const edits = [
+      validText.replace('Queue', 'RenderType'),
+      validText.replace('1.0', '2.5'),
+      validText.replace('Off', 'Back'),
+    ];
+    for (let i = 0; i < edits.length; i++) {
+      const incRes = inc.parse(edits[i]);
+      const freshRes = parseLr(shaderGrammar, shaderTable, edits[i]);
+      const same = dumpProtoTree(incRes.node) === dumpProtoTree(freshRes.node);
+      if (!same) failures++;
+      console.log(`${same ? 'ok  ' : 'DIFF'} incremental reuse edit ${i}: same=${same} reused=${inc.lastStats?.reusedSubtrees ?? 0}`);
+    }
+  }
+
+  // Packed CSR table round-trip parity.
+  {
+    const packed = packLrTable(shaderGrammar, shaderTable);
+    let ok = true;
+    for (const [s, tm] of shaderTable.actionLists) {
+      for (const [tid, list] of tm) {
+        const slice = packedActionSlice(packed, s, tid);
+        if (!slice || slice[1] - slice[0] !== list.length) { ok = false; break; }
+        for (let i = 0; i < list.length; i++) {
+          const dec = packedDecodeOp(packed, packed.actionOps[slice[0] + i]);
+          const a = list[i];
+          if (a.type !== dec.type) ok = false;
+          if (a.type === 'shift' && dec.type === 'shift' && a.state !== dec.state) ok = false;
+          if (a.type === 'reduce' && dec.type === 'reduce' && a.prod.id !== dec.prodId) ok = false;
+        }
+      }
+      if (!ok) break;
+    }
+    for (const [s, nm] of shaderTable.gotos) {
+      for (const [nid, next] of nm) {
+        if (packedGoto(packed, s, nid) !== next) ok = false;
+      }
+    }
+    if (!ok) failures++;
+    console.log(`${ok ? 'ok  ' : 'DIFF'} packed CSR table round-trip parity (${packed.stateCount} states)`);
+  }
+
+  // CSTQuery sanity checks on GLR protoToRedNode() (note: PEG emits an extra
+  // inner wrapper around trivia-padded TagEntry nodes and LeadingTriva inside
+  // SubShaderBlock, so GLR produces the cleaner 2 and 1 match counts here).
+  if (glrValid.node) {
+    const glrRed = protoToRedNode(glrValid.node);
+    const expected: [string, number][] = [
+      ['(TagEntry)', 2],
+      ['(TagsBlock .. (TagEntry) @t)', 1],
+      ['(PassBlock .. (BlendCommand) @b)', 1],
+      ['(SubShaderBlock (_) @child)', 1],
+    ];
+    for (const [q, exp] of expected) {
+      const gCount = new CSTQuery(q).run(glrRed).length;
+      const ok = gCount === exp;
+      if (!ok) failures++;
+      console.log(`${ok ? 'ok  ' : 'DIFF'} GLR query ${q} got=${gCount} expected=${exp}`);
+    }
+  }
+}
+
+// Precedence & associativity (flat left-recursive expression grammar).
+{
+  SyntaxElement.Reset();
+  const expr = Element('Expr');
+  const add = Element('Add').Rule(expr).Expects('+').Left(1).Rule(expr).Left(1);
+  const mul = Element('Mul').Rule(expr).Expects('*').Left(2).Rule(expr).Left(2);
+  const num = Element('Num').Expects(/[0-9]+/);
+  expr.OneOff(add, mul, num);
+  const pRoot = Element('Root').Rule(expr).ExpectsEOF();
+  const pG = new LrGrammar(pRoot);
+  const pT = buildLrTable(pG);
+  const pRes = parseLr(pG, pT, '1+2*3');
+  const mulUnderAdd = pRes.node?.children[0]?.children[0]?.type === 'Add'
+    && pRes.node?.children[0]?.children[0]?.children[2]?.children[0]?.type === 'Mul';
+  const ok = pRes.ok && pT.conflicts.length === 0 && (pRes.forks ?? 0) === 0 && mulUnderAdd;
+  if (!ok) failures++;
+  console.log(`${ok ? 'ok  ' : 'DIFF'} precedence & left recursion: conflicts=${pT.conflicts.length} forks=${pRes.forks ?? 0} mulUnderAdd=${mulUnderAdd}`);
+}
+
+// Stateful ExternalScanner shared across PEG and GLR.
+{
+  const depthScanner: ExternalScanner<{ depth: number }> = {
+    name: 'Depth',
+    createState: () => ({ depth: 0 }),
+    cloneState: s => ({ depth: s.depth }),
+    scan: (text, off, s) => {
+      if (text[off] === '<') return { width: 1, state: { depth: s.depth + 1 }, tokenType: 'Open' };
+      if (text[off] === '>' && s.depth > 0) return { width: 1, state: { depth: s.depth - 1 }, tokenType: 'Close' };
+      return null;
+    },
+  };
+  SyntaxElement.Reset();
+  const extRoot = Element('ExtRoot').External(depthScanner, 'Open').External(depthScanner, 'Close').ExpectsEOF();
+  const pegRes: any = parsePeg(extRoot, '<>', 0, new Map(), mkCtx());
+  const extG = new LrGrammar(extRoot);
+  const extT = buildLrTable(extG);
+  const glrOk = parseLr(extG, extT, '<>');
+  const glrBad = parseLr(extG, extT, '><');
+  const ok = !!pegRes?.ast && pegRes.newOffset === 2 && glrOk.ok && (glrOk.errors?.length ?? 0) === 0 && (glrBad.errors?.length ?? 0) > 0;
+  if (!ok) failures++;
+  console.log(`${ok ? 'ok  ' : 'DIFF'} external scanner parity (PEG + GLR)`);
 }
 
 // Not / Assert / Required in separated lists: the prototype must agree with the

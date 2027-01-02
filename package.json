@@ -23,6 +23,8 @@
     "test:lr": "tsx tests/lr_tests.ts",
     "test:separated": "tsx tests/separated_tests.ts",
     "test:conformance": "tsx tests/conformance_csharp.ts",
+    "test:conformance-glr": "tsx tests/conformance_glr_csharp.ts",
+    "test:lr": "tsx tests/lr_tests.ts",
     "test:gen": "tsx tests/gen_all_targets.ts",
     "test:gen-compile": "tsx tests/gen_all_targets.ts --compile"
   },

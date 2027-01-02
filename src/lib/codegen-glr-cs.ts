@@ -317,7 +317,7 @@ ${options.includeCoreBridge ? `
             if (node == null) return null;
             if (node.Children.Length == 0)
             {
-                return new GlrGreenNode(node.Type, node.Value ?? string.Empty, node.NtId >= 0 ? node.NtId : 0, node.Width, SyntaxEngine.Core.NodeStructure.Terminal);
+                return new GlrGreenNode(node.Type, node.Value ?? string.Empty, node.NtId >= 0 ? node.NtId : 0, node.Width, SyntaxEngine.Core.NodeStructure.Token);
             }
             var children = new System.Collections.Generic.List<SyntaxEngine.Core.GreenNode>(node.Children.Length);
             for (int i = 0; i < node.Children.Length; i++)
