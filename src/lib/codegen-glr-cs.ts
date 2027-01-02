@@ -2,14 +2,14 @@
  * C# GLR code generator.
  *
  * Emits a compact, table-driven LALR/GLR parser backed by CSR `int[]` arrays
- * (matching `packLrTable` in `lr-parser.ts`) and the small `csharp-glr-core.txt`
- * runtime template. Regex terminals are compiled with .NET `\G` anchored
- * matching (equivalent to JS sticky `/.../y`).
+ * (matching `packLrTable` in `lr-parser.ts`), enum-typed `NodeType` ids,
+ * `ITextDocument` inputs, compiled DFAs (reusing `codegen-core.ts`), and the
+ * `csharp-glr-core.txt` runtime template.
  */
 import csharpGlrCoreTemplate from './csharp-glr-core.txt?raw';
 import { SyntaxElement } from './syntax-element';
 import { LrGrammar, Terminal, buildLrTable, packLrTable } from './lr-parser';
-import { sanitize, escapeString } from './codegen-core';
+import { sanitize, escapeString, compileDFATransitions, hasLazyQuantifier } from './codegen-core';
 
 function formatIntArray(arr: Int32Array | number[], perLine = 24): string {
   if (arr.length === 0) return 'Array.Empty<int>()';
@@ -38,67 +38,142 @@ function isSpecificTerminal(t: Terminal): boolean {
   return t.key.startsWith('lit:') || t.key.startsWith('ci:') || t.key.startsWith('lm:');
 }
 
-function regexOptionsExpr(flags: string): string {
-  const opts = ['RegexOptions.Compiled'];
-  if (flags.includes('i')) opts.push('RegexOptions.IgnoreCase');
-  if (flags.includes('m')) opts.push('RegexOptions.Multiline');
-  if (flags.includes('s')) opts.push('RegexOptions.Singleline');
-  return opts.join(' | ');
+function charRangeExpr(r: { start: number; end: number }): string {
+  const start = Math.max(0, Math.min(0xFFFF, r.start));
+  const end = Math.max(0, Math.min(0xFFFF, r.end));
+  if (start > end) return '';
+  if (start === end) return `c == ${start}`;
+  return `(c >= ${start} && c <= ${end})`;
 }
 
-function emitAnchoredRegexField(name: string, re: RegExp): string {
-  const anchored = `\\G(?:${re.source})`;
-  return `        private static readonly Regex ${name} = new Regex("${escapeString(anchored)}", ${regexOptionsExpr(re.flags)});`;
+/**
+ * Emits a zero-allocation C# DFA matcher returning `offset + matchLength`, or -1.
+ * Reuses `compileDFATransitions` / `hasLazyQuantifier` from `codegen-core.ts`.
+ */
+function emitDfaMethod(methodName: string, regex: RegExp): string {
+  const { acceptingStateIds, transitions } = compileDFATransitions(regex);
+  const lazy = hasLazyQuantifier(regex);
+  const acceptingCases = acceptingStateIds
+    .map(id => lazy
+      ? `                case ${id}: finalMatchLength = i; goto end_match;`
+      : `                case ${id}: finalMatchLength = i; break;`)
+    .join('\n');
+
+  const transitionBlocks: string[] = [];
+  for (const trans of transitions) {
+    const conditions: string[] = [];
+    for (const t of trans.targets) {
+      if (t.isFallback) {
+        const exclStr = t.excluded.map(charRangeExpr).filter(Boolean).join(' || ');
+        const kw = conditions.length === 0 ? 'if' : 'else if';
+        if (exclStr.length > 0) {
+          conditions.push(`                    ${kw} (!(${exclStr})) { state = ${t.targetId}; break; }`);
+        } else {
+          conditions.push(`                    else { state = ${t.targetId}; break; }`);
+        }
+      } else {
+        const rangeExprs = t.ranges.map(charRangeExpr).filter(Boolean);
+        if (rangeExprs.length === 0) continue;
+        const kw = conditions.length === 0 ? 'if' : 'else if';
+        conditions.push(`                    ${kw} (${rangeExprs.join(' || ')}) { state = ${t.targetId}; break; }`);
+      }
+    }
+    if (conditions.length > 0 && !conditions[conditions.length - 1].trimStart().startsWith('else {')) {
+      conditions.push('                    else goto end_match;');
+    } else if (conditions.length === 0) {
+      conditions.push('                    goto end_match;');
+    }
+    transitionBlocks.push(`                case ${trans.dStateId}:\n${conditions.join('\n')}`);
+  }
+
+  return `
+        private static int ${methodName}(ITextDocument text, int offset)
+        {
+            int textLength = text.Length;
+            if (offset >= textLength) return -1;
+            ReadOnlySpan<char> span = text.GetText(offset, textLength - offset).Span;
+            int spanLength = span.Length;
+            int state = 0;
+            int finalMatchLength = -1;
+            int i = 0;
+            while (i < spanLength)
+            {
+                switch (state)
+                {
+${acceptingCases}
+                }
+                char c = span[i];
+                switch (state)
+                {
+${transitionBlocks.join('\n')}
+                    default: goto end_match;
+                }
+                i++;
+            }
+            switch (state)
+            {
+${acceptingCases}
+            }
+        end_match:
+            return finalMatchLength != -1 ? offset + finalMatchLength : -1;
+        }`;
+}
+
+function getOrCreateDfa(
+  regex: RegExp,
+  dfaMethods: string[],
+  dfaCache: Map<string, string>,
+): string {
+  const key = `${regex.source}/${regex.flags}`;
+  const existing = dfaCache.get(key);
+  if (existing) return existing;
+  const name = `MatchDfa_${dfaCache.size}`;
+  dfaCache.set(key, name);
+  dfaMethods.push(emitDfaMethod(name, regex));
+  return name;
 }
 
 function emitPatternMatcher(
   pattern: any,
-  regexFields: string[],
-  nextRegexId: () => number,
+  dfaMethods: string[],
+  dfaCache: Map<string, string>,
 ): string {
   if (pattern === undefined || pattern === null) return '-1';
-  if (pattern.__isTokenMarker) return emitPatternMatcher(pattern.pattern, regexFields, nextRegexId);
+  if (pattern.__isTokenMarker) return emitPatternMatcher(pattern.pattern, dfaMethods, dfaCache);
   if (typeof pattern === 'string') {
-    const lit = escapeString(pattern);
-    const len = pattern.length;
-    return `offset + ${len} <= text.Length && string.CompareOrdinal(text, offset, "${lit}", 0, ${len}) == 0 ? offset + ${len} : -1`;
+    return `MatchLiteral(text, offset, "${escapeString(pattern)}", false)`;
   }
   if (pattern instanceof RegExp) {
-    const fieldName = `_re${nextRegexId()}`;
-    regexFields.push(emitAnchoredRegexField(fieldName, pattern));
-    return `MatchRegex(${fieldName}, text, offset)`;
+    const fn = getOrCreateDfa(pattern, dfaMethods, dfaCache);
+    return `${fn}(text, offset)`;
   }
   if (pattern.__isLiteralExp || (typeof pattern === 'object' && 'literal' in pattern && 'pattern' in pattern)) {
     const lit = pattern.literal;
     const isCi = lit instanceof RegExp;
     const expected = isCi ? lit.source : String(lit);
     const pat = pattern.pattern instanceof RegExp ? pattern.pattern : new RegExp(String(pattern.pattern));
-    const fieldName = `_re${nextRegexId()}`;
-    regexFields.push(emitAnchoredRegexField(fieldName, pat));
-    return `MatchLiteralExp(${fieldName}, "${escapeString(expected)}", ${isCi ? 'true' : 'false'}, text, offset)`;
+    const fn = getOrCreateDfa(pat, dfaMethods, dfaCache);
+    return `MatchLiteralExp(${fn}(text, offset), text, offset, "${escapeString(expected)}", ${isCi ? 'true' : 'false'})`;
   }
   if (typeof pattern === 'object' && pattern.type) {
     switch (pattern.type) {
       case 'literal':
       case 'regex':
-        return emitPatternMatcher(pattern.value, regexFields, nextRegexId);
+        return emitPatternMatcher(pattern.value, dfaMethods, dfaCache);
       case 'caseInsensitiveLiteral': {
         if (pattern.value instanceof RegExp) {
-          return emitPatternMatcher(pattern.value, regexFields, nextRegexId);
+          return emitPatternMatcher(pattern.value, dfaMethods, dfaCache);
         }
-        const s = String(pattern.value ?? '');
-        const len = s.length;
-        return `offset + ${len} <= text.Length && string.Compare(text, offset, "${escapeString(s)}", 0, ${len}, StringComparison.OrdinalIgnoreCase) == 0 ? offset + ${len} : -1`;
+        return `MatchLiteral(text, offset, "${escapeString(String(pattern.value ?? ''))}", true)`;
       }
       case 'literalMatch':
-        return emitPatternMatcher(pattern.value, regexFields, nextRegexId);
+        return emitPatternMatcher(pattern.value, dfaMethods, dfaCache);
       case 'caseInsensitiveLiteralMatch': {
         const v = pattern.value;
         const expected = v?.literal instanceof RegExp ? v.literal.source : String(v?.literal ?? '');
         const pat = v?.pattern instanceof RegExp ? v.pattern : new RegExp(String(v?.pattern ?? expected));
-        const fieldName = `_re${nextRegexId()}`;
-        regexFields.push(emitAnchoredRegexField(fieldName, pat));
-        return `MatchLiteralExp(${fieldName}, "${escapeString(expected)}", true, text, offset)`;
+        const fn = getOrCreateDfa(pat, dfaMethods, dfaCache);
+        return `MatchLiteralExp(${fn}(text, offset), text, offset, "${escapeString(expected)}", true)`;
       }
       case 'eof':
         return 'offset == text.Length ? offset : -1';
@@ -112,15 +187,15 @@ function emitPatternMatcher(
 function emitTriviaHelper(
   methodName: string,
   trivia: any,
-  regexFields: string[],
-  nextRegexId: () => number,
+  dfaMethods: string[],
+  dfaCache: Map<string, string>,
 ): string {
   if (trivia === undefined || trivia === null) {
-    return `        public int ${methodName}(string text, int offset) => -1;`;
+    return `        public int ${methodName}(ITextDocument text, int offset) => -1;`;
   }
   if (typeof trivia === 'string' || trivia instanceof RegExp) {
-    const expr = emitPatternMatcher(trivia, regexFields, nextRegexId);
-    return `        public int ${methodName}(string text, int offset) => ${expr};`;
+    const expr = emitPatternMatcher(trivia, dfaMethods, dfaCache);
+    return `        public int ${methodName}(ITextDocument text, int offset) => ${expr};`;
   }
   if (trivia instanceof SyntaxElement) {
     const bodyLines: string[] = [];
@@ -133,7 +208,7 @@ function emitTriviaHelper(
         bodyLines.push('            {');
         bodyLines.push('                int next = -1;');
         for (const alt of alts) {
-          const expr = emitPatternMatcher(alt, regexFields, nextRegexId);
+          const expr = emitPatternMatcher(alt, dfaMethods, dfaCache);
           bodyLines.push(`                if (next <= cur) { int m = ${expr.replace(/\boffset\b/g, 'cur')}; if (m > cur) next = m; }`);
         }
         bodyLines.push('                if (next <= cur) break;');
@@ -142,24 +217,66 @@ function emitTriviaHelper(
       } else if (rule.type === 'optional') {
         const alts = Array.isArray(rule.value) ? rule.value : [rule.value];
         for (const alt of alts) {
-          const expr = emitPatternMatcher(alt, regexFields, nextRegexId);
+          const expr = emitPatternMatcher(alt, dfaMethods, dfaCache);
           bodyLines.push(`            { int m = ${expr.replace(/\boffset\b/g, 'cur')}; if (m > cur) cur = m; }`);
         }
       } else {
-        const expr = emitPatternMatcher(rule, regexFields, nextRegexId);
+        const expr = emitPatternMatcher(rule, dfaMethods, dfaCache);
         bodyLines.push(`            { int m = ${expr.replace(/\boffset\b/g, 'cur')}; if (m > cur) cur = m; else return -1; }`);
       }
     }
     bodyLines.push('            return cur > offset ? cur : -1;');
-    return `        public int ${methodName}(string text, int offset)\n        {\n${bodyLines.join('\n')}\n        }`;
+    return `        public int ${methodName}(ITextDocument text, int offset)\n        {\n${bodyLines.join('\n')}\n        }`;
   }
-  return `        public int ${methodName}(string text, int offset) => -1;`;
+  return `        public int ${methodName}(ITextDocument text, int offset) => -1;`;
 }
+
+/** Minimal ITextDocument + StringTextDocument emitted only for standalone single-file GLR bundles. */
+const STANDALONE_TEXT_DOCUMENT_SHIM = `
+namespace SyntaxEngine.Core
+{
+    using System;
+
+    public interface ITextDocument
+    {
+        int Length { get; }
+        ReadOnlyMemory<char> GetText(int start, int length);
+        char this[int index] { get; }
+        int GetLineEnd(int offset);
+        int GetLineEnding(int offset);
+    }
+
+    public sealed class StringTextDocument : ITextDocument
+    {
+        private readonly string _text;
+        public StringTextDocument(string text) { _text = text ?? string.Empty; }
+        public int Length => _text.Length;
+        public char this[int index] => _text[index];
+        public ReadOnlyMemory<char> GetText(int start, int length) => _text.AsMemory(start, length);
+        public int GetLineEnd(int offset)
+        {
+            for (int i = offset; i < _text.Length; i++)
+            {
+                char c = _text[i];
+                if (c == '\\r' || c == '\\n') return i;
+            }
+            return _text.Length;
+        }
+        public int GetLineEnding(int offset)
+        {
+            int end = GetLineEnd(offset);
+            if (end < _text.Length && _text[end] == '\\r' && end + 1 < _text.Length && _text[end + 1] == '\\n') return end + 2;
+            if (end < _text.Length) return end + 1;
+            return end;
+        }
+    }
+}
+`;
 
 export interface GlrCSharpOptions {
   /** Emit GlrGreenNode / GlrRedNode adapters implementing SyntaxEngine.Core (enables CSTQuery). */
   includeCoreBridge?: boolean;
-  /** Omit the shared SyntaxEngine.Glr runtime (when exported separately as SyntaxEngine.Glr.Core.cs). */
+  /** Omit the shared SyntaxEngine.Core.Glr runtime (when exported separately as SyntaxEngine.Core.Glr.cs). */
   omitCoreRuntime?: boolean;
 }
 
@@ -169,8 +286,8 @@ export function generateGlrCoreCSharpCode(): string {
 }
 
 /**
- * Generates a self-contained C# GLR parser file (runtime + CSR int[] tables +
- * \G-anchored lexer) from any SyntaxElement grammar root.
+ * Generates a C# GLR parser (CSR int[] tables + NodeType enum + compiled DFAs +
+ * ITextDocument API) from any SyntaxElement grammar root.
  */
 export function generateGlrCSharp(
   rootElement: SyntaxElement,
@@ -182,7 +299,36 @@ export function generateGlrCSharp(
   const packed = packLrTable(grammar, table);
   const rootName = sanitize(rootElement.name);
 
-  // Build metadata arrays aligned with packed indices
+  // Build deduplicated NodeType enum (human-readable names kept only in NodeTypeNames for Dump()).
+  const nodeTypeIdByRaw = new Map<string, number>();
+  const nodeTypeNames: string[] = [];
+  const nodeTypeEnumMembers: string[] = [];
+  const usedEnumNames = new Set<string>();
+  const internNodeType = (rawName: string): number => {
+    const existing = nodeTypeIdByRaw.get(rawName);
+    if (existing !== undefined) return existing;
+    const id = nodeTypeNames.length;
+    nodeTypeIdByRaw.set(rawName, id);
+    nodeTypeNames.push(rawName);
+    let member = sanitize(rawName) || `Node_${id}`;
+    if (/^[0-9]/.test(member)) member = `_${member}`;
+    if (usedEnumNames.has(member)) member = `${member}_${id}`;
+    usedEnumNames.add(member);
+    nodeTypeEnumMembers.push(member);
+    return id;
+  };
+
+  const nonterminalTypes = grammar.nonterminals.map(nt => internNodeType(nt.name));
+  const prodKind: number[] = [];
+  const prodNodeTypes: number[] = [];
+  for (const nt of grammar.nonterminals) {
+    for (const p of nt.productions) {
+      prodKind.push(p.kind === 'list' ? 1 : p.kind === 'predicate' ? 2 : 0);
+      prodNodeTypes.push(p.nodeType ? internNodeType(p.nodeType) : -1);
+    }
+  }
+
+  // Terminal metadata arrays
   const maxTermId = [...grammar.terminals.values()].reduce((m, t) => Math.max(m, t.id), 0);
   const terminalNames = new Array<string>(maxTermId + 1).fill('');
   const terminalIsSpecific = new Array<boolean>(maxTermId + 1).fill(false);
@@ -193,57 +339,60 @@ export function generateGlrCSharp(
     terminalIsSpecific[t.id] = isSpecificTerminal(t);
   }
 
-  const ntNames = grammar.nonterminals.map(nt => nt.name);
-  const ntTransparent = grammar.nonterminals.map(nt => nt.transparent);
-
-  const prodKind: number[] = [];
-  const prodNodeType: string[] = [];
-  for (const nt of grammar.nonterminals) {
-    for (const p of nt.productions) {
-      prodKind.push(p.kind === 'list' ? 1 : p.kind === 'predicate' ? 2 : 0);
-      prodNodeType.push(p.nodeType ?? '');
-    }
-  }
-
-  let regexCounter = 0;
-  const nextRegexId = () => regexCounter++;
-  const regexFields: string[] = [];
+  const dfaMethods: string[] = [];
+  const dfaCache = new Map<string, string>();
   const termCases: string[] = [];
   for (const t of sortedTerms) {
-    const expr = emitPatternMatcher(t.pattern, regexFields, nextRegexId);
+    const expr = emitPatternMatcher(t.pattern, dfaMethods, dfaCache);
     termCases.push(`                case ${t.id}: return ${expr};`);
   }
 
-  const leadTriviaMethod = emitTriviaHelper('SkipLeadingTrivia', SyntaxElement.defaultLeadingTrivia, regexFields, nextRegexId);
-  const trailTriviaMethod = emitTriviaHelper('MatchTrailingTrivia', SyntaxElement.defaultTrailingTrivia, regexFields, nextRegexId);
+  const leadTriviaMethod = emitTriviaHelper('SkipLeadingTrivia', SyntaxElement.defaultLeadingTrivia, dfaMethods, dfaCache);
+  const trailTriviaMethod = emitTriviaHelper('MatchTrailingTrivia', SyntaxElement.defaultTrailingTrivia, dfaMethods, dfaCache);
 
-  return `${options.omitCoreRuntime ? 'using SyntaxEngine.Core.Glr;\n' : csharpGlrCoreTemplate}
+  const preamble = options.omitCoreRuntime
+    ? 'using SyntaxEngine.Core;\nusing SyntaxEngine.Core.Glr;\n'
+    : `${STANDALONE_TEXT_DOCUMENT_SHIM}\n${csharpGlrCoreTemplate}`;
+
+  const enumBlock = nodeTypeEnumMembers
+    .map((m, i) => `        ${m} = ${i}`)
+    .join(',\n');
+
+  return `${preamble}
 namespace ${namespaceName}
 {
     using System;
-    using System.Text.RegularExpressions;
+    using SyntaxEngine.Core;
+    using SyntaxEngine.Core.Glr;
+
+    public enum NodeType
+    {
+${enumBlock}
+    }
 
     public sealed class ${rootName}GlrLexer : IGlrLexer
     {
-${regexFields.join('\n')}
-
-        private static int MatchRegex(Regex regex, string text, int offset)
+        private static int MatchLiteral(ITextDocument text, int offset, string literal, bool ignoreCase)
         {
-            if (offset > text.Length) return -1;
-            var m = regex.Match(text, offset);
-            return m.Success ? offset + m.Length : -1;
-        }
-
-        private static int MatchLiteralExp(Regex regex, string expected, bool ignoreCase, string text, int offset)
-        {
-            if (offset > text.Length) return -1;
-            var m = regex.Match(text, offset);
-            if (!m.Success) return -1;
+            int len = literal.Length;
+            if (offset + len > text.Length) return -1;
+            ReadOnlySpan<char> span = text.GetText(offset, len).Span;
             var cmp = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            return string.Equals(m.Value, expected, cmp) ? offset + m.Length : -1;
+            return span.Equals(literal.AsSpan(), cmp) ? offset + len : -1;
         }
 
-        public int MatchTerminal(int termId, string text, int offset)
+        private static int MatchLiteralExp(int end, ITextDocument text, int offset, string expected, bool ignoreCase)
+        {
+            if (end < 0) return -1;
+            int len = end - offset;
+            if (len != expected.Length) return -1;
+            ReadOnlySpan<char> span = text.GetText(offset, len).Span;
+            var cmp = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return span.Equals(expected.AsSpan(), cmp) ? end : -1;
+        }
+${dfaMethods.join('\n')}
+
+        public int MatchTerminal(int termId, ITextDocument text, int offset)
         {
             switch (termId)
             {
@@ -268,13 +417,14 @@ ${trailTriviaMethod}
             ProductionCount = ${packed.productionCount},
             TerminalNames = ${formatStringArray(terminalNames)},
             TerminalIsSpecific = ${formatBoolArray(terminalIsSpecific)},
-            NonterminalNames = ${formatStringArray(ntNames)},
-            NonterminalTransparent = ${formatBoolArray(ntTransparent)},
+            NodeTypeNames = ${formatStringArray(nodeTypeNames)},
+            NonterminalTypes = ${formatIntArray(nonterminalTypes)},
+            NonterminalTransparent = ${formatBoolArray(grammar.nonterminals.map(nt => nt.transparent))},
             ProdIds = ${formatIntArray(packed.prodIds)},
             ProdLhs = ${formatIntArray(packed.prodLhs)},
             ProdRhsLen = ${formatIntArray(packed.prodRhsLen)},
             ProdKind = ${formatIntArray(prodKind)},
-            ProdNodeType = ${formatStringArray(prodNodeType)},
+            ProdNodeTypes = ${formatIntArray(prodNodeTypes)},
             ActionRowOffsets = ${formatIntArray(packed.actionRowOffsets)},
             ActionTerminals = ${formatIntArray(packed.actionTerminals)},
             ActionEntryOffsets = ${formatIntArray(packed.actionEntryOffsets)},
@@ -287,7 +437,7 @@ ${trailTriviaMethod}
         private static readonly ${rootName}GlrLexer Lexer = new ${rootName}GlrLexer();
         private static readonly GlrParser Engine = new GlrParser(Table, Lexer);
 
-        public static GlrParseResult Parse(string text, GlrReuseIndex reuse = null)
+        public static GlrParseResult Parse(ITextDocument text, GlrReuseIndex reuse = null)
         {
             return Engine.Parse(text, reuse);
         }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using SyntaxEngine.Core;
 
 namespace SyntaxEngine.Core.Glr
 {
@@ -9,6 +10,7 @@ namespace SyntaxEngine.Core.Glr
         public static readonly GlrNode[] EmptyChildren = Array.Empty<GlrNode>();
 
         public string Type { get; }
+        public int TypeId { get; }
         public string Value { get; }
         public int Width { get; }
         public GlrNode[] Children { get; }
@@ -23,9 +25,11 @@ namespace SyntaxEngine.Core.Glr
             string value = null,
             int entryState = -1,
             int ntId = -1,
-            bool hasError = false)
+            bool hasError = false,
+            int typeId = -1)
         {
             Type = type;
+            TypeId = typeId;
             Children = children ?? EmptyChildren;
             Width = width;
             Value = value;
@@ -112,6 +116,7 @@ namespace SyntaxEngine.Core.Glr
     /// <summary>
     /// Flat CSR-encoded LALR/GLR tables matching TypeScript's PackedLrTable.
     /// Action op encoding: 0 = accept, op > 0 = shift(op - 1), op < 0 = reduce(-op - 1).
+    /// Nonterminal and list node kinds are stored as integer NodeType enum ids.
     /// </summary>
     public sealed class GlrPackedTable
     {
@@ -123,7 +128,9 @@ namespace SyntaxEngine.Core.Glr
 
         public string[] TerminalNames { get; init; }
         public bool[] TerminalIsSpecific { get; init; }
-        public string[] NonterminalNames { get; init; }
+        /// <summary>Indexed by generated NodeType enum value; used only for human-readable dumps.</summary>
+        public string[] NodeTypeNames { get; init; }
+        public int[] NonterminalTypes { get; init; }
         public bool[] NonterminalTransparent { get; init; }
 
         public int[] ProdIds { get; init; }
@@ -131,7 +138,8 @@ namespace SyntaxEngine.Core.Glr
         public int[] ProdRhsLen { get; init; }
         /// <summary>0 = normal, 1 = list, 2 = predicate.</summary>
         public int[] ProdKind { get; init; }
-        public string[] ProdNodeType { get; init; }
+        /// <summary>NodeType enum id for list productions, or -1.</summary>
+        public int[] ProdNodeTypes { get; init; }
 
         public int[] ActionRowOffsets { get; init; }
         public int[] ActionTerminals { get; init; }
@@ -184,9 +192,9 @@ namespace SyntaxEngine.Core.Glr
 
     public interface IGlrLexer
     {
-        int MatchTerminal(int termId, string text, int offset);
-        int SkipLeadingTrivia(string text, int offset);
-        int MatchTrailingTrivia(string text, int offset);
+        int MatchTerminal(int termId, ITextDocument text, int offset);
+        int SkipLeadingTrivia(ITextDocument text, int offset);
+        int MatchTrailingTrivia(ITextDocument text, int offset);
     }
 
     public sealed class GlrReuseEntry
@@ -352,7 +360,14 @@ namespace SyntaxEngine.Core.Glr
             _lexer = lexer;
         }
 
-        public GlrParseResult Parse(string text, GlrReuseIndex reuse = null)
+        private static string Slice(ITextDocument text, int start, int length)
+        {
+            if (length <= 0 || start >= text.Length) return string.Empty;
+            int clamped = Math.Min(length, text.Length - start);
+            return text.GetText(start, clamped).ToString();
+        }
+
+        public GlrParseResult Parse(ITextDocument text, GlrReuseIndex reuse = null)
         {
             int nextStateNodeId = 1;
             var rootState = new StateNode(nextStateNodeId++, 0, 0, null);
@@ -498,25 +513,25 @@ namespace SyntaxEngine.Core.Glr
                     else
                     {
                         int triviaWidth = lexOffset - b.Offset;
-                        var terminal = new GlrNode(termName, GlrNode.EmptyChildren, end - lexOffset, text.Substring(lexOffset, end - lexOffset));
+                        var terminal = new GlrNode(termName, GlrNode.EmptyChildren, end - lexOffset, Slice(text, lexOffset, end - lexOffset));
                         b.Offset = end;
                         int trailEnd = MatchTrailing(end);
                         bool hasTrail = trailEnd > end;
                         if (triviaWidth > 0 && hasTrail)
                         {
-                            var lead = new GlrNode("LeadingTrivia", GlrNode.EmptyChildren, triviaWidth, text.Substring(b.Offset - (end - lexOffset) - triviaWidth, triviaWidth));
-                            var trail = new GlrNode("TrailingTrivia", GlrNode.EmptyChildren, trailEnd - end, text.Substring(end, trailEnd - end));
+                            var lead = new GlrNode("LeadingTrivia", GlrNode.EmptyChildren, triviaWidth, Slice(text, lexOffset - triviaWidth, triviaWidth));
+                            var trail = new GlrNode("TrailingTrivia", GlrNode.EmptyChildren, trailEnd - end, Slice(text, end, trailEnd - end));
                             b.Frame = new NodeFrame(b.Frame, new[] { lead, terminal, trail });
                             b.Offset = trailEnd;
                         }
                         else if (triviaWidth > 0)
                         {
-                            var lead = new GlrNode("LeadingTrivia", GlrNode.EmptyChildren, triviaWidth, text.Substring(lexOffset - triviaWidth, triviaWidth));
+                            var lead = new GlrNode("LeadingTrivia", GlrNode.EmptyChildren, triviaWidth, Slice(text, lexOffset - triviaWidth, triviaWidth));
                             b.Frame = new NodeFrame(b.Frame, new[] { lead, terminal });
                         }
                         else if (hasTrail)
                         {
-                            var trail = new GlrNode("TrailingTrivia", GlrNode.EmptyChildren, trailEnd - end, text.Substring(end, trailEnd - end));
+                            var trail = new GlrNode("TrailingTrivia", GlrNode.EmptyChildren, trailEnd - end, Slice(text, end, trailEnd - end));
                             b.Frame = new NodeFrame(b.Frame, new[] { terminal, trail });
                             b.Offset = trailEnd;
                         }
@@ -575,19 +590,20 @@ namespace SyntaxEngine.Core.Glr
                 GlrNode[] outNodes;
                 if (prodKind == 1) // list
                 {
-                    string nodeType = _table.ProdNodeType[prodIdx] ?? "list";
-                    if (childrenList.Count > 0 && childrenList[0].Type == nodeType)
+                    int listTypeId = _table.ProdNodeTypes[prodIdx];
+                    string nodeType = (listTypeId >= 0 && listTypeId < _table.NodeTypeNames.Length) ? _table.NodeTypeNames[listTypeId] : "list";
+                    if (childrenList.Count > 0 && childrenList[0].TypeId == listTypeId && listTypeId >= 0)
                     {
                         var lead = childrenList[0];
                         var merged = new GlrNode[lead.Children.Length + childrenList.Count - 1];
                         Array.Copy(lead.Children, 0, merged, 0, lead.Children.Length);
                         int pos = lead.Children.Length;
                         for (int i = 1; i < childrenList.Count; i++) merged[pos++] = childrenList[i];
-                        outNodes = new[] { new GlrNode(nodeType, merged, totalWidth, null, -1, -1, hasError) };
+                        outNodes = new[] { new GlrNode(nodeType, merged, totalWidth, null, -1, -1, hasError, listTypeId) };
                     }
                     else if (childrenList.Count > 0)
                     {
-                        outNodes = new[] { new GlrNode(nodeType, childrenList.ToArray(), totalWidth, null, -1, -1, hasError) };
+                        outNodes = new[] { new GlrNode(nodeType, childrenList.ToArray(), totalWidth, null, -1, -1, hasError, listTypeId) };
                     }
                     else
                     {
@@ -600,7 +616,9 @@ namespace SyntaxEngine.Core.Glr
                 }
                 else
                 {
-                    outNodes = new[] { new GlrNode(_table.NonterminalNames[lhs], childrenList.Count > 0 ? childrenList.ToArray() : GlrNode.EmptyChildren, totalWidth, null, baseStack.State, lhs, hasError) };
+                    int ntTypeId = _table.NonterminalTypes[lhs];
+                    string ntName = (ntTypeId >= 0 && ntTypeId < _table.NodeTypeNames.Length) ? _table.NodeTypeNames[ntTypeId] : string.Empty;
+                    outNodes = new[] { new GlrNode(ntName, childrenList.Count > 0 ? childrenList.ToArray() : GlrNode.EmptyChildren, totalWidth, null, baseStack.State, lhs, hasError, ntTypeId) };
                 }
 
                 b.Stack = nextStack;
@@ -619,7 +637,7 @@ namespace SyntaxEngine.Core.Glr
                     var children = new GlrNode[node.Children.Length + 1];
                     children[0] = b.Pending;
                     Array.Copy(node.Children, 0, children, 1, node.Children.Length);
-                    node = new GlrNode(node.Type, children, node.Width + b.Pending.Width, node.Value, node.EntryState, node.NtId, true);
+                    node = new GlrNode(node.Type, children, node.Width + b.Pending.Width, node.Value, node.EntryState, node.NtId, true, node.TypeId);
                 }
                 return new GlrParseResult
                 {
@@ -916,7 +934,7 @@ namespace SyntaxEngine.Core.Glr
                         int skippedWidth = best.ResumeOffset - furthestHere;
                         if (skippedWidth > 0)
                         {
-                            extra.Add(new GlrNode("skipped", GlrNode.EmptyChildren, skippedWidth, text.Substring(furthestHere, skippedWidth), -1, -1, true));
+                            extra.Add(new GlrNode("skipped", GlrNode.EmptyChildren, skippedWidth, Slice(text, furthestHere, skippedWidth), -1, -1, true));
                         }
                         GlrNode pending = branch.Pending;
                         if (extra.Count > 0)
@@ -942,7 +960,7 @@ namespace SyntaxEngine.Core.Glr
                         string termName = best.TermId == 0 ? "$" : _table.TerminalNames[best.TermId];
                         string msg = best.Insert
                             ? $"Syntax error: missing {termName}"
-                            : $"Syntax error: unexpected {GlrNode.EscapeJson(text.Substring(best.ResumeOffset, Math.Min(12, text.Length - best.ResumeOffset)))}";
+                            : $"Syntax error: unexpected {GlrNode.EscapeJson(Slice(text, best.ResumeOffset, Math.Min(12, text.Length - best.ResumeOffset)))}";
                         var recBranch = new Branch
                         {
                             Stack = stackNodes[best.Depth],

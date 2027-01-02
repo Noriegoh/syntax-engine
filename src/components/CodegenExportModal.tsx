@@ -382,58 +382,6 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
                   </div>
                 )}
 
-                {targetInfo.hasGlr && !bundle && (
-                  <div className="pt-4 border-t border-white/5 space-y-2.5">
-                    <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 font-mono">Core Runtime</span>
-                    <button
-                      onClick={() => { setIncludeCore(v => !v); setSelectedFileIndex(0); }}
-                      className={cn(
-                        "w-full flex items-center gap-2.5 p-2.5 rounded-xl border text-[11px] font-sans transition-all cursor-pointer text-left",
-                        includeCore
-                          ? "bg-indigo-500/10 border-indigo-500/40 text-slate-200"
-                          : "bg-slate-950/50 border-white/5 text-slate-400"
-                      )}
-                    >
-                      <span className={cn("w-4 h-4 rounded border flex items-center justify-center shrink-0", includeCore ? "bg-indigo-500 border-indigo-400" : "border-white/20")}>
-                        {includeCore && <Check className="w-3 h-3 text-white" />}
-                      </span>
-                      <span><strong>Include Core</strong> (skip if already exported)</span>
-                    </button>
-                    {includeCore && (
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          onClick={() => { setIncludePegCore(v => !v); setSelectedFileIndex(0); }}
-                          className={cn(
-                            "flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer",
-                            includePegCore
-                              ? "bg-teal-500/10 border-teal-500/40 text-teal-200"
-                              : "bg-slate-950/50 border-white/5 text-slate-500"
-                          )}
-                        >
-                          <span className={cn("w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0", includePegCore ? "bg-teal-500 border-teal-400" : "border-white/20")}>
-                            {includePegCore && <Check className="w-2.5 h-2.5 text-slate-950" />}
-                          </span>
-                          PEG Core
-                        </button>
-                        <button
-                          onClick={() => { setIncludeGlrCore(v => !v); setSelectedFileIndex(0); }}
-                          className={cn(
-                            "flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer",
-                            includeGlrCore
-                              ? "bg-purple-500/10 border-purple-500/40 text-purple-200"
-                              : "bg-slate-950/50 border-white/5 text-slate-500"
-                          )}
-                        >
-                          <span className={cn("w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0", includeGlrCore ? "bg-purple-500 border-purple-400" : "border-white/20")}>
-                            {includeGlrCore && <Check className="w-2.5 h-2.5 text-slate-950" />}
-                          </span>
-                          GLR Core
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
                 <div>
                   <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 mb-2 font-mono">Export Mode</span>
                   <div className="grid grid-cols-1 gap-2">
@@ -489,6 +437,58 @@ export const CodegenExportModal = React.memo<CodegenExportModalProps>(({ open, o
                     <span><strong>Include Profiler</strong>: Per-element timing hooks, for debugging. Adds overhead to the parse.</span>
                   </button>
                 </div>
+
+                {targetInfo.hasGlr && !bundle && (
+                  <div className="pt-4 border-t border-white/5 space-y-2.5">
+                    <span className="block text-[10px] font-extrabold uppercase tracking-widest text-slate-400 font-mono">Core Runtime</span>
+                    <button
+                      onClick={() => { setIncludeCore(v => !v); setSelectedFileIndex(0); }}
+                      className={cn(
+                        "w-full flex items-center gap-2.5 p-2.5 rounded-xl border text-[11px] font-sans transition-all cursor-pointer text-left",
+                        includeCore
+                          ? "bg-indigo-500/10 border-indigo-500/40 text-slate-200"
+                          : "bg-slate-950/50 border-white/5 text-slate-400"
+                      )}
+                    >
+                      <span className={cn("w-4 h-4 rounded border flex items-center justify-center shrink-0", includeCore ? "bg-indigo-500 border-indigo-400" : "border-white/20")}>
+                        {includeCore && <Check className="w-3 h-3 text-white" />}
+                      </span>
+                      <span><strong>Include Core</strong> (skip if already exported)</span>
+                    </button>
+                    {includeCore && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          onClick={() => { setIncludePegCore(v => !v); setSelectedFileIndex(0); }}
+                          className={cn(
+                            "flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer",
+                            includePegCore
+                              ? "bg-teal-500/10 border-teal-500/40 text-teal-200"
+                              : "bg-slate-950/50 border-white/5 text-slate-500"
+                          )}
+                        >
+                          <span className={cn("w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0", includePegCore ? "bg-teal-500 border-teal-400" : "border-white/20")}>
+                            {includePegCore && <Check className="w-2.5 h-2.5 text-slate-950" />}
+                          </span>
+                          PEG Core
+                        </button>
+                        <button
+                          onClick={() => { setIncludeGlrCore(v => !v); setSelectedFileIndex(0); }}
+                          className={cn(
+                            "flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer",
+                            includeGlrCore
+                              ? "bg-purple-500/10 border-purple-500/40 text-purple-200"
+                              : "bg-slate-950/50 border-white/5 text-slate-500"
+                          )}
+                        >
+                          <span className={cn("w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0", includeGlrCore ? "bg-purple-500 border-purple-400" : "border-white/20")}>
+                            {includeGlrCore && <Check className="w-2.5 h-2.5 text-slate-950" />}
+                          </span>
+                          GLR Core
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Right Area: Code Tabs & Content Preview */}

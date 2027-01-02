@@ -74,7 +74,9 @@ function stripEof(dump: string): string {
 function writeProject(csGlrCode: string) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const sharedCore = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/csharp-core.txt'), 'utf8');
+  const glrCore = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/csharp-glr-core.txt'), 'utf8');
   fs.writeFileSync(path.join(OUT_DIR, 'SyntaxEngineCore.cs'), sharedCore);
+  fs.writeFileSync(path.join(OUT_DIR, 'SyntaxEngineGlrCore.cs'), glrCore);
   fs.writeFileSync(path.join(OUT_DIR, 'ShaderBodyGlr.cs'), csGlrCode);
   fs.writeFileSync(path.join(OUT_DIR, 'GlrConformance.csproj'), `<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -96,21 +98,22 @@ class Program
     {
         var mode = args[0];
         var text = File.ReadAllText(args[1]).Replace("\\r\\n", "\\n");
+        var doc = new StringTextDocument(text);
         if (mode == "--meta")
         {
-            var res = ShaderBodyParser.Parse(text);
+            var res = ShaderBodyParser.Parse(doc);
             Console.WriteLine($"{res.Ok}|{res.Offset}|{res.Errors.Count}|{res.Forks}|{res.Merges}");
             return 0;
         }
         if (mode == "--dump")
         {
-            var res = ShaderBodyParser.Parse(text);
+            var res = ShaderBodyParser.Parse(doc);
             Console.Write(res.Node != null ? res.Node.Dump() : "<null>");
             return res.Ok ? 0 : 1;
         }
         if (mode == "--query")
         {
-            var res = ShaderBodyParser.Parse(text);
+            var res = ShaderBodyParser.Parse(doc);
             var red = res.Node.ToRedNode();
             for (int i = 2; i < args.Length; i++)
             {
@@ -121,7 +124,7 @@ class Program
         }
         if (mode == "--reuse")
         {
-            var res0 = ShaderBodyParser.Parse(text);
+            var res0 = ShaderBodyParser.Parse(doc);
             var edits = new[] { ("Queue", "RenderType"), ("1.0", "2.5"), ("Off", "Back") };
             var curText = text;
             var curNode = res0.Node;
@@ -130,9 +133,10 @@ class Program
                 int idx = curText.IndexOf(from, StringComparison.Ordinal);
                 if (idx < 0) continue;
                 var nextText = curText.Substring(0, idx) + to + curText.Substring(idx + from.Length);
+                var nextDoc = new StringTextDocument(nextText);
                 var reuse = GlrReuseIndex.Build(curNode, ShaderBodyParser.Table, idx, idx + from.Length, idx + to.Length);
-                var inc = ShaderBodyParser.Parse(nextText, reuse);
-                var fresh = ShaderBodyParser.Parse(nextText);
+                var inc = ShaderBodyParser.Parse(nextDoc, reuse);
+                var fresh = ShaderBodyParser.Parse(nextDoc);
                 bool same = inc.Node.Dump() == fresh.Node.Dump();
                 Console.WriteLine($"{from}->{to}|same={same}|reused={inc.ReusedSubtrees}");
                 if (!same) return 2;
@@ -155,7 +159,7 @@ async function main() {
   const table = buildLrTable(grammar);
 
   console.log('Generating C# GLR parser...');
-  const csCode = generateGlrCSharp(root, 'SyntaxEngine.Core.Glr', { includeCoreBridge: true });
+  const csCode = generateGlrCSharp(root, 'SyntaxEngine.Core.Glr', { includeCoreBridge: true, omitCoreRuntime: true });
   writeProject(csCode);
 
   console.log('Building C# GLR conformance project...');
